@@ -6,6 +6,15 @@
 # is in the script body, its arguments, or the TRMM audit log.
 # Destinations: S3 (native), SMB / FTP / SFTP (through rclone, no drive mapping), local path.
 # NFS is Linux-only. Open files are read from a VSS shadow copy (restic --use-fs-snapshot).
+#
+# Optional env (set by the dispatcher; the same contract as the Linux runner):
+#   RMM_BACKUP_CONSISTENCY  none | crash | app   (default none = plain VSS file backup)
+#   RMM_BACKUP_IMAGE_MODE   off | image | both   (default off; image and both add wbadmin
+#                           system state + bare-metal image uploaded through restic. The file
+#                           backup always runs too.)
+#   RMM_BACKUP_DB_HOOKS     JSON list; type sqlserver entries: {type, database, optional instance}
+#   RMM_BACKUP_FREEZE_MAX, RMM_BACKUP_COW_PERCENT  Linux only, read and ignored here
+# The report adds consistency_achieved, snapshot_backend, freeze_ms and hook_results.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -34,6 +43,13 @@ $T0 = Get-Date
 $Headers = @{ 'X-Backup-Token' = $Token }
 $script:Reported = $false
 $script:Stats = @{ bytes_added = 0; total_bytes = 0; files_new = 0; snapshots = 0; snapshot_id = '' }
+$script:Consistency = 'none'
+$script:SnapBackend = 'vss'
+$script:FreezeMs = 0
+$script:HookResults = @{}
+$script:StepErrors = @()
+$script:SqlStageDir = ''
+$script:WsbDir = ''
 
 function Log([string]$msg) {
     $line = '{0} {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $msg
@@ -54,6 +70,10 @@ function Report-Done([string]$status, [string]$message) {
         snapshots        = [int64]$script:Stats.snapshots
         snapshot_id      = $script:Stats.snapshot_id
         duration_seconds = [int]((Get-Date) - $T0).TotalSeconds
+        consistency_achieved = $script:Consistency
+        snapshot_backend = $script:SnapBackend
+        freeze_ms        = [int]$script:FreezeMs
+        hook_results     = $script:HookResults
         log              = $tail
     } | ConvertTo-Json -Compress
     try {
@@ -97,6 +117,251 @@ function Invoke-Tool([string]$exe, [string[]]$arguments) {
         Remove-Item $errFile -Force
     }
     return $out
+}
+
+# ---------------------------------------------------------------- consistency inputs
+$ConsMode = ([string]$env:RMM_BACKUP_CONSISTENCY).Trim().ToLower()
+if ($ConsMode -cnotin @('none', 'crash', 'app')) { $ConsMode = 'none' }
+$ImgMode = ([string]$env:RMM_BACKUP_IMAGE_MODE).Trim().ToLower()
+if ($ImgMode -cnotin @('off', 'image', 'both')) { $ImgMode = 'off' }
+$SqlHooks = @()
+if ($env:RMM_BACKUP_DB_HOOKS) {
+    try {
+        $SqlHooks = @(@($env:RMM_BACKUP_DB_HOOKS | ConvertFrom-Json) | Where-Object { $_ -and $_.type -ceq 'sqlserver' })
+    } catch { $SqlHooks = @(); Log "RMM_BACKUP_DB_HOOKS is not valid JSON, ignored: $($_.Exception.Message)" }
+}
+
+# Run an external tool with stderr merged, under 'Continue' (PS 5.1 raises errors on native stderr).
+function Invoke-Merged([string]$exe, [string[]]$arguments) {
+    $o = & {
+        $ErrorActionPreference = 'Continue'
+        & $exe @arguments 2>&1
+    }
+    $script:LastExit = $LASTEXITCODE
+    return @($o | ForEach-Object { "$_" })
+}
+
+# Local fixed volumes as objects (Drive like 'E:', Free and Size in bytes).
+function Get-LocalVolumes {
+    foreach ($d in @(Get-CimInstance -ClassName Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 })) {
+        [pscustomobject]@{ Drive = [string]$d.DeviceID; Free = [int64]$d.FreeSpace; Size = [int64]$d.Size }
+    }
+}
+
+# Source volumes of the job paths (drive letters like 'C:').
+function Get-SourceDrives([string[]]$list) {
+    $r = @()
+    foreach ($p in $list) {
+        $root = [IO.Path]::GetPathRoot([string]$p)
+        if ($root -and $root.Length -ge 2 -and $root[1] -eq ':') { $r += $root.Substring(0, 2).ToUpper() }
+    }
+    return @($r | Select-Object -Unique)
+}
+
+# Pick the local volume with the most free space that is not excluded and has at least $need bytes.
+function Find-Staging([int64]$need, [string[]]$exclude, [bool]$noWsb) {
+    $best = $null
+    foreach ($v in @(Get-LocalVolumes)) {
+        if ($exclude -contains $v.Drive.ToUpper()) { continue }
+        if ($noWsb -and (Test-Path -LiteralPath ($v.Drive + '\WindowsImageBackup'))) { continue }
+        if ($v.Free -lt $need) { continue }
+        if (-not $best -or $v.Free -gt $best.Free) { $best = $v }
+    }
+    return $best
+}
+
+function Protect-Dir([string]$dir, [string[]]$extraGrants) {
+    $a = @($dir, '/inheritance:r', '/grant:r', 'SYSTEM:(OI)(CI)F', 'Administrators:(OI)(CI)F')
+    foreach ($g in $extraGrants) { if ($g) { $a += @('/grant', $g) } }
+    Invoke-Merged 'icacls.exe' $a | Out-Null
+}
+
+# vssadmin list writers: log every writer state, return $true when a writer is in a failed state.
+function Test-VssWriters {
+    $failed = $false
+    try {
+        $lines = Invoke-Merged 'vssadmin.exe' @('list', 'writers')
+        $name = ''; $seen = 0; $sql = ''
+        $lastErr = @{}
+        foreach ($l in $lines) {
+            if ($l -cmatch "^\s*Writer name: '(.*)'") { $name = $Matches[1]; continue }
+            if ($l -cmatch '^\s*Last error: (.*)$' -and $name) { $lastErr[$name] = $Matches[1].Trim(); continue }
+            if ($l -cmatch '^\s*State: \[(\d+)\] (.*)$' -and $name) {
+                $seen++
+                $num = [int]$Matches[1]; $txt = $Matches[2].Trim()
+                if ($name -ceq 'SqlServerWriter') { $sql = $txt }
+                if ($num -eq 8 -or $txt -cmatch 'Failed') {
+                    $failed = $true
+                    Log "VSS writer FAILED: $name - $txt (last error: $($lastErr[$name]))"
+                } else { Log "VSS writer: $name - $txt" }
+            }
+        }
+        if ($seen -eq 0) { Log ('vssadmin list writers: no writer state could be read: ' + (($lines | Select-Object -First 3) -join ' | ')) }
+        elseif ($SqlHooks.Count -gt 0 -and -not $sql) { Log 'VSS: SqlServerWriter is not listed although SQL Server hooks are configured' }
+        elseif ($sql -and $sql -cnotmatch '^Stable') { Log "VSS: SqlServerWriter is not Stable ($sql)" }
+    } catch { Log "vssadmin list writers failed: $($_.Exception.Message)" }
+    return $failed
+}
+
+function Find-SqlCmd {
+    $c = Get-Command 'sqlcmd.exe' -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $pf = $env:ProgramFiles
+    $f = Get-ChildItem -Path @("$pf\Microsoft SQL Server\Client SDK\ODBC\*\Tools\Binn\sqlcmd.exe", "$pf\Microsoft SQL Server\*\Tools\Binn\sqlcmd.exe") `
+        -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($f) { return $f.FullName }
+    return $null
+}
+
+# One T-SQL batch through sqlcmd -E (SYSTEM needs sysadmin on the instance). Sets $script:LastExit.
+function Invoke-Sql([string]$exe, [string]$inst, [string]$query) {
+    $qf = Join-Path $Work 'rmm-query.sql'
+    [IO.File]::WriteAllText($qf, $query, (New-Object Text.UTF8Encoding($false)))
+    $a = @('-E', '-b', '-l', '30', '-h', '-1', '-W')
+    if ($inst) { $a += @('-S', $inst) }
+    $a += @('-i', $qf)
+    $o = Invoke-Tool $exe $a
+    Remove-Item $qf -Force -ErrorAction SilentlyContinue
+    return @($o | ForEach-Object { "$_" })
+}
+
+function Set-HookResult([string]$name, [string]$value) { $script:HookResults[$name] = $value }
+
+# BACKUP DATABASE (COPY_ONLY: the client's log chain is untouched) + RESTORE VERIFYONLY.
+function Invoke-SqlHook($h, [string[]]$srcDrives) {
+    $db = [string]$h.database
+    $hook = 'sqlserver:' + $db
+    Set-HookResult $hook 'failed'
+    if (-not $db -or $db -cnotmatch '^[A-Za-z0-9_ .-]+$') {
+        Log "SQL hook '$db': empty or unsupported database name (allowed: letters, digits, space, _ . -)"; return
+    }
+    $inst = [string]$h.instance
+    if ($inst -and $inst -cnotmatch '^[A-Za-z0-9_.\\-]+$') { Log "SQL hook '$db': unsupported instance name"; return }
+    $sqlcmd = Find-SqlCmd
+    if (-not $sqlcmd) { Log "SQL hook '$db': sqlcmd.exe not found on this host"; return }
+
+    # size estimate: all files of the database, plus 10 percent
+    $q = 'SET NOCOUNT ON; SELECT CAST(SUM(CAST(size AS bigint)) * 8192 AS bigint) FROM sys.master_files WHERE database_id ' +
+        "= DB_ID(N'$db');"
+    $o = Invoke-Sql $sqlcmd $inst $q
+    $est = $o | Where-Object { $_ -cmatch '^\d+$' } | Select-Object -Last 1
+    if ($script:LastExit -ne 0 -or -not $est) {
+        Log "SQL hook '$db': could not read the database size (database missing or no sysadmin for SYSTEM?): $((@($o) | Select-Object -Last 3) -join ' | ')"; return
+    }
+    $need = [int64]([double]$est * 1.1)
+
+    if (-not $script:SqlStageDir) {
+        $st = Find-Staging $need $srcDrives $false
+        if (-not $st) {
+            Log "SQL hook '$db': no local volume besides the backup source volumes has $need bytes free (database size plus 10 percent)"; return
+        }
+        $dir = Join-Path ($st.Drive + '\') 'RMMBackupStaging\sql'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        # the SQL Server service account writes the .bak, so it needs access to the folder
+        $grants = @()
+        $n = ($inst -split '\\') | Select-Object -Last 1
+        if (-not $n -or $n -ceq 'MSSQLSERVER') { $svcName = 'MSSQLSERVER' } else { $svcName = 'MSSQL$' + $n }
+        $svc = Get-CimInstance -ClassName Win32_Service | Where-Object { $_.Name -eq $svcName } | Select-Object -First 1
+        if ($svc -and $svc.StartName -and $svc.StartName -ne 'LocalSystem') { $grants += ($svc.StartName + ':(OI)(CI)M') }
+        Protect-Dir $dir $grants
+        $script:SqlStageDir = $dir
+    } else {
+        $drv = (Split-Path -Qualifier $script:SqlStageDir).ToUpper()
+        $free = (@(Get-LocalVolumes) | Where-Object { $_.Drive.ToUpper() -eq $drv } | Select-Object -First 1).Free
+        if ([int64]$free -lt $need) { Log "SQL hook '$db': staging volume $drv has $free bytes free, needs $need"; return }
+    }
+    $bak = Join-Path $script:SqlStageDir ($db + '.bak')
+
+    Log "SQL hook '$db': BACKUP DATABASE (COPY_ONLY) to $bak"
+    $o = Invoke-Sql $sqlcmd $inst ("BACKUP DATABASE [$db] TO DISK = N'$bak' WITH COPY_ONLY, CHECKSUM, COMPRESSION, INIT;")
+    $o | Select-Object -Last 8 | ForEach-Object { Log "  sqlcmd: $_" }
+    if ($script:LastExit -ne 0 -or -not (Test-Path -LiteralPath $bak)) { Log "SQL hook '$db': BACKUP DATABASE failed"; return }
+
+    $o = Invoke-Sql $sqlcmd $inst ("RESTORE VERIFYONLY FROM DISK = N'$bak' WITH CHECKSUM;")
+    $o | Select-Object -Last 4 | ForEach-Object { Log "  sqlcmd: $_" }
+    if ($script:LastExit -ne 0) { Log "SQL hook '$db': RESTORE VERIFYONLY failed"; return }
+    Set-HookResult $hook 'ok'
+    Log "SQL hook '$db': backup and verify ok"
+}
+
+function Remove-SqlStaging {
+    if ($script:SqlStageDir -and (Test-Path -LiteralPath $script:SqlStageDir)) {
+        Get-ChildItem -LiteralPath $script:SqlStageDir -Filter '*.bak' -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-WsbDir {
+    if ($script:WsbDir -and (Test-Path -LiteralPath $script:WsbDir)) {
+        Remove-Item -LiteralPath $script:WsbDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $script:WsbDir = ''
+}
+
+# restic backup of one folder (system state or image staging); returns $true on success.
+function Send-Folder([string]$dir, [string]$kind) {
+    $a = @('backup', '--json', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)", '--tag', $kind)
+    if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
+    $a += $dir
+    Log "uploading $dir through restic (tag $kind)"
+    $o = R $a
+    $rc = $script:LastExit
+    $o | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 10 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+    $sm = $o | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
+    if ($sm) {
+        $x = $sm | ConvertFrom-Json
+        $add = $x.data_added; if ($null -ne $x.data_added_packed) { $add = $x.data_added_packed }
+        $script:Stats.bytes_added = [int64]$script:Stats.bytes_added + [int64]$add
+        $script:Stats.total_bytes = [int64]$script:Stats.total_bytes + [int64]$x.total_bytes_processed
+    }
+    return ($rc -eq 0 -or $rc -eq 3)
+}
+
+# wbadmin step: kind is 'systemstate' or 'image'. Never installs anything; records failures in StepErrors.
+function Invoke-Wbadmin([string]$kind, [string[]]$srcDrives) {
+    $hook = 'wbadmin:' + $kind
+    Set-HookResult $hook 'failed'
+    $wb = Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue
+    if (-not $wb) {
+        $script:StepErrors += "$kind skipped: wbadmin.exe not found - the Windows Server Backup feature is not installed on this host (nothing was installed)"
+        Log $script:StepErrors[-1]; return
+    }
+    $sys = ([string]$env:SystemDrive).ToUpper()
+    $need = 0
+    if ($kind -ceq 'image') {
+        $sv = @(Get-LocalVolumes) | Where-Object { $_.Drive.ToUpper() -eq $sys } | Select-Object -First 1
+        if (-not $sv) { $script:StepErrors += "image skipped: cannot read the size of the system volume $sys"; Log $script:StepErrors[-1]; return }
+        $need = [int64](([double]($sv.Size - $sv.Free)) * 1.1)
+    }
+    $st = Find-Staging $need (@($srcDrives) + @($sys)) $true
+    if (-not $st) {
+        $script:StepErrors += "$kind skipped: no local volume (not a backup source, not $sys, no existing WindowsImageBackup folder) has $need bytes free for the staging copy (used size of the critical volumes plus 10 percent)"
+        Log $script:StepErrors[-1]; return
+    }
+    $target = $st.Drive
+    if ($kind -ceq 'image') {
+        $wa = @('start', 'backup', '-allCritical', ('-include:' + $sys), ('-backupTarget:' + $target), '-vssCopy', '-quiet')
+    } else {
+        $wa = @('start', 'systemstatebackup', ('-backupTarget:' + $target), '-quiet')
+    }
+    $script:WsbDir = $target + '\WindowsImageBackup'
+    Log "wbadmin $kind to $target (staging free $($st.Free) bytes, need about $need)"
+    $o = Invoke-Tool $wb.Source $wa
+    $wrc = $script:LastExit
+    @($o) | Select-Object -Last 25 | ForEach-Object { Log "  wbadmin: $_" }
+    if ($wrc -ne 0) {
+        $script:StepErrors += "wbadmin $kind failed (exit $wrc) - see log"; Log $script:StepErrors[-1]
+        Remove-WsbDir; return
+    }
+    if (-not (Test-Path -LiteralPath $script:WsbDir)) {
+        $script:StepErrors += "wbadmin $kind reported success but $($script:WsbDir) was not found"; Log $script:StepErrors[-1]; return
+    }
+    if (Send-Folder $script:WsbDir $kind) {
+        Set-HookResult $hook 'ok'
+    } else {
+        $script:StepErrors += "restic upload of the $kind backup failed - see log"; Log $script:StepErrors[-1]
+    }
+    Remove-WsbDir
 }
 
 $mutex = New-Object Threading.Mutex($false, 'Global\RMMBackupRunner')
@@ -242,6 +507,26 @@ try {
     }
     if ($paths.Count -eq 0) { Fail ("none of the job's paths exist on this host: " + (@($J.paths) -join ', ')) }
     if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
+    $srcDrives = Get-SourceDrives $paths
+
+    # consistency: the file snapshot is always a VSS shadow copy (crash consistent at least)
+    Log "consistency mode: $ConsMode, image mode: $ImgMode"
+    if ($ConsMode -cne 'none') {
+        $script:Consistency = 'crash'
+        if (Test-VssWriters) {
+            # still back up: the shadow copy is taken anyway, but the result is flagged
+            $script:Consistency = 'inconsistent'
+            Log 'a VSS writer is in a failed state: this backup is marked inconsistent'
+        }
+    }
+    if ($ConsMode -ceq 'app') {
+        foreach ($h in $SqlHooks) { Invoke-SqlHook $h $srcDrives }
+        if ($script:SqlStageDir -and (@(Get-ChildItem -LiteralPath $script:SqlStageDir -Filter '*.bak' -File -ErrorAction SilentlyContinue).Count -gt 0)) {
+            $paths += (Split-Path -Parent $script:SqlStageDir)
+            Log "SQL dumps in $script:SqlStageDir are part of this backup"
+        }
+        if ($script:Consistency -ceq 'crash' -and -not ($script:HookResults.Values -contains 'failed')) { $script:Consistency = 'app' }
+    }
     $pathsFile = Join-Path $Work 'paths.txt'; $exclFile = Join-Path $Work 'excludes.txt'
     [IO.File]::WriteAllLines($pathsFile, [string[]]$paths)
     [IO.File]::WriteAllLines($exclFile, [string[]]@($J.excludes | Where-Object { $_ }))
@@ -266,6 +551,18 @@ try {
     if ($rc -eq 3) { $status = 'warn'; $msg += ', but some files could not be read (see log)' }
     elseif ($rc -ne 0) { Fail "restic backup failed (exit $rc) - see log" }
     if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', ') }
+    # the dumps are in the repository now
+    Remove-SqlStaging
+    $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
+    if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', ') }
+    if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state' }
+
+    # ------------------------------------------------------------ system state + bare-metal image
+    if ($ImgMode -cne 'off') {
+        Invoke-Wbadmin 'systemstate' $srcDrives
+        Invoke-Wbadmin 'image' $srcDrives
+        if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
+    }
 
     # ------------------------------------------------------------ retention + validation
     $forget = @('forget', '--host', $J.host, '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,
@@ -301,6 +598,8 @@ finally {
     foreach ($v in @('RESTIC_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'RCLONE_CONFIG_RMMB_PASS')) {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
+    try { Remove-SqlStaging } catch { }
+    try { Remove-WsbDir } catch { }
     try { $mutex.ReleaseMutex() } catch { }
     Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
 }
