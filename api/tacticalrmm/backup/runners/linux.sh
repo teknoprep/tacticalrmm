@@ -187,6 +187,13 @@ thaw_all() { # thaw every mount we froze, children first
   FROZEN=()
 }
 
+thaw_quiet() { # fsfreeze -u on everything we froze or were about to freeze; errors ignored, no logging
+  local i
+  for (( i=${#FROZEN[@]}-1; i>=0; i-- )); do "${FSFREEZE:-fsfreeze}" -u "${FROZEN[$i]}" >/dev/null 2>&1 9>&-; done
+  for (( i=${#FREEZE_ORDER[@]}-1; i>=0; i-- )); do "${FSFREEZE:-fsfreeze}" -u "${FREEZE_ORDER[$i]}" >/dev/null 2>&1 9>&-; done
+  FROZEN=()
+}
+
 remove_snapshots() {
   local s tries
   for s in ${SNAP_CREATED[@]+"${SNAP_CREATED[@]}"}; do
@@ -201,8 +208,10 @@ remove_snapshots() {
 
 consistency_cleanup() {
   [ -n "$TMPD$WD_PID" ] || [ ${#FROZEN[@]} -gt 0 ] || [ ${#SNAP_CREATED[@]} -gt 0 ] || [ ${#HOOK_PID[@]} -gt 0 ] || return 0
+  # thaw every mount of the freeze set, silently (no log write to a possibly frozen fs), before the
+  # watchdog goes: a signal can land between fsfreeze and the bookkeeping, so FROZEN alone is not trusted
+  thaw_quiet
   FREEZE_ACTIVE=0
-  thaw_all
   kill_watchdog
   hooks_kill
   remove_snapshots
@@ -266,11 +275,11 @@ pre_hooks() {
     t=${H_TYPE[$i]}; d=${H_DB[$i]}; p=${H_PATH[$i]}; name=${H_NAME[$i]}
     case $t in
       postgres)   # validated here; the CHECKPOINT itself runs last, right before the freeze (below)
-        if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
+        if ! [[ $d =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
         command -v psql >/dev/null || { log "hook $name: psql not installed"; hook_set "$name" failed; rc=1; continue; }
         ;;
       mariadb)
-        if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
+        if ! [[ $d =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
         bin=$(command -v mariadb || command -v mysql) || { log "hook $name: no mariadb/mysql client"; hook_set "$name" failed; rc=1; continue; }
         command -v mariabackup >/dev/null && log "hook $name: mariabackup is installed but not used in this version; using FLUSH TABLES WITH READ LOCK + snapshot"
         hook_session_start "my_$d" "$bin" -n -N -B -D "$d" || { hook_set "$name" failed; rc=1; continue; }
@@ -289,7 +298,7 @@ pre_hooks() {
         ;;
       sqlite)
         hash=$(printf '%s' "$p" | cksum | cut -d' ' -f1)
-        if [ -z "$p" ] || [[ $p == *\'* ]] || [ ! -f "$p" ]; then log "hook $name: database file missing or unsafe name"; hook_set "$name" failed; rc=1; continue; fi
+        if [ -z "$p" ] || [[ $p != /* ]] || [[ $p == *\'* ]] || [ ! -f "$p" ]; then log "hook $name: database file missing or unsafe name"; hook_set "$name" failed; rc=1; continue; fi
         command -v sqlite3 >/dev/null || { log "hook $name: sqlite3 not installed"; hook_set "$name" failed; rc=1; continue; }
         dest="$BASE/hooks/sqlite-$hash/${p##*/}"; mkdir -p "${dest%/*}"; rm -f "$dest"
         if sqlite3 "$p" ".backup '$dest'" 2>>"$LOG"; then hook_set "$name" ok; HOOKS_STAGED=1; log "hook $name: copy staged"
@@ -435,16 +444,22 @@ freeze_and_snapshot() {
   FREEZE_ACTIVE=1
   tick; t0=$TICK
   for m in "${FREEZE_ORDER[@]}"; do
-    if "$FSFREEZE" -f "$m" 2>"$TMPD/err" 9>&-; then FROZEN+=("$m"); else failmsg="fsfreeze -f $m failed"; break; fi
+    # record BEFORE freezing: a signal handled right after fsfreeze returns must still find it in FROZEN
+    FROZEN+=("$m")
+    if ! "$FSFREEZE" -f "$m" 2>"$TMPD/err" 9>&-; then
+      FROZEN=("${FROZEN[@]:0:${#FROZEN[@]}-1}"); failmsg="fsfreeze -f $m failed"; break
+    fi
   done
   if [ -z "$failmsg" ]; then
     for lv in "${SNAP_LVS[@]}"; do
-      if "$LVCREATE" -s -y -A n -n "rmmb_${lv#*/}" -L "${SNAP_COW[$lv]}b" "/dev/$lv" >"$TMPD/lvout" 2>"$TMPD/err" 9>&-; then
-        SNAP_CREATED+=("${lv%/*}/rmmb_${lv#*/}")
-      else failmsg="lvcreate for $lv failed"; break; fi
+      # record BEFORE creating (remove_snapshots tolerates a name that never came to exist)
+      SNAP_CREATED+=("${lv%/*}/rmmb_${lv#*/}")
+      if ! "$LVCREATE" -s -y -A n -n "rmmb_${lv#*/}" -L "${SNAP_COW[$lv]}b" "/dev/$lv" >"$TMPD/lvout" 2>"$TMPD/err" 9>&-; then
+        failmsg="lvcreate for $lv failed"; break
+      fi
     done
   fi
-  if [ -z "$failmsg" ] && [ -n "${RMM_BACKUP_TEST_SLEEP_IN_FREEZE:-}" ]; then sleep "$RMM_BACKUP_TEST_SLEEP_IN_FREEZE"; fi
+  if [ -z "$failmsg" ] && [ -n "${RMM_BACKUP_TEST_SLEEP_IN_FREEZE:-}" ]; then sleep "$RMM_BACKUP_TEST_SLEEP_IN_FREEZE" 9>&- & wait $!; fi   # wait: a trapped signal is handled at once
   thaw_all
   tick; t1=$TICK
   FREEZE_ACTIVE=0
@@ -599,6 +614,7 @@ prepare_snapshots() {
 }
 
 cleanup() {
+  trap '' INT TERM HUP   # a second signal must not interrupt the cleanup
   consistency_cleanup   # first: thaw anything frozen, so the log/report below cannot hang
   [ "$REPORTED" = 1 ] || report_done error "runner exited unexpectedly (see log)"
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT"; then umount "$NFS_MNT" || umount -l "$NFS_MNT"; fi
