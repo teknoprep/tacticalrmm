@@ -22,6 +22,8 @@
 #                                          snapshots exist (to test the watchdog)
 #   RMM_BACKUP_TEST_VERIFY_IMAGE=1         after each image backup, compare sha256 of the restic
 #                                          dump with the still-existing snapshot LV (log only)
+# PostgreSQL hooks run a CHECKPOINT before the freeze (no backup mode, no backup_label): the result is
+# crash-consistent ("crash"); "app" needs a MariaDB (FTWRL held over the snapshot) or sqlite (.backup) hook.
 # Result keys added to the report: consistency_achieved (none|crash|app|inconsistent),
 # snapshot_backend (lvm|unsupported|none), freeze_ms, hook_results ({"postgres:db":"ok|failed"}).
 set -uo pipefail
@@ -114,7 +116,7 @@ fail() { report_done error "$1"; exit 1; }
 TMPD=""                       # tmpfs scratch dir (/run): fifos, plan, watchdog flag. Never a frozen fs.
 FROZEN=(); SNAP_CREATED=()    # mounts currently frozen / "vg/rmmb_lv" snapshots created by this run
 WD_PID=""; USE_SNAP=0; HOOKS_STAGED=0; POST_FAIL=0; WD_FIRED=0
-declare -A HOOK_PID=() SESS_W=() SESS_R=() PG_VER=()
+declare -A HOOK_PID=() SESS_W=() SESS_R=()
 IMG_SNAPS=(); IMG_FAIL=""
 H_TYPE=(); H_DB=(); H_PATH=(); H_NAME=()
 SNAP_LVS=(); SNAP_WHY=""; FREEZE_ORDER=(); PARTIAL_LIVE=""
@@ -263,19 +265,9 @@ pre_hooks() {
   for i in "${!H_TYPE[@]}"; do
     t=${H_TYPE[$i]}; d=${H_DB[$i]}; p=${H_PATH[$i]}; name=${H_NAME[$i]}
     case $t in
-      postgres)
+      postgres)   # validated here; the CHECKPOINT itself runs last, right before the freeze (below)
         if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
         command -v psql >/dev/null || { log "hook $name: psql not installed"; hook_set "$name" failed; rc=1; continue; }
-        pg_prefix; hook_session_start "pg_$d" "${PGP[@]}" psql -X -q -A -t -v ON_ERROR_STOP=1 -d "$d" || { hook_set "$name" failed; rc=1; continue; }
-        sess_send "pg_$d" 'SHOW server_version_num;'; sess_send "pg_$d" '\echo RMMB_END'
-        if ! sess_wait "pg_$d" RMMB_END 30; then log "hook $name: cannot connect: $(sess_err "pg_$d")"; hook_set "$name" failed; rc=1; continue; fi
-        ver=$(num "$(printf '%s' "$SESS_OUT" | tr -d ' \n')")
-        if [ "$ver" -ge 150000 ]; then sess_send "pg_$d" "SELECT pg_backup_start('rmm-$d', true);"
-        else sess_send "pg_$d" "SELECT pg_start_backup('rmm-$d', true, false);"; fi
-        sess_send "pg_$d" '\echo RMMB_END'
-        if ! sess_wait "pg_$d" RMMB_END 120; then log "hook $name: backup start failed: $(sess_err "pg_$d")"; hook_set "$name" failed; rc=1; continue; fi
-        PG_VER[$d]=$ver
-        log "hook $name: backup mode started (server $ver)"
         ;;
       mariadb)
         if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
@@ -305,38 +297,33 @@ pre_hooks() {
         ;;
     esac
   done
+  # PostgreSQL: no backup mode and no backup_label (without a WAL archive a label-based restore fails
+  # with "WAL ends before end of online backup"). The snapshot is crash-consistent; a CHECKPOINT just
+  # before the freeze flushes dirty buffers, which keeps crash recovery after a restore short.
+  for i in "${!H_TYPE[@]}"; do
+    [ "${H_TYPE[$i]}" = postgres ] || continue
+    d=${H_DB[$i]}; name=${H_NAME[$i]}
+    [ -z "${HOOK_RES[$name]:-}" ] || continue   # already failed above
+    pg_prefix
+    if out=$(cd / && timeout 120 "${PGP[@]}" psql -X -q -d "$d" -c 'CHECKPOINT' 2>&1 9>&-); then
+      mkdir -p "$BASE/hooks/$d"
+      printf '%s\n' "PostgreSQL restore = restore the whole datadir (data + pg_wal) from this snapshot and start it." \
+        "It recovers by crash recovery from the snapshot, exactly as after a power cut." \
+        "Do NOT place a backup_label in the datadir (there is none here, and one would make recovery fail with" \
+        "'WAL ends before end of online backup' because no WAL archive exists)." > "$BASE/hooks/$d/README.txt"
+      HOOKS_STAGED=1; hook_set "$name" ok; log "hook $name: CHECKPOINT done"
+    else
+      log "hook $name: CHECKPOINT failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"; hook_set "$name" failed; rc=1
+    fi
+  done
   return $rc
 }
 # after the thaw: end backup mode / release locks. Failures are recorded, never fatal.
 post_hooks() {
-  local i t d name line lab spc
+  local i t d name
   for i in "${!H_TYPE[@]}"; do
     t=${H_TYPE[$i]}; d=${H_DB[$i]}; name=${H_NAME[$i]}
     case $t in
-      postgres)
-        [ -n "${HOOK_PID[pg_$d]:-}" ] || { [ -n "${HOOK_RES[$name]:-}" ] || hook_set "$name" failed; continue; }
-        if [ "${PG_VER[$d]:-0}" -ge 150000 ]; then
-          sess_send "pg_$d" "SELECT replace(encode(convert_to(labelfile,'UTF8'),'base64'),E'\\n','') || ' ' || replace(encode(convert_to(coalesce(spcmapfile,''),'UTF8'),'base64'),E'\\n','') FROM pg_backup_stop();"
-        else
-          sess_send "pg_$d" "SELECT replace(encode(convert_to(labelfile,'UTF8'),'base64'),E'\\n','') || ' ' || replace(encode(convert_to(coalesce(spcmapfile,''),'UTF8'),'base64'),E'\\n','') FROM pg_stop_backup(false);"
-        fi
-        sess_send "pg_$d" '\echo RMMB_END'
-        if sess_wait "pg_$d" RMMB_END 60; then
-          line=$(printf '%s' "$SESS_OUT" | head -n 1); lab=${line%% *}; spc=${line#* }
-          mkdir -p "$BASE/hooks/$d"
-          if [ -n "$lab" ] && printf '%s' "$lab" | base64 -d > "$BASE/hooks/$d/backup_label" 2>/dev/null && [ -s "$BASE/hooks/$d/backup_label" ]; then
-            if [ -n "$spc" ] && [ "$spc" != "$line" ]; then printf '%s' "$spc" | base64 -d > "$BASE/hooks/$d/tablespace_map"; fi
-            printf '%s\n' "backup_label/tablespace_map of pg_backup_stop, taken AFTER the block-level snapshot of the whole cluster (data + pg_wal)." \
-              "The snapshot is crash-consistent: restore the datadir and start PostgreSQL WITHOUT backup_label (plain crash recovery)." \
-              "With backup_label in the datadir, recovery needs the end-of-backup WAL record, which was written after the snapshot" \
-              "(FATAL: WAL ends before end of online backup) unless that WAL comes from an archive." > "$BASE/hooks/$d/README.txt"
-            HOOKS_STAGED=1; hook_set "$name" ok; log "hook $name: backup_label saved"
-          else log "hook $name: pg_backup_stop returned no label"; hook_set "$name" failed; POST_FAIL=1; fi
-        else
-          log "hook $name: pg_backup_stop failed: $(sess_err "pg_$d")"; hook_set "$name" failed; POST_FAIL=1
-        fi
-        sess_send "pg_$d" '\q'; sess_close "pg_$d"
-        ;;
       mariadb)
         [ -n "${HOOK_PID[my_$d]:-}" ] || { [ -n "${HOOK_RES[$name]:-}" ] || hook_set "$name" failed; continue; }
         sess_send "my_$d" 'UNLOCK TABLES;'; sess_send "my_$d" "SELECT 'RMMB_END';"
@@ -570,6 +557,19 @@ consistency_fallback() { # reason — live copy for file mode, refusal for image
   log "WARNING: consistent backup not possible ($1) — copying live files, result is INCONSISTENT"
 }
 
+# "app" is claimed only for hooks that give application-level consistency: MariaDB (FLUSH TABLES WITH
+# READ LOCK held across the snapshot, released OK afterwards) and sqlite (the .backup copy was made).
+# PostgreSQL gives crash consistency only, so a PostgreSQL-only job is "crash".
+app_claim_ok() {
+  local i n=0 name
+  for i in "${!H_TYPE[@]}"; do
+    case ${H_TYPE[$i]} in
+      mariadb|sqlite) name=${H_NAME[$i]}; [ "${HOOK_RES[$name]:-}" = ok ] || return 1; n=$((n+1)) ;;
+    esac
+  done
+  [ "$n" -gt 0 ]
+}
+
 prepare_snapshots() {
   USE_SNAP=0
   local want=$CONSISTENCY; [ "$want" = none ] && want=crash   # image mode implies a snapshot
@@ -592,7 +592,7 @@ prepare_snapshots() {
   USE_SNAP=1
   if [ "$WD_FIRED" = 1 ]; then ACHIEVED=inconsistent; log "WARNING: the freeze watchdog fired (> ${FREEZE_MAX}s) — treating the snapshot as inconsistent"
   elif [ -n "$PARTIAL_LIVE" ]; then ACHIEVED=inconsistent; log "WARNING: not snapshot-able, copied live:$PARTIAL_LIVE"
-  elif [ "$CONSISTENCY" = app ] && [ ${#H_TYPE[@]} -gt 0 ] && [ "$POST_FAIL" = 0 ]; then ACHIEVED=app
+  elif [ "$CONSISTENCY" = app ] && [ "$POST_FAIL" = 0 ] && app_claim_ok; then ACHIEVED=app
   else ACHIEVED=crash; fi
   [ "$CONSISTENCY" = app ] && [ "$POST_FAIL" = 1 ] && log "WARNING: a database hook failed after the snapshot; the snapshot is crash-consistent only"
   return 0
