@@ -7,6 +7,23 @@
 # secret is in the script body, its arguments, or the TRMM audit log.
 # Needs: bash, curl or wget, base64, sha256sum; bzip2 or python3 (restic download); unzip or
 # python3 (rclone, only for SMB/FTP/SFTP); mount.nfs for NFS.
+#
+# Consistent backups (all optional; default = a plain live backup, exactly as before).
+# Env, set by the dispatcher (or the job document as J_CONSISTENCY, J_IMAGE_MODE, ...):
+#   RMM_BACKUP_CONSISTENCY  none|crash|app     (default none)
+#   RMM_BACKUP_IMAGE_MODE   off|image|both     (default off; image = image only)
+#   RMM_BACKUP_DB_HOOKS     JSON list, e.g. [{"type":"postgres","database":"odoo"},
+#                           {"type":"mariadb","database":"shop"},{"type":"sqlite","path":"/srv/x.db"}]
+#                           (needs jq; sqlserver hooks belong to the Windows runner and are skipped)
+#   RMM_BACKUP_FREEZE_MAX   seconds a filesystem may stay frozen before the watchdog thaws it (10)
+#   RMM_BACKUP_COW_PERCENT  snapshot copy-on-write size as % of the origin LV (15)
+# TEST ONLY (never set in production):
+#   RMM_BACKUP_TEST_SLEEP_IN_FREEZE=<sec>  sleep that long inside the freeze window, after the
+#                                          snapshots exist (to test the watchdog)
+#   RMM_BACKUP_TEST_VERIFY_IMAGE=1         after each image backup, compare sha256 of the restic
+#                                          dump with the still-existing snapshot LV (log only)
+# Result keys added to the report: consistency_achieved (none|crash|app|inconsistent),
+# snapshot_backend (lvm|unsupported|none), freeze_ms, hook_results ({"postgres:db":"ok|failed"}).
 set -uo pipefail
 umask 077
 
@@ -24,7 +41,23 @@ LOG="$BASE/work/run-$$.log"
 : > "$LOG"
 T0=$(date +%s)
 
-log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
+# consistency state (reported even when the feature is off)
+ACHIEVED=none; SNAP_BACKEND=none; FREEZE_MS=0
+declare -A HOOK_RES=(); HOOK_ORDER=()
+FREEZE_ACTIVE=0; LOGBUF=""
+
+# Inside the freeze window nothing may be written to a (possibly frozen) filesystem, so log lines
+# are kept in a variable and flushed after the thaw.
+log() {
+  local line; line="$(date -u +%FT%TZ) $*"
+  if [ "$FREEZE_ACTIVE" = 1 ]; then LOGBUF+="$line"$'\n'; return 0; fi
+  printf '%s\n' "$line" | tee -a "$LOG"
+}
+flush_logbuf() {
+  [ "$FREEZE_ACTIVE" = 1 ] && return 0
+  [ -n "$LOGBUF" ] && { printf '%s' "$LOGBUF" | tee -a "$LOG"; LOGBUF=""; }
+  return 0
+}
 
 # ---------------------------------------------------------------- HTTP
 http_get() { # url -> stdout
@@ -50,6 +83,15 @@ json_str() {
 }
 num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 
+hook_results_json() {
+  local out="{" n first=1
+  for n in ${HOOK_ORDER[@]+"${HOOK_ORDER[@]}"}; do
+    [ "$first" = 1 ] || out+=","; first=0
+    out+="$(json_str "$n"):$(json_str "${HOOK_RES[$n]}")"
+  done
+  printf '%s}' "$out"
+}
+
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
@@ -59,18 +101,513 @@ report_done() { # status message
   body+="\"bytes_added\":$(num "${S_ADDED:-0}"),\"total_bytes\":$(num "${S_TOTAL:-0}"),"
   body+="\"files_new\":$(num "${S_FILES_NEW:-0}"),\"snapshots\":$(num "${S_SNAPS:-0}"),"
   body+="\"snapshot_id\":$(json_str "${S_SNAP:-}"),\"duration_seconds\":$dur,"
+  body+="\"consistency_achieved\":$(json_str "$ACHIEVED"),\"snapshot_backend\":$(json_str "$SNAP_BACKEND"),"
+  body+="\"freeze_ms\":$(num "$FREEZE_MS"),\"hook_results\":$(hook_results_json),"
   body+="\"log\":$(json_str "$(tail -n 300 "$LOG")")}"
   http_post_json "$API/backup/agent/report/" "$body" || echo "could not post the result to $API"
   REPORTED=1
 }
 fail() { report_done error "$1"; exit 1; }
 
+# ---------------------------------------------------------------- consistent backups (LVM snapshots)
+# State. Everything here is idempotent so the EXIT trap can run it twice.
+TMPD=""                       # tmpfs scratch dir (/run): fifos, plan, watchdog flag. Never a frozen fs.
+FROZEN=(); SNAP_CREATED=()    # mounts currently frozen / "vg/rmmb_lv" snapshots created by this run
+WD_PID=""; USE_SNAP=0; HOOKS_STAGED=0; POST_FAIL=0; WD_FIRED=0
+declare -A HOOK_PID=() SESS_W=() SESS_R=() PG_VER=()
+IMG_SNAPS=(); IMG_FAIL=""
+H_TYPE=(); H_DB=(); H_PATH=(); H_NAME=()
+SNAP_LVS=(); SNAP_WHY=""; FREEZE_ORDER=(); PARTIAL_LIVE=""
+declare -A SNAP_MNT_LV=() SNAP_LV_MNT=() SNAP_LV_FS=() SNAP_COW=() MNT_FS=() MNT_SRC=()
+ALL_MNTS=()
+
+# LVM warns about the inherited host-lock fd 9 on every call; give its tools no such fd
+lvs() { command lvs "$@" 9>&-; }
+vgs() { command vgs "$@" 9>&-; }
+pvs() { command pvs "$@" 9>&-; }
+lvremove() { command lvremove "$@" 9>&-; }
+vgcfgbackup() { command vgcfgbackup "$@" 9>&-; }
+
+tick() { # sets TICK to epoch milliseconds (no fork when bash has EPOCHREALTIME)
+  if [ -n "${EPOCHREALTIME:-}" ]; then TICK=$(( ${EPOCHREALTIME/[.,]/} / 1000 ))
+  else TICK=$(( $(date +%s%N) / 1000000 )); fi
+}
+
+close_fds() { # in a subshell: drop every inherited fd >2 (flock fd 9, hook fifos) so a detached child holds nothing
+  local f n
+  for f in /proc/self/fd/*; do
+    n=${f##*/}
+    case $n in 0|1|2|255|'') ;; *) eval "exec $n>&-" 2>/dev/null ;; esac
+  done
+}
+
+# The watchdog is a separate session and does not depend on the runner: after FREEZE_MAX it
+# thaws every frozen mount and kills the hook sessions; if the runner is dead it also removes
+# the snapshots and the scratch dir.
+WD_CODE='
+secs=$1; rpid=$2; hpids=$3; snaps=$4; tmpd=$5; shift 5
+trap '"'"'kill "$sp" 2>/dev/null; exit 0'"'"' TERM
+sleep "$secs" & sp=$!
+wait "$sp"
+: > "$tmpd/wd_fired" 2>/dev/null
+for m in "$@"; do fsfreeze -u "$m" >/dev/null 2>&1; done
+for p in $hpids; do pkill -TERM -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; done
+if ! kill -0 "$rpid" 2>/dev/null; then
+  for s in $snaps; do lvremove -f "$s" >/dev/null 2>&1; done
+  rm -rf "$tmpd"
+fi
+'
+
+hook_names() { [ ${#HOOK_PID[@]} -gt 0 ] && printf '%s\n' "${!HOOK_PID[@]}"; return 0; }
+
+start_watchdog() {
+  local lv snaps="" hp="" n
+  for lv in "${SNAP_LVS[@]}"; do snaps+=" ${lv%/*}/rmmb_${lv#*/}"; done
+  for n in $(hook_names); do hp+=" ${HOOK_PID[$n]}"; done
+  rm -f "$TMPD/wd_fired"
+  ( close_fds; exec setsid bash -c "$WD_CODE" rmmb-watchdog "$FREEZE_MAX" "$$" "$hp" "$snaps" "$TMPD" \
+      "${FREEZE_ORDER[@]}" </dev/null >/dev/null 2>&1 ) &
+  WD_PID=$!
+  kill -0 "$WD_PID" 2>/dev/null
+}
+kill_watchdog() {
+  [ -n "$WD_PID" ] || return 0
+  kill "$WD_PID" 2>/dev/null   # its TERM trap stops the sleep and exits without thawing
+  WD_PID=""
+}
+
+thaw_all() { # thaw every mount we froze, children first
+  local i m
+  for (( i=${#FROZEN[@]}-1; i>=0; i-- )); do
+    m=${FROZEN[$i]}
+    "${FSFREEZE:-fsfreeze}" -u "$m" 2>/dev/null || log "fsfreeze -u $m: failed (already thawed?)"
+  done
+  FROZEN=()
+}
+
+remove_snapshots() {
+  local s tries
+  for s in ${SNAP_CREATED[@]+"${SNAP_CREATED[@]}"}; do
+    tries=0
+    until lvremove -f "$s" >/dev/null 2>&1 || ! lvs "$s" >/dev/null 2>&1; do
+      tries=$((tries+1)); [ $tries -ge 8 ] && { log "could not remove snapshot $s — remove it by hand: lvremove -f $s"; break; }
+      sleep 1
+    done
+  done
+  SNAP_CREATED=()
+}
+
+consistency_cleanup() {
+  [ -n "$TMPD$WD_PID" ] || [ ${#FROZEN[@]} -gt 0 ] || [ ${#SNAP_CREATED[@]} -gt 0 ] || [ ${#HOOK_PID[@]} -gt 0 ] || return 0
+  FREEZE_ACTIVE=0
+  thaw_all
+  kill_watchdog
+  hooks_kill
+  remove_snapshots
+  [ -d "$BASE/hooks" ] && rm -rf "$BASE/hooks" "$BASE/meta"
+  [ -n "$TMPD" ] && rm -rf "$TMPD"; TMPD=""
+  flush_logbuf
+}
+
+# ---- hook sessions: one long-lived client per hook, talking over fifos in $TMPD
+hook_session_start() { # name cmd...   (cmd runs as root unless the caller wraps it in sudo)
+  local n=$1 fdw fdr; shift
+  mkfifo "$TMPD/$n.in" "$TMPD/$n.out" || return 1
+  ( close_fds; cd / ; exec "$@" < "$TMPD/$n.in" > "$TMPD/$n.out" 2> "$TMPD/$n.err" ) &
+  HOOK_PID[$n]=$!
+  exec {fdw}<>"$TMPD/$n.in"; exec {fdr}<>"$TMPD/$n.out"   # read-write: never blocks on a dead peer
+  SESS_W[$n]=$fdw; SESS_R[$n]=$fdr
+}
+sess_send() { printf '%s\n' "$2" >&"${SESS_W[$1]}" 2>/dev/null; }
+sess_wait() { # name sentinel limit-seconds ; output lines before the sentinel in SESS_OUT
+  local n=$1 want=$2 limit=$3 line rc waited=0
+  SESS_OUT=""
+  while :; do
+    IFS= read -r -t 1 -u "${SESS_R[$n]}" line; rc=$?
+    if [ $rc -eq 0 ]; then
+      [ "$line" = "$want" ] && return 0
+      SESS_OUT+="$line"$'\n'
+    elif [ $rc -gt 128 ]; then
+      waited=$((waited+1))
+      kill -0 "${HOOK_PID[$n]}" 2>/dev/null || return 1
+      [ "$waited" -ge "$limit" ] && return 1
+    else return 1; fi
+  done
+}
+sess_err() { [ -s "$TMPD/$1.err" ] && tr '\n' ' ' < "$TMPD/$1.err" | cut -c1-300; }
+sess_close() { # name — close our ends, kill the client
+  local n=$1 fd
+  if [ -n "${HOOK_PID[$n]:-}" ]; then
+    pkill -TERM -P "${HOOK_PID[$n]}" 2>/dev/null; kill "${HOOK_PID[$n]}" 2>/dev/null
+    unset "HOOK_PID[$n]"
+  fi
+  if [ -n "${SESS_W[$n]:-}" ]; then fd=${SESS_W[$n]}; exec {fd}>&-; unset "SESS_W[$n]"; fi
+  if [ -n "${SESS_R[$n]:-}" ]; then fd=${SESS_R[$n]}; exec {fd}>&-; unset "SESS_R[$n]"; fi
+}
+hooks_kill() { # idempotent; ends every session (a closed mariadb session drops its table lock)
+  local n
+  for n in $(hook_names); do
+    case $n in my_*) sess_send "$n" 'UNLOCK TABLES;' ;; esac
+    sess_close "$n"
+  done
+}
+
+pg_prefix() { if command -v sudo >/dev/null; then PGP=(sudo -n -u postgres); else PGP=(runuser -u postgres --); fi; }
+
+hook_set() { HOOK_RES[$1]=$2; local x; for x in ${HOOK_ORDER[@]+"${HOOK_ORDER[@]}"}; do [ "$x" = "$1" ] && return 0; done; HOOK_ORDER+=("$1"); }
+
+# pre-freeze part of each hook. Returns non-zero when a hook failed.
+pre_hooks() {
+  local i t d p name stage ver rc=0 dest hash bin
+  mkdir -p "$BASE/hooks"; chmod 700 "$BASE/hooks"
+  for i in "${!H_TYPE[@]}"; do
+    t=${H_TYPE[$i]}; d=${H_DB[$i]}; p=${H_PATH[$i]}; name=${H_NAME[$i]}
+    case $t in
+      postgres)
+        if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
+        command -v psql >/dev/null || { log "hook $name: psql not installed"; hook_set "$name" failed; rc=1; continue; }
+        pg_prefix; hook_session_start "pg_$d" "${PGP[@]}" psql -X -q -A -t -v ON_ERROR_STOP=1 -d "$d" || { hook_set "$name" failed; rc=1; continue; }
+        sess_send "pg_$d" 'SHOW server_version_num;'; sess_send "pg_$d" '\echo RMMB_END'
+        if ! sess_wait "pg_$d" RMMB_END 30; then log "hook $name: cannot connect: $(sess_err "pg_$d")"; hook_set "$name" failed; rc=1; continue; fi
+        ver=$(num "$(printf '%s' "$SESS_OUT" | tr -d ' \n')")
+        if [ "$ver" -ge 150000 ]; then sess_send "pg_$d" "SELECT pg_backup_start('rmm-$d', true);"
+        else sess_send "pg_$d" "SELECT pg_start_backup('rmm-$d', true, false);"; fi
+        sess_send "pg_$d" '\echo RMMB_END'
+        if ! sess_wait "pg_$d" RMMB_END 120; then log "hook $name: backup start failed: $(sess_err "pg_$d")"; hook_set "$name" failed; rc=1; continue; fi
+        PG_VER[$d]=$ver
+        log "hook $name: backup mode started (server $ver)"
+        ;;
+      mariadb)
+        if ! [[ $d =~ ^[A-Za-z0-9_.-]+$ ]]; then log "hook $name: bad database name"; hook_set "$name" failed; rc=1; continue; fi
+        bin=$(command -v mariadb || command -v mysql) || { log "hook $name: no mariadb/mysql client"; hook_set "$name" failed; rc=1; continue; }
+        command -v mariabackup >/dev/null && log "hook $name: mariabackup is installed but not used in this version; using FLUSH TABLES WITH READ LOCK + snapshot"
+        hook_session_start "my_$d" "$bin" -n -N -B -D "$d" || { hook_set "$name" failed; rc=1; continue; }
+        sess_send "my_$d" 'SELECT @@version;'; sess_send "my_$d" "SELECT 'RMMB_END';"
+        if ! sess_wait "my_$d" RMMB_END 30; then log "hook $name: cannot connect: $(sess_err "my_$d")"; hook_set "$name" failed; rc=1; continue; fi
+        ver=${SESS_OUT%%.*}
+        sess_send "my_$d" 'FLUSH TABLES WITH READ LOCK;'; sess_send "my_$d" "SELECT 'RMMB_END';"
+        if ! sess_wait "my_$d" RMMB_END 90; then log "hook $name: could not take the global read lock: $(sess_err "my_$d")"; hook_set "$name" failed; rc=1; continue; fi
+        if [ "$(num "${ver//[!0-9]/}")" -ge 11 ]; then stage='SHOW BINLOG STATUS;'; else stage='SHOW MASTER STATUS;'; fi
+        sess_send "my_$d" "$stage"; sess_send "my_$d" "SELECT 'RMMB_END';"
+        if ! sess_wait "my_$d" RMMB_END 30; then log "hook $name: $stage failed: $(sess_err "my_$d")"; hook_set "$name" failed; rc=1; continue; fi
+        mkdir -p "$BASE/hooks/$d"
+        { printf '# %s at %s (server %s)\n' "${stage%;}" "$(date -u +%FT%TZ)" "$ver"; if [ -n "$SESS_OUT" ]; then printf '%s' "$SESS_OUT"; else echo "(binary logging is off)"; fi; } > "$BASE/hooks/$d/binlog_status"
+        HOOKS_STAGED=1
+        log "hook $name: global read lock held"
+        ;;
+      sqlite)
+        hash=$(printf '%s' "$p" | cksum | cut -d' ' -f1)
+        if [ -z "$p" ] || [[ $p == *\'* ]] || [ ! -f "$p" ]; then log "hook $name: database file missing or unsafe name"; hook_set "$name" failed; rc=1; continue; fi
+        command -v sqlite3 >/dev/null || { log "hook $name: sqlite3 not installed"; hook_set "$name" failed; rc=1; continue; }
+        dest="$BASE/hooks/sqlite-$hash/${p##*/}"; mkdir -p "${dest%/*}"; rm -f "$dest"
+        if sqlite3 "$p" ".backup '$dest'" 2>>"$LOG"; then hook_set "$name" ok; HOOKS_STAGED=1; log "hook $name: copy staged"
+        else log "hook $name: sqlite3 .backup failed"; hook_set "$name" failed; rc=1; fi
+        ;;
+    esac
+  done
+  return $rc
+}
+# after the thaw: end backup mode / release locks. Failures are recorded, never fatal.
+post_hooks() {
+  local i t d name line lab spc
+  for i in "${!H_TYPE[@]}"; do
+    t=${H_TYPE[$i]}; d=${H_DB[$i]}; name=${H_NAME[$i]}
+    case $t in
+      postgres)
+        [ -n "${HOOK_PID[pg_$d]:-}" ] || { [ -n "${HOOK_RES[$name]:-}" ] || hook_set "$name" failed; continue; }
+        if [ "${PG_VER[$d]:-0}" -ge 150000 ]; then
+          sess_send "pg_$d" "SELECT replace(encode(convert_to(labelfile,'UTF8'),'base64'),E'\\n','') || ' ' || replace(encode(convert_to(coalesce(spcmapfile,''),'UTF8'),'base64'),E'\\n','') FROM pg_backup_stop();"
+        else
+          sess_send "pg_$d" "SELECT replace(encode(convert_to(labelfile,'UTF8'),'base64'),E'\\n','') || ' ' || replace(encode(convert_to(coalesce(spcmapfile,''),'UTF8'),'base64'),E'\\n','') FROM pg_stop_backup(false);"
+        fi
+        sess_send "pg_$d" '\echo RMMB_END'
+        if sess_wait "pg_$d" RMMB_END 60; then
+          line=$(printf '%s' "$SESS_OUT" | head -n 1); lab=${line%% *}; spc=${line#* }
+          mkdir -p "$BASE/hooks/$d"
+          if [ -n "$lab" ] && printf '%s' "$lab" | base64 -d > "$BASE/hooks/$d/backup_label" 2>/dev/null && [ -s "$BASE/hooks/$d/backup_label" ]; then
+            if [ -n "$spc" ] && [ "$spc" != "$line" ]; then printf '%s' "$spc" | base64 -d > "$BASE/hooks/$d/tablespace_map"; fi
+            printf '%s\n' "backup_label/tablespace_map of pg_backup_stop, taken AFTER the block-level snapshot of the whole cluster (data + pg_wal)." \
+              "The snapshot is crash-consistent: restore the datadir and start PostgreSQL WITHOUT backup_label (plain crash recovery)." \
+              "With backup_label in the datadir, recovery needs the end-of-backup WAL record, which was written after the snapshot" \
+              "(FATAL: WAL ends before end of online backup) unless that WAL comes from an archive." > "$BASE/hooks/$d/README.txt"
+            HOOKS_STAGED=1; hook_set "$name" ok; log "hook $name: backup_label saved"
+          else log "hook $name: pg_backup_stop returned no label"; hook_set "$name" failed; POST_FAIL=1; fi
+        else
+          log "hook $name: pg_backup_stop failed: $(sess_err "pg_$d")"; hook_set "$name" failed; POST_FAIL=1
+        fi
+        sess_send "pg_$d" '\q'; sess_close "pg_$d"
+        ;;
+      mariadb)
+        [ -n "${HOOK_PID[my_$d]:-}" ] || { [ -n "${HOOK_RES[$name]:-}" ] || hook_set "$name" failed; continue; }
+        sess_send "my_$d" 'UNLOCK TABLES;'; sess_send "my_$d" "SELECT 'RMMB_END';"
+        if sess_wait "my_$d" RMMB_END 30; then hook_set "$name" ok; log "hook $name: lock released"
+        else log "hook $name: UNLOCK failed (session closed instead)"; hook_set "$name" failed; POST_FAIL=1; fi
+        sess_close "my_$d"
+        ;;
+    esac
+  done
+}
+
+# ---- resolving paths to LVM volumes
+load_mounts() {
+  local t fs src
+  ALL_MNTS=(); MNT_FS=(); MNT_SRC=()
+  while IFS=' ' read -r t fs src; do
+    printf -v t '%b' "$t"
+    [ -n "${MNT_FS[$t]+x}" ] || ALL_MNTS+=("$t")
+    MNT_FS[$t]=$fs; MNT_SRC[$t]=$src
+  done < <(findmnt -rn -o TARGET,FSTYPE,SOURCE)
+}
+under() { # child parent
+  if [ "$2" = / ]; then [ "$1" != / ]; else [[ $1 == "$2"/* ]]; fi
+}
+is_real_fs() { case "$1" in ext2|ext3|ext4|xfs|btrfs|zfs|vfat|exfat|ntfs|ntfs3|f2fs|jfs|reiserfs|nfs|nfs4|cifs|smb3|fuseblk) return 0 ;; esac; return 1; }
+
+# classify one mount point: 0 = snapshot-able LVM ext4/xfs (recorded), 1 = not
+lvm_classify() {
+  local t=$1 fs=${MNT_FS[$1]:-} src=${MNT_SRC[$1]:-} info vg lv attr
+  SNAP_WHY=""
+  case $fs in ext4|xfs) ;; *) SNAP_WHY="$t is $fs (only ext4/xfs on LVM can be snapshotted)"; return 1 ;; esac
+  case $src in /dev/*) ;; *) SNAP_WHY="$t is on $src, not an LVM volume"; return 1 ;; esac
+  info=$(lvs --noheadings --separator '|' -o vg_name,lv_name,lv_attr "$src" 2>/dev/null | head -n 1 | tr -d ' ')
+  [ -n "$info" ] || { SNAP_WHY="$t ($src) is not an LVM logical volume"; return 1; }
+  IFS='|' read -r vg lv attr <<< "$info"
+  case ${attr:0:1} in -|o) ;; *) SNAP_WHY="$t ($vg/$lv) is a $attr volume (thin/snapshot/cache volumes are not supported)"; return 1 ;; esac
+  if [ -z "${SNAP_LV_MNT[$vg/$lv]:-}" ]; then
+    SNAP_LVS+=("$vg/$lv"); SNAP_LV_MNT[$vg/$lv]=$t; SNAP_LV_FS[$vg/$lv]=$fs; SNAP_MNT_LV[$t]="$vg/$lv"
+  fi
+  return 0
+}
+
+resolve_snapshots() { # fills SNAP_*; returns 1 with SNAP_WHY when this job cannot be snapshotted
+  local p rp cont m
+  SNAP_LVS=(); SNAP_LV_MNT=(); SNAP_LV_FS=(); SNAP_MNT_LV=(); PARTIAL_LIVE=""
+  local tool
+  for tool in lvs vgs lvcreate lvremove fsfreeze findmnt unshare chroot; do
+    command -v "$tool" >/dev/null || { SNAP_WHY="$tool is not installed"; return 1; }
+  done
+  load_mounts
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    rp=$(readlink -f "$p") || rp=$p
+    cont=$(findmnt -n -o TARGET -T "$rp" 2>/dev/null | head -n 1); printf -v cont '%b' "$cont"
+    [ -n "$cont" ] || { SNAP_WHY="cannot find the mount holding $p"; return 1; }
+    [ -n "${SNAP_MNT_LV[$cont]:-}" ] || lvm_classify "$cont" || return 1
+    # mounts below the path: restic would cross into them, so they must show the snapshot too
+    for m in "${ALL_MNTS[@]}"; do
+      under "$m" "$rp" || continue
+      [ -n "${SNAP_MNT_LV[$m]:-}" ] && continue
+      is_real_fs "${MNT_FS[$m]}" || continue
+      if lvm_classify "$m"; then :; else
+        PARTIAL_LIVE+=" $m(${MNT_FS[$m]})"
+      fi
+    done
+  done < "$BASE/work/paths"
+  [ ${#SNAP_LVS[@]} -gt 0 ] || { SNAP_WHY="no snapshot-able volume holds the paths"; return 1; }
+  return 0
+}
+
+sweep_stale() { # leftovers of a killed runner (we hold the host lock, so none can be live)
+  local lv vg seen=" " name attr
+  for lv in "${SNAP_LVS[@]}"; do
+    vg=${lv%/*}; case $seen in *" $vg "*) continue ;; esac; seen+="$vg "
+    while read -r name attr; do
+      case $name in rmmb_*) case ${attr:0:1} in s|S) log "removing stale snapshot $vg/$name"; lvremove -f "$vg/$name" >>"$LOG" 2>&1 ;; esac ;; esac
+    done < <(lvs --noheadings -o lv_name,lv_attr "$vg" 2>/dev/null)
+  done
+  find /run -maxdepth 1 -name 'rmmb.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+}
+
+space_check() { # cow = origin * COW_PERCENT / 100, per VG; never freeze when it does not fit
+  local lv vg size ext cow free; declare -A need=()
+  for lv in "${SNAP_LVS[@]}"; do
+    vg=${lv%/*}
+    size=$(lvs --noheadings --nosuffix --units b -o lv_size "$lv" | tr -d ' '); size=${size%%.*}
+    ext=$(vgs --noheadings --nosuffix --units b -o vg_extent_size "$vg" | tr -d ' '); ext=${ext%%.*}
+    size=$(num "$size"); ext=$(num "$ext"); [ "$ext" -gt 0 ] || ext=4194304
+    cow=$(( size * COW_PERCENT / 100 )); [ "$cow" -lt 4194304 ] && cow=4194304
+    cow=$(( (cow + ext - 1) / ext * ext ))
+    SNAP_COW[$lv]=$cow; need[$vg]=$(( ${need[$vg]:-0} + cow ))
+  done
+  for vg in "${!need[@]}"; do
+    free=$(vgs --noheadings --nosuffix --units b -o vg_free "$vg" | tr -d ' '); free=$(num "${free%%.*}")
+    if [ "${need[$vg]}" -gt "$free" ]; then
+      SNAP_WHY="not enough free space in VG $vg for snapshots: need ${need[$vg]} bytes (${COW_PERCENT}% of the volumes), $free free"
+      return 1
+    fi
+  done
+  return 0
+}
+
+# ---- the freeze window. Nothing in here writes to disk: logs are buffered, scratch is tmpfs.
+freeze_and_snapshot() {
+  local m lv failmsg="" t0 t1 snap
+  mapfile -t FREEZE_ORDER < <(for m in "${!SNAP_MNT_LV[@]}"; do printf '%s\n' "$m"; done | LC_ALL=C sort)
+  FSFREEZE=$(command -v fsfreeze); LVCREATE=$(command -v lvcreate)
+  start_watchdog || { SNAP_WHY="could not start the freeze watchdog"; return 1; }
+  FREEZE_ACTIVE=1
+  tick; t0=$TICK
+  for m in "${FREEZE_ORDER[@]}"; do
+    if "$FSFREEZE" -f "$m" 2>"$TMPD/err" 9>&-; then FROZEN+=("$m"); else failmsg="fsfreeze -f $m failed"; break; fi
+  done
+  if [ -z "$failmsg" ]; then
+    for lv in "${SNAP_LVS[@]}"; do
+      if "$LVCREATE" -s -y -A n -n "rmmb_${lv#*/}" -L "${SNAP_COW[$lv]}b" "/dev/$lv" >"$TMPD/lvout" 2>"$TMPD/err" 9>&-; then
+        SNAP_CREATED+=("${lv%/*}/rmmb_${lv#*/}")
+      else failmsg="lvcreate for $lv failed"; break; fi
+    done
+  fi
+  if [ -z "$failmsg" ] && [ -n "${RMM_BACKUP_TEST_SLEEP_IN_FREEZE:-}" ]; then sleep "$RMM_BACKUP_TEST_SLEEP_IN_FREEZE"; fi
+  thaw_all
+  tick; t1=$TICK
+  FREEZE_ACTIVE=0
+  kill_watchdog
+  FREEZE_MS=$(( t1 - t0 ))
+  [ -e "$TMPD/wd_fired" ] && WD_FIRED=1
+  flush_logbuf
+  if [ -n "$failmsg" ]; then
+    SNAP_WHY="$failmsg: $(tr '\n' ' ' < "$TMPD/err" 2>/dev/null | cut -c1-300)"
+    remove_snapshots
+    return 1
+  fi
+  command -v udevadm >/dev/null && udevadm settle -t 10 2>/dev/null
+  for snap in "${SNAP_CREATED[@]}"; do
+    [ -b "/dev/$snap" ] || { SNAP_WHY="snapshot device /dev/$snap did not appear"; remove_snapshots; return 1; }
+  done
+  log "snapshots created: ${SNAP_CREATED[*]}; filesystems frozen for ${FREEZE_MS} ms"
+  return 0
+}
+
+# ---- file mode on the snapshots: a private mount namespace shows each snapshot at the original
+# mount point, so restic records the original paths. The chroot is a copy of "/" with the
+# snapshots bound in; the runner's own work dir (and a local repository) stay live and writable.
+build_ns_plan() {
+  local NR="$TMPD/nr" SD="$TMPD/snap" plan="$TMPD/plan" s m x i=0 top lv
+  mkdir -p "$NR" "$SD"
+  printf 'R\t/\t%s\n' "$NR" > "$plan"
+  mapfile -t SORTED < <(for s in "${!SNAP_MNT_LV[@]}"; do printf '%d %s\n' "${#s}" "$s"; done | sort -n | cut -d' ' -f2-)
+  for s in "${SORTED[@]}"; do
+    lv=${SNAP_MNT_LV[$s]}; i=$((i+1))
+    printf 'M\t%s\t/dev/%s/rmmb_%s\t%s\n' "${SNAP_LV_FS[$lv]}" "${lv%/*}" "${lv#*/}" "$SD/$i" >> "$plan"
+    printf 'B\t%s\t%s\n' "$SD/$i" "$NR$s" >> "$plan"
+    for m in "${ALL_MNTS[@]}"; do               # live mounts that sat below this one come back
+      under "$m" "$s" || continue
+      [ -n "${SNAP_MNT_LV[$m]:-}" ] && continue
+      top=1
+      for x in "${ALL_MNTS[@]}"; do under "$x" "$s" && under "$m" "$x" && { top=0; break; }; done
+      [ $top = 1 ] && printf 'R\t%s\t%s\n' "$m" "$NR$m" >> "$plan"
+    done
+  done
+  printf 'R\t%s\t%s\n' "$BASE" "$NR$BASE" >> "$plan"
+  case "$J_D_PROVIDER" in local) printf 'R\t%s\t%s\n' "$RESTIC_REPOSITORY" "$NR$RESTIC_REPOSITORY" >> "$plan" ;; esac
+}
+NS_INNER='
+plan=$1; nr=$2; shift 2
+while IFS=$'"'"'\t'"'"' read -r op a b c; do
+  case $op in
+    M) mkdir -p "$c"
+       if [ "$a" = xfs ]; then o=ro,nouuid,norecovery; else o=ro,noload; fi
+       mount -t "$a" -o "$o" "$b" "$c" || { echo "namespace setup: mount $b failed" >&2; exit 97; } ;;
+    B) mount --bind "$a" "$b" || { echo "namespace setup: bind $a failed" >&2; exit 97; } ;;
+    R) mount --rbind "$a" "$b" || { echo "namespace setup: rbind $a failed" >&2; exit 97; } ;;
+  esac
+done < "$plan"
+exec chroot "$nr" "$@"
+'
+
+# ---- image mode
+image_backup() { # one restic snapshot per snapshotted LV (stdin), then the metadata
+  local lv vg n name js sid h1 h2
+  for lv in "${SNAP_LVS[@]}"; do
+    vg=${lv%/*}; n=${lv#*/}; name="$vg-$n.img"; js="$BASE/work/image-$vg-$n.json"
+    log "image backup: /dev/$vg/rmmb_$n -> $name"
+    r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image ${LIMIT[@]+"${LIMIT[@]}"} \
+      --stdin-from-command --stdin-filename "$name" -- dd "if=/dev/$vg/rmmb_$n" bs=4M status=none > "$js" 2>>"$LOG"
+    rc=$?
+    summary=$(grep '"message_type":"summary"' "$js" | tail -n 1)
+    [ $rc -eq 0 ] || { grep '"message_type":"error"' "$js" | head -n 5 >> "$LOG"; IMG_FAIL="image of $lv failed (exit $rc)"; return 1; }
+    sid=$(field snapshot_id)
+    IMG_SNAPS+=("${sid:0:8}")
+    S_ADDED=$(( $(num "${S_ADDED:-0}") + $(num "$(field data_added_packed)") ))
+    S_TOTAL=$(( $(num "${S_TOTAL:-0}") + $(num "$(field total_bytes_processed)") ))
+    S_FILES_NEW=$(( $(num "${S_FILES_NEW:-0}") + $(num "$(field files_new)") ))
+    [ -n "${S_SNAP:-}" ] || S_SNAP=${sid:0:8}
+    if [ "${RMM_BACKUP_TEST_VERIFY_IMAGE:-}" = 1 ]; then   # TEST ONLY
+      h1=$(r dump "$sid" "/$name" 2>>"$LOG" | sha256sum | cut -d' ' -f1)
+      h2=$(dd "if=/dev/$vg/rmmb_$n" bs=4M status=none | sha256sum | cut -d' ' -f1)
+      if [ "$h1" = "$h2" ]; then log "image-verify $name: MATCH sha256=$h1"; else log "image-verify $name: MISMATCH restic=$h1 lv=$h2"; fi
+    fi
+  done
+  return 0
+}
+
+meta_backup() {
+  local md="$BASE/meta" lv vg pv disk seen=" "
+  rm -rf "$md"; mkdir -p "$md"
+  for lv in "${SNAP_LVS[@]}"; do
+    vg=${lv%/*}; case $seen in *" $vg "*) continue ;; esac; seen+="$vg "
+    vgcfgbackup -f "$md/vgcfg-$vg.conf" "$vg" >>"$LOG" 2>&1 || log "metadata: vgcfgbackup $vg failed"
+    for pv in $(pvs --noheadings -o pv_name -S "vg_name=$vg" 2>/dev/null); do
+      disk=$(lsblk -no PKNAME "$pv" 2>/dev/null | head -n 1); [ -n "$disk" ] && disk=/dev/$disk || disk=$pv
+      sfdisk -d "$disk" > "$md/sfdisk-${disk##*/}.txt" 2>>"$LOG" || log "metadata: sfdisk -d $disk: no partition table (whole-disk PV?)"
+    done
+  done
+  blkid > "$md/blkid.txt" 2>/dev/null
+  cp -p /etc/fstab "$md/fstab" 2>/dev/null
+  { lvs -a -o+devices,lv_uuid; echo; vgs; echo; pvs; } > "$md/lvm.txt" 2>&1
+  { findmnt; echo; cat /proc/mounts; } > "$md/mounts.txt" 2>&1
+  r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image-meta "$md" > "$BASE/work/meta.json" 2>>"$LOG" \
+    || { log "metadata backup failed"; return 1; }
+  log "metadata backed up"
+  return 0
+}
+
+# ---- orchestration: sets USE_SNAP=1 when snapshots exist. Never freezes unless the space check passed.
+consistency_fallback() { # reason — live copy for file mode, refusal for image mode
+  ACHIEVED=inconsistent
+  hooks_kill
+  if [ "$IMAGE_MODE" != off ]; then fail "image backup needs an LVM snapshot, which is not possible: $1"; fi
+  log "WARNING: consistent backup not possible ($1) — copying live files, result is INCONSISTENT"
+}
+
+prepare_snapshots() {
+  USE_SNAP=0
+  local want=$CONSISTENCY; [ "$want" = none ] && want=crash   # image mode implies a snapshot
+  TMPD=$(mktemp -d /run/rmmb.XXXXXX 2>/dev/null) && [ "$(findmnt -n -o FSTYPE -T "$TMPD")" = tmpfs ] \
+    || { TMPD=$(mktemp -d /dev/shm/rmmb.XXXXXX 2>/dev/null) || { SNAP_BACKEND=unsupported; consistency_fallback "no tmpfs scratch space in /run or /dev/shm"; return 0; }; }
+  chmod 700 "$TMPD"
+  if ! resolve_snapshots; then
+    SNAP_BACKEND=unsupported
+    consistency_fallback "$SNAP_WHY"; return 0
+  fi
+  SNAP_BACKEND=lvm
+  if [ "$IMAGE_MODE" != off ] && [ -n "$PARTIAL_LIVE" ]; then log "note: image mode covers the LVM volumes only; other mounts below the paths are not imaged:$PARTIAL_LIVE"; fi
+  sweep_stale
+  if ! space_check; then consistency_fallback "$SNAP_WHY"; return 0; fi
+  if [ "$CONSISTENCY" = app ] && [ ${#H_TYPE[@]} -gt 0 ]; then
+    if ! pre_hooks; then consistency_fallback "a database hook failed"; return 0; fi
+  fi
+  if ! freeze_and_snapshot; then consistency_fallback "$SNAP_WHY"; return 0; fi
+  [ "$CONSISTENCY" = app ] && [ ${#H_TYPE[@]} -gt 0 ] && post_hooks
+  USE_SNAP=1
+  if [ "$WD_FIRED" = 1 ]; then ACHIEVED=inconsistent; log "WARNING: the freeze watchdog fired (> ${FREEZE_MAX}s) — treating the snapshot as inconsistent"
+  elif [ -n "$PARTIAL_LIVE" ]; then ACHIEVED=inconsistent; log "WARNING: not snapshot-able, copied live:$PARTIAL_LIVE"
+  elif [ "$CONSISTENCY" = app ] && [ ${#H_TYPE[@]} -gt 0 ] && [ "$POST_FAIL" = 0 ]; then ACHIEVED=app
+  else ACHIEVED=crash; fi
+  [ "$CONSISTENCY" = app ] && [ "$POST_FAIL" = 1 ] && log "WARNING: a database hook failed after the snapshot; the snapshot is crash-consistent only"
+  return 0
+}
+
 cleanup() {
+  consistency_cleanup   # first: thaw anything frozen, so the log/report below cannot hang
   [ "$REPORTED" = 1 ] || report_done error "runner exited unexpectedly (see log)"
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT"; then umount "$NFS_MNT" || umount -l "$NFS_MNT"; fi
-  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$LOG"
+  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # one runner at a time per host: a second job waits (up to 2h) instead of failing
 exec 9>"$BASE/lock"
@@ -95,6 +632,32 @@ done <<< "$DOC"
 unset DOC
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
 log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER"
+
+# ---------------------------------------------------------------- consistency settings
+cfg() { local e="RMM_BACKUP_$1" j="J_$1"; printf '%s' "${!e:-${!j:-$2}}"; }
+CONSISTENCY=$(cfg CONSISTENCY none | tr A-Z a-z)
+IMAGE_MODE=$(cfg IMAGE_MODE off | tr A-Z a-z)
+DB_HOOKS=$(cfg DB_HOOKS '')
+FREEZE_MAX=$(cfg FREEZE_MAX 10)
+COW_PERCENT=$(cfg COW_PERCENT 15)
+case $CONSISTENCY in none|crash|app) ;; *) fail "RMM_BACKUP_CONSISTENCY must be none, crash or app (got '$CONSISTENCY')" ;; esac
+case $IMAGE_MODE in off|image|both) ;; *) fail "RMM_BACKUP_IMAGE_MODE must be off, image or both (got '$IMAGE_MODE')" ;; esac
+case $FREEZE_MAX in ''|*[!0-9]*|0) fail "RMM_BACKUP_FREEZE_MAX must be a whole number of seconds (got '$FREEZE_MAX')" ;; esac
+case $COW_PERCENT in ''|*[!0-9]*|0) fail "RMM_BACKUP_COW_PERCENT must be a whole number 1-100 (got '$COW_PERCENT')" ;; esac
+[ "$COW_PERCENT" -le 100 ] || COW_PERCENT=100
+if [ "$CONSISTENCY" = app ] && [ -n "$(printf '%s' "$DB_HOOKS" | tr -d ' \t\r\n')" ] && [ "$(printf '%s' "$DB_HOOKS" | tr -d ' \t\r\n')" != '[]' ]; then
+  command -v jq >/dev/null || fail "RMM_BACKUP_DB_HOOKS is set but jq is not installed on this host — install jq (apt/dnf/pacman install jq) and run the job again"
+  printf '%s' "$DB_HOOKS" | jq -e 'type=="array"' >/dev/null 2>&1 || fail "RMM_BACKUP_DB_HOOKS is not a JSON list"
+  while IFS=$'\001' read -r t d p; do
+    case $t in
+      postgres|mariadb|sqlite) H_TYPE+=("$t"); H_DB+=("$d"); H_PATH+=("$p"); H_NAME+=("$t:${d:-$p}") ;;
+      sqlserver) log "hook sqlserver:${d:-$p}: SQL Server hooks belong to the Windows runner — skipped" ;;
+      *) fail "unknown database hook type '$t' in RMM_BACKUP_DB_HOOKS" ;;
+    esac
+  done < <(printf '%s' "$DB_HOOKS" | jq -r '.[] | [(.type // ""), (.database // ""), (.path // "")] | join("\u0001")')
+elif [ -n "$DB_HOOKS" ] && [ "$CONSISTENCY" != app ]; then
+  log "database hooks are only used with consistency=app; ignoring them"
+fi
 
 # ---------------------------------------------------------------- engines (pinned + verified)
 case "$(uname -m)" in
@@ -227,27 +790,81 @@ printf '%s\n' "$J_EXCLUDES" | sed '/^$/d' > "$BASE/work/excludes"
 LIMIT=()
 [ "$(num "$J_LIMIT_UPLOAD_KIB")" -gt 0 ] && LIMIT=(--limit-upload "$J_LIMIT_UPLOAD_KIB")
 
-log "backup starting"
-r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${LIMIT[@]+"${LIMIT[@]}"} \
-  --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
-  > "$BASE/work/backup.json" 2>>"$LOG"
-rc=$?
-summary=$(grep '"message_type":"summary"' "$BASE/work/backup.json" | tail -n 1)
 field() { printf '%s' "$summary" | sed -n "s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p"; }
-# data_added_packed = what the repository actually grew by (after compression); data_added also
-# counts tree metadata uncompressed, so on a first run it exceeds the bytes processed
-S_ADDED=$(field data_added_packed); [ -n "$S_ADDED" ] || S_ADDED=$(field data_added)
-S_TOTAL=$(field total_bytes_processed)
-S_FILES_NEW=$(field files_new); S_SNAP=$(field snapshot_id); S_SNAP=${S_SNAP:0:8}
-grep '"message_type":"error"' "$BASE/work/backup.json" | head -n 20 >> "$LOG"
 
-STATUS=ok; MSG="snapshot ${S_SNAP:-?}"
-case $rc in
-  0) ;;
-  3) STATUS=warn; MSG="snapshot ${S_SNAP:-?}, but some files could not be read (see log)" ;;
-  *) fail "restic backup failed (exit $rc) — see log" ;;
-esac
-[ ${#missing[@]} -gt 0 ] && { STATUS=warn; MSG="$MSG; missing paths: ${missing[*]}"; }
+# Consistent backup: snapshot first (none = skip all of this, exactly the old live backup)
+if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then prepare_snapshots; fi
+[ "$HOOKS_STAGED" = 1 ] && [ -d "$BASE/hooks" ] && printf '%s\n' "$BASE/hooks" >> "$BASE/work/paths"
+
+live_backup() {
+  r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${LIMIT[@]+"${LIMIT[@]}"} \
+    --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
+    > "$BASE/work/backup.json" 2>>"$LOG"
+}
+snapshot_backup() { # restic inside the namespace that shows the snapshots at the original mount points
+  local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
+    ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
+  build_ns_plan
+  mkdir -p "$BASE/work/tmp"
+  TMPDIR="$BASE/work/tmp" unshare --mount --propagation private bash -c "$NS_INNER" rmmb-ns "$TMPD/plan" "$TMPD/nr" "${cmd[@]}" \
+    > "$BASE/work/backup.json" 2>>"$LOG"
+}
+
+rc=0; STATUS=ok; MSG=""
+if [ "$IMAGE_MODE" != image ]; then
+  log "backup starting"
+  if [ "$USE_SNAP" = 1 ]; then
+    log "backing up the snapshots (original paths, read-only)"
+    snapshot_backup; rc=$?
+    if [ $rc -eq 97 ]; then
+      [ "$IMAGE_MODE" = off ] || fail "could not mount the snapshots for the file backup (see log)"
+      log "WARNING: could not set up the snapshot view — falling back to a live copy, INCONSISTENT"
+      ACHIEVED=inconsistent; USE_SNAP=0
+      live_backup; rc=$?
+    fi
+  else
+    live_backup; rc=$?
+  fi
+  summary=$(grep '"message_type":"summary"' "$BASE/work/backup.json" | tail -n 1)
+  # data_added_packed = what the repository actually grew by (after compression); data_added also
+  # counts tree metadata uncompressed, so on a first run it exceeds the bytes processed
+  S_ADDED=$(field data_added_packed); [ -n "$S_ADDED" ] || S_ADDED=$(field data_added)
+  S_TOTAL=$(field total_bytes_processed)
+  S_FILES_NEW=$(field files_new); S_SNAP=$(field snapshot_id); S_SNAP=${S_SNAP:0:8}
+  grep '"message_type":"error"' "$BASE/work/backup.json" | head -n 20 >> "$LOG"
+
+  MSG="snapshot ${S_SNAP:-?}"
+  case $rc in
+    0) ;;
+    3) STATUS=warn; MSG="snapshot ${S_SNAP:-?}, but some files could not be read (see log)" ;;
+    *) fail "restic backup failed (exit $rc) — see log" ;;
+  esac
+  [ ${#missing[@]} -gt 0 ] && { STATUS=warn; MSG="$MSG; missing paths: ${missing[*]}"; }
+fi
+
+if [ "$IMAGE_MODE" != off ] && [ "$USE_SNAP" = 1 ]; then
+  if ! image_backup; then fail "$IMG_FAIL — see log"; fi
+  meta_backup || { STATUS=warn; MSG="$MSG; image metadata backup failed"; }
+  if [ "$IMAGE_MODE" = image ]; then MSG="image snapshot(s) ${IMG_SNAPS[*]}"; else MSG="$MSG; image snapshot(s) ${IMG_SNAPS[*]}"; fi
+fi
+
+if [ "$USE_SNAP" = 1 ]; then   # a snapshot whose copy-on-write area overflowed is invalid ("S")
+  for snapname in "${SNAP_CREATED[@]}"; do
+    sattr=$(lvs --noheadings -o lv_attr "$snapname" 2>/dev/null | tr -d ' ')
+    if [ "${sattr:0:1}" = S ]; then
+      STATUS=error; ACHIEVED=inconsistent
+      MSG="$MSG; SNAPSHOT $snapname OVERFLOWED during the backup — this backup is not valid, raise RMM_BACKUP_COW_PERCENT"
+    fi
+  done
+fi
+consistency_cleanup   # snapshots, scratch and staging are done with; the repo is all that remains
+if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then
+  MSG="$MSG; consistency: $ACHIEVED ($SNAP_BACKEND$([ "$USE_SNAP" = 1 ] && echo ", frozen $FREEZE_MS ms"))"
+  if [ "$ACHIEVED" = inconsistent ] && [ "$STATUS" = ok ]; then STATUS=warn; fi
+  for n in ${HOOK_ORDER[@]+"${HOOK_ORDER[@]}"}; do
+    [ "${HOOK_RES[$n]}" = ok ] || { [ "$STATUS" = ok ] && STATUS=warn; MSG="$MSG; hook $n FAILED"; }
+  done
+fi
 
 # ---------------------------------------------------------------- retention + validation
 FORGET=(forget --host "$J_HOST" --keep-daily "$J_KEEP_DAILY" --keep-weekly "$J_KEEP_WEEKLY" --keep-monthly "$J_KEEP_MONTHLY")
