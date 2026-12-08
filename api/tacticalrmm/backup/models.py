@@ -98,6 +98,8 @@ class StorageBackend(models.Model):
 
 class BackupPolicy(models.Model):
     TARGET_MODES = [("servers", "All servers in scope"), ("selected", "Selected agents")]
+    CONSISTENCY = [("none", "none"), ("crash", "crash-consistent snapshot"), ("app", "app-consistent (DB hooks)")]
+    IMAGE_MODES = [("off", "file only"), ("image", "image only"), ("both", "file and image")]
     OS_TARGETS = [("any", "Linux and Windows"), ("linux", "Linux only"), ("windows", "Windows only")]
 
     name = models.CharField(max_length=100)
@@ -124,6 +126,12 @@ class BackupPolicy(models.Model):
     target_agents = models.JSONField(default=list, blank=True)    # agent_id strings, always included
     exclude_agents = models.JSONField(default=list, blank=True)   # agent_id strings, never included
     timeout_minutes = models.PositiveIntegerField(default=360)
+    # consistency / image
+    consistency = models.CharField(max_length=10, choices=CONSISTENCY, default="none")
+    image_mode = models.CharField(max_length=10, choices=IMAGE_MODES, default="off")
+    db_hooks = models.JSONField(default=list, blank=True)         # [{"type": "postgres", "database": "x"}, ...]
+    freeze_max_seconds = models.PositiveIntegerField(default=10)
+    cow_percent = models.PositiveIntegerField(default=15)
     # when
     schedule = models.CharField(max_length=100, blank=True, default="")  # legacy cron text
     schedule_time = models.CharField(max_length=5, default="02:00")      # HH:MM, policy tz
@@ -197,6 +205,10 @@ class BackupRun(models.Model):
     files_new = models.PositiveIntegerField(default=0)
     snapshots = models.PositiveIntegerField(default=0)
     snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    consistency_achieved = models.CharField(max_length=16, blank=True, default="")
+    snapshot_backend = models.CharField(max_length=10, blank=True, default="")
+    freeze_ms = models.PositiveIntegerField(null=True, blank=True)
+    hook_results = models.JSONField(default=dict, blank=True)     # hook name -> ok | failed
     duration_seconds = models.PositiveIntegerField(default=0)
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")

@@ -30,6 +30,44 @@ def _str_list(value, field):
     return [v.strip() for v in value if v.strip()]
 
 
+DB_HOOK_TYPES = ("postgres", "mariadb", "sqlite", "sqlserver")
+DB_NAME_RE = re.compile(r"^[A-Za-z0-9_\-\.]{1,64}$")
+# the runner splits its env on "=" and builds shell commands: keep every hook value inert
+BAD_PATH_CHARS = re.compile(r"""[\s'"`;$\\|&<>(){}*?!]""")
+
+
+def _clean_db_hooks(value):
+    if not isinstance(value, list) or len(value) > 20:
+        raise serializers.ValidationError({"db_hooks": "Must be a list of at most 20 hooks."})
+    out = []
+    for hook in value:
+        if not isinstance(hook, dict):
+            raise serializers.ValidationError({"db_hooks": "Each hook must be an object."})
+        for k, v in hook.items():
+            if not isinstance(k, str) or not isinstance(v, (str, int, bool)):
+                raise serializers.ValidationError({"db_hooks": "Hook values must be text, number or true/false."})
+            for s in (k, v):
+                if isinstance(s, str) and ("{{" in s or "=" in s):
+                    raise serializers.ValidationError({"db_hooks": "Hook values cannot contain '=' or '{{'."})
+        kind = hook.get("type")
+        if kind not in DB_HOOK_TYPES:
+            raise serializers.ValidationError({"db_hooks": f"Hook type must be one of {', '.join(DB_HOOK_TYPES)}."})
+        if kind == "sqlite":
+            path = hook.get("path")
+            if not isinstance(path, str) or not path.startswith("/") or BAD_PATH_CHARS.search(path):
+                raise serializers.ValidationError(
+                    {"db_hooks": "SQLite hooks need an absolute path (starting with /) without spaces, quotes or semicolons."}
+                )
+        else:
+            db = hook.get("database")
+            if not isinstance(db, str) or not DB_NAME_RE.match(db):
+                raise serializers.ValidationError(
+                    {"db_hooks": f"{kind} hooks need a database name (letters, digits, _ - . up to 64)."}
+                )
+        out.append(hook)
+    return out
+
+
 class StorageBackendSerializer(serializers.ModelSerializer):
     provider_display = serializers.CharField(source="get_provider_display", read_only=True)
     client_name = serializers.SerializerMethodField()
@@ -118,6 +156,7 @@ class BackupPolicySerializer(serializers.ModelSerializer):
             "paths", "excludes", "windows_paths", "windows_excludes",
             "os_target", "target_mode", "target_agents", "exclude_agents",
             "schedule_time", "schedule_days", "timezone", "jitter_seconds", "timeout_minutes",
+            "consistency", "image_mode", "db_hooks", "freeze_max_seconds", "cow_percent",
             "keep_daily", "keep_weekly", "keep_monthly", "enabled", "modified_time",
         ]
         read_only_fields = ["modified_time"]
@@ -164,6 +203,22 @@ class BackupPolicySerializer(serializers.ModelSerializer):
                 ZoneInfo(data["timezone"])
             except (ZoneInfoNotFoundError, ValueError):
                 raise serializers.ValidationError({"timezone": "Unknown time zone."})
+        if "consistency" in data and data["consistency"] not in ("none", "crash", "app"):
+            raise serializers.ValidationError({"consistency": "Use none, crash or app."})
+        if "image_mode" in data and data["image_mode"] not in ("off", "image", "both"):
+            raise serializers.ValidationError({"image_mode": "Use off, image or both."})
+        if "db_hooks" in data:
+            data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
+        if "freeze_max_seconds" in data and not 1 <= data["freeze_max_seconds"] <= 60:
+            raise serializers.ValidationError({"freeze_max_seconds": "Between 1 and 60 seconds."})
+        if "cow_percent" in data and not 5 <= data["cow_percent"] <= 50:
+            raise serializers.ValidationError({"cow_percent": "Between 5 and 50 percent."})
+        consistency = data.get("consistency", getattr(inst, "consistency", "none"))
+        image_mode = data.get("image_mode", getattr(inst, "image_mode", "off"))
+        if image_mode in ("image", "both") and consistency not in ("crash", "app"):
+            raise serializers.ValidationError(
+                {"image_mode": "Image backups need a snapshot: set consistency to crash or app."}
+            )
         os_target = data.get("os_target", getattr(inst, "os_target", "any"))
         lp = data.get("paths", getattr(inst, "paths", []))
         wp = data.get("windows_paths", getattr(inst, "windows_paths", []))

@@ -503,6 +503,31 @@ class AgentReport(APIView):
     permission_classes = [AllowAny]
 
     INT_FIELDS = ("bytes_added", "total_bytes", "files_new", "snapshots", "duration_seconds")
+    CONSISTENCY_VALUES = ("none", "crash", "app", "inconsistent")
+    SNAPSHOT_BACKENDS = ("lvm", "btrfs", "zfs", "unsupported", "none")
+
+    @staticmethod
+    def _choice(value, allowed) -> str:
+        return value if isinstance(value, str) and value in allowed else ""
+
+    @staticmethod
+    def _freeze_ms(value):
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            return min(max(0, int(value)), 2_000_000_000)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    def _hook_results(value) -> dict:
+        if not isinstance(value, dict):
+            return {}
+        out = {}
+        for name, res in list(value.items())[:50]:
+            if isinstance(res, str) and res in ("ok", "failed"):
+                out[str(name)[:100]] = res
+        return out
 
     def post(self, request):
         run = _run_for_token(request)
@@ -528,7 +553,14 @@ class AgentReport(APIView):
                 pass
         run.snapshot_id = str(d.get("snapshot_id", ""))[:64]
         run.log = str(d.get("log", ""))[-65536:]
-        run.save(update_fields=[*self.INT_FIELDS, "snapshot_id", "log"])
+        run.consistency_achieved = self._choice(d.get("consistency_achieved"), self.CONSISTENCY_VALUES)
+        run.snapshot_backend = self._choice(d.get("snapshot_backend"), self.SNAPSHOT_BACKENDS)
+        run.freeze_ms = self._freeze_ms(d.get("freeze_ms"))
+        run.hook_results = self._hook_results(d.get("hook_results"))
+        run.save(update_fields=[
+            *self.INT_FIELDS, "snapshot_id", "log",
+            "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
+        ])
         logic.finish(run, status, str(d.get("message", "")))
         return Response("ok")
 

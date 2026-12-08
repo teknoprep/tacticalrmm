@@ -56,6 +56,26 @@ def last_good_by_pair(agent_ids) -> dict:
     return out
 
 
+def run_warnings(run) -> list[str]:
+    """Consistency warnings for one run, from what the runner reported. Deterministic, no AI."""
+    if run is None:
+        return []
+    out = []
+    if getattr(run, "consistency_achieved", "") == "inconsistent":
+        out.append("backup is not consistent (the snapshot or freeze did not hold)")
+    freeze_ms = getattr(run, "freeze_ms", None)
+    job = getattr(run, "policy", None)
+    limit = getattr(job, "freeze_max_seconds", None)
+    if freeze_ms is not None and limit and freeze_ms > limit * 1000:
+        out.append(f"filesystem froze {freeze_ms} ms, over the {limit} s limit")
+    failed = sorted(
+        str(k) for k, v in (getattr(run, "hook_results", None) or {}).items() if v == "failed"
+    )
+    if failed:
+        out.append(f"database hook failed: {', '.join(failed[:5])}")
+    return out
+
+
 def health(run, now=None) -> str:
     if run is None:
         return "never"
@@ -66,7 +86,9 @@ def health(run, now=None) -> str:
     ref = run.finished_at or run.started_at or run.created_time
     if ((now or timezone.now()) - ref) > timedelta(hours=STALE_HOURS):
         return "stale"
-    return "warn" if run.status == "warn" else "ok"
+    if run.status == "warn" or run_warnings(run):
+        return "warn"
+    return "ok"
 
 
 def worst(states) -> str:
@@ -156,6 +178,7 @@ def build(agents, jobs, days: int = 7) -> dict:
                     "last_status": run.status if run else "", "last_run": (run.finished_at or run.created_time) if run else None,
                     "last_good": r["last_good"], "total_bytes": run.total_bytes if run else 0,
                     "snapshots": run.snapshots if run else 0, "message": run.message[:300] if run else "",
+                    "warnings": run_warnings(run),
                 }
             )
 
@@ -185,9 +208,10 @@ def _problem(agent, job_row, state, run, last_good) -> dict:
     return {
         "client_name": agent.site.client.name, "site_name": agent.site.name, "host": agent.hostname,
         "agent_id": agent.agent_id, "job": job_row["name"] if job_row else "", "health": state,
-        "message": (run.message[:300] if run else
+        "message": ((run.message[:300] + "".join(f" [{w}]" for w in run_warnings(run))) if run else
                     ("server is in no backup job" if state == "unprotected" else "no backup has run yet")),
         "last_good": last_good,
+        "warnings": run_warnings(run),
     }
 
 

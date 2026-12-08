@@ -15,6 +15,7 @@ scope — there is no per-host copy of a job that can drift from it.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -166,6 +167,12 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "prune": weekday == 6,
         "check_subset": "1/30" if weekday == 6 else "",
         "limit_upload_kib": dest.bandwidth_kbps,
+        # consistency / image settings; the env doc turns these into RMM_BACKUP_* style keys
+        "rmm_backup_consistency": job.consistency,
+        "rmm_backup_image_mode": job.image_mode,
+        "rmm_backup_db_hooks": json.dumps(job.db_hooks or [], separators=(",", ":")),
+        "rmm_backup_freeze_max": job.freeze_max_seconds,
+        "rmm_backup_cow_percent": job.cow_percent,
         "dest": {
             "provider": dest.provider,
             "host": dest.host,
