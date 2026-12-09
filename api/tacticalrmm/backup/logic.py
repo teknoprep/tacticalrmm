@@ -173,6 +173,7 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "rmm_backup_db_hooks": json.dumps(job.db_hooks or [], separators=(",", ":")),
         "rmm_backup_freeze_max": job.freeze_max_seconds,
         "rmm_backup_cow_percent": job.cow_percent,
+        "rmm_backup_include_docker": job.include_docker_config,
         "dest": {
             "provider": dest.provider,
             "host": dest.host,

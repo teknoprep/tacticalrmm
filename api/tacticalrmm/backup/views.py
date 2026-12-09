@@ -303,8 +303,16 @@ class GetBackupHosts(APIView):
         agents = list(_scoped_agents(request))
         latest = _latest_runs([a.agent_id for a in agents])
         pairs = report.latest_by_pair([a.agent_id for a in agents])
+        docker = {}   # newest report per agent that has ever seen Docker (docker_seen_at set)
+        for r in (
+            BackupRun.objects.filter(agent_id__in=[a.agent_id for a in agents], docker_seen_at__isnull=False)
+            .order_by("-docker_seen_at")
+            .only("agent_id", "docker_detected", "docker_seen_at", "docker_containers", "docker_projects")
+        ):
+            docker.setdefault(r.agent_id, r)
         rows = []
         for a in agents:
+            dk = docker.get(a.agent_id)
             covering = logic.jobs_for_agent(a, jobs)
             per_job = {r["id"]: r["health"] for r in report.host_jobs(a, covering, pairs)}
             if not covering and not show_all and a.monitoring_type != "server":
@@ -329,6 +337,10 @@ class GetBackupHosts(APIView):
                         "disabled" if covering else "unprotected"
                     ),
                     "last_run": BackupRunSerializer(run).data if run else None,
+                    "docker_detected": bool(dk and dk.docker_detected),
+                    "docker_seen_at": dk.docker_seen_at if dk else None,
+                    "docker_containers": dk.docker_containers if dk else 0,
+                    "docker_projects": dk.docker_projects if dk else [],
                 }
             )
         rows.sort(key=lambda r: (r["client_name"].lower(), r["host"].lower()))
@@ -529,6 +541,21 @@ class AgentReport(APIView):
                 out[str(name)[:100]] = res
         return out
 
+    @staticmethod
+    def _docker_projects(value) -> list:
+        if not isinstance(value, list):
+            return []
+        return [str(x)[:500] for x in value if isinstance(x, str) and x][:50]
+
+    @staticmethod
+    def _docker_containers(value) -> int:
+        if isinstance(value, bool):
+            return 0
+        try:
+            return min(max(0, int(value)), 1_000_000)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def post(self, request):
         run = _run_for_token(request)
         if run is None:
@@ -557,9 +584,14 @@ class AgentReport(APIView):
         run.snapshot_backend = self._choice(d.get("snapshot_backend"), self.SNAPSHOT_BACKENDS)
         run.freeze_ms = self._freeze_ms(d.get("freeze_ms"))
         run.hook_results = self._hook_results(d.get("hook_results"))
+        run.docker_detected = d.get("docker_detected") is True
+        run.docker_projects = self._docker_projects(d.get("docker_projects"))
+        run.docker_containers = self._docker_containers(d.get("docker_containers"))
+        run.docker_seen_at = timezone.now() if run.docker_detected else None
         run.save(update_fields=[
             *self.INT_FIELDS, "snapshot_id", "log",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
+            "docker_detected", "docker_projects", "docker_containers", "docker_seen_at",
         ])
         if status == "cancelled" and not run.cancel_requested:
             status = "error"   # only an operator's Stop can end a run as cancelled

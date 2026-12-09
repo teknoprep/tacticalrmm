@@ -157,6 +157,7 @@ class BackupPolicySerializer(serializers.ModelSerializer):
             "os_target", "target_mode", "target_agents", "exclude_agents",
             "schedule_time", "schedule_days", "timezone", "jitter_seconds", "timeout_minutes",
             "consistency", "image_mode", "db_hooks", "freeze_max_seconds", "cow_percent",
+            "include_docker_config",
             "keep_daily", "keep_weekly", "keep_monthly", "enabled", "modified_time",
         ]
         read_only_fields = ["modified_time"]

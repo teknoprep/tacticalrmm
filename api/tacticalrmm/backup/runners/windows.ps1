@@ -53,6 +53,14 @@ $script:HookResults = @{}
 $script:StepErrors = @()
 $script:SqlStageDir = ''
 $script:WsbDir = ''
+$script:DockerDetected = $false
+$script:DockerContainers = 0
+$script:DockerProjects = @()
+$script:DockerFiles = @()
+$script:DockerExport = Join-Path $Work 'docker-export'
+# Go-template format strings, built so the script text holds no double braces (the RMM script engine reads those)
+$script:FmtNames = '{' + '.Names}'
+$script:FmtImages = '{' + '.Repository}:' + '{' + '.Tag}'
 
 function Log([string]$msg) {
     $line = '{0} {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $msg
@@ -78,6 +86,9 @@ function Report-Done([string]$status, [string]$message) {
         snapshot_backend = $script:SnapBackend
         freeze_ms        = [int]$script:FreezeMs
         hook_results     = $script:HookResults
+        docker_detected  = [bool]$script:DockerDetected
+        docker_projects  = @($script:DockerProjects)
+        docker_containers = [int]$script:DockerContainers
         log              = $tail
     } | ConvertTo-Json -Compress
     try {
@@ -171,6 +182,76 @@ function Invoke-Merged([string]$exe, [string[]]$arguments) {
     $script:LastExit = $LASTEXITCODE
     Test-Cancelled
     return @($o | ForEach-Object { "$_" })
+}
+
+# docker, stdout only: stderr is dropped (compose errors can quote values), nothing is logged
+function Invoke-DockerQuiet([string[]]$arguments) {
+    $o = & {
+        $ErrorActionPreference = 'Continue'
+        & docker @arguments 2>$null
+    }
+    $script:LastExit = $LASTEXITCODE
+    return @($o | ForEach-Object { "$_" })
+}
+
+# Detected = docker CLI present and a daemon answering. Only directory names and counts are reported.
+function Find-Docker {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return }
+    $names = @(Invoke-DockerQuiet @('ps', '-a', '--format', $script:FmtNames))
+    if ($script:LastExit -ne 0) { return }
+    $script:DockerDetected = $true
+    $script:DockerContainers = @($names | Where-Object { $_ }).Count
+    try {
+        $ls = (Invoke-DockerQuiet @('compose', 'ls', '-a', '--format', 'json')) -join ''
+        $seen = @{}
+        foreach ($proj in @($ls | ConvertFrom-Json)) {
+            $cfgs = [string]$proj.ConfigFiles
+            $first = ($cfgs -split ',')[0].Trim()
+            if (-not $first -or -not [IO.Path]::IsPathRooted($first)) { continue }
+            $dir = Split-Path -Parent $first
+            if ($seen.ContainsKey($dir) -or $script:DockerProjects.Count -ge 50) { continue }
+            $seen[$dir] = $true
+            $script:DockerProjects += $dir
+            $script:DockerFiles += $cfgs
+        }
+    } catch { }
+    Log "docker detected: $($script:DockerProjects.Count) compose project(s), $($script:DockerContainers) container(s)"
+}
+
+# Export of the docker configuration. compose config expands env values (secrets): it goes only into
+# the restic repository and is never read back or logged.
+function Export-Docker {
+    $d = $script:DockerExport
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path (Join-Path $d 'docker-compose-config') -Force | Out-Null
+    $ids = @(Invoke-DockerQuiet @('ps', '-aq') | Where-Object { $_ })
+    $inspect = if ($ids.Count -gt 0) { Invoke-DockerQuiet (@('inspect') + $ids) } else { @('[]') }
+    [IO.File]::WriteAllLines((Join-Path $d 'docker-inspect.json'), [string[]]$inspect)
+    [IO.File]::WriteAllLines((Join-Path $d 'docker-images.txt'), [string[]]@(Invoke-DockerQuiet @('images', '--format', $script:FmtImages)))
+    [IO.File]::WriteAllLines((Join-Path $d 'docker-volumes.txt'), [string[]]@(Invoke-DockerQuiet @('volume', 'ls', '--format', $script:FmtNames)))
+    for ($i = 0; $i -lt $script:DockerProjects.Count; $i++) {
+        $p = $script:DockerProjects[$i]
+        $dargs = @('compose')
+        foreach ($f in @(($script:DockerFiles[$i]) -split ',')) {
+            $f = $f.Trim()
+            if ($f -and (Test-Path -LiteralPath $f -PathType Leaf)) { $dargs += @('-f', $f) }
+        }
+        if ($dargs.Count -eq 1) {
+            foreach ($n in @('compose.yml', 'compose.yaml', 'docker-compose.yml')) {
+                $f = Join-Path $p $n
+                if (Test-Path -LiteralPath $f -PathType Leaf) { $dargs += @('-f', $f); break }
+            }
+        }
+        if ($dargs.Count -eq 1) { continue }
+        $name = ($p -replace '[^A-Za-z0-9._-]', '_')
+        $cfg = Invoke-DockerQuiet ($dargs + @('config'))
+        if ($script:LastExit -eq 0) { [IO.File]::WriteAllLines((Join-Path $d "docker-compose-config\$name.yml"), [string[]]$cfg) }
+        else { Log "docker export: compose config failed for $p" }
+    }
+}
+
+function Remove-DockerExport {
+    if (Test-Path -LiteralPath $script:DockerExport) { Remove-Item -LiteralPath $script:DockerExport -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # Local fixed volumes as objects (Drive like 'E:', Free and Size in bytes).
@@ -421,6 +502,7 @@ try {
     Start-CancelPoller
     $D = $J.dest
     Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider)"
+    try { Find-Docker } catch { Log 'docker detection failed' }
 
     if (-not [Environment]::Is64BitOperatingSystem) { Fail '32-bit Windows is not supported' }
     $Tools = $J.tools
@@ -542,6 +624,22 @@ try {
     if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
     $srcDrives = Get-SourceDrives $paths
 
+    # optional: Docker configs (never docker runtime data)
+    $incDocker = ([string]$env:RMM_BACKUP_INCLUDE_DOCKER).Trim()
+    if (-not $incDocker) { $incDocker = [string]$J.rmm_backup_include_docker }
+    if ($incDocker -in @('1', 'True', 'true')) {
+        if ($script:DockerDetected) {
+            Log 'including Docker configs in this backup'
+            try {
+                Export-Docker
+                foreach ($dp in (@('C:\docker', (Join-Path $env:ProgramData 'Docker\config')) + @($script:DockerProjects))) {
+                    if ($dp -and (Test-Path -LiteralPath $dp) -and ($paths -notcontains $dp)) { $paths += $dp }
+                }
+                $paths += $script:DockerExport
+            } catch { Log 'docker export failed; Docker configs skipped'; Remove-DockerExport }
+        } else { Log 'Docker configs requested but Docker was not detected on this host; skipped' }
+    }
+
     # consistency: the file snapshot is always a VSS shadow copy (crash consistent at least)
     Log "consistency mode: $ConsMode, image mode: $ImgMode"
     if ($ConsMode -cne 'none') {
@@ -586,6 +684,7 @@ try {
     if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', ') }
     # the dumps are in the repository now
     Remove-SqlStaging
+    Remove-DockerExport
     $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
     if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', ') }
     if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state' }
@@ -633,6 +732,7 @@ finally {
     }
     if ($script:PollJob) { try { Stop-Job $script:PollJob -ErrorAction SilentlyContinue; Remove-Job $script:PollJob -Force -ErrorAction SilentlyContinue } catch { } }
     try { Remove-SqlStaging } catch { }
+    try { Remove-DockerExport } catch { }
     try { Remove-WsbDir } catch { }
     try { $mutex.ReleaseMutex() } catch { }
     Remove-Item $LogFile -Force -ErrorAction SilentlyContinue

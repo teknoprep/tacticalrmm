@@ -49,6 +49,9 @@ rm -f "$CANCEL_FLAG"
 ACHIEVED=none; SNAP_BACKEND=none; FREEZE_MS=0
 declare -A HOOK_RES=(); HOOK_ORDER=()
 FREEZE_ACTIVE=0; LOGBUF=""
+# docker state (reported on every run)
+DOCKER_DETECTED=false; DOCKER_CONTAINERS=0; DOCKER_PROJECTS=(); DOCKER_FILES=()
+DOCKER_EXPORT="$BASE/work/docker-export"
 
 # Inside the freeze window nothing may be written to a (possibly frozen) filesystem, so log lines
 # are kept in a variable and flushed after the thaw.
@@ -96,6 +99,15 @@ hook_results_json() {
   printf '%s}' "$out"
 }
 
+docker_projects_json() {
+  local out="[" d first=1
+  for d in ${DOCKER_PROJECTS[@]+"${DOCKER_PROJECTS[@]}"}; do
+    [ "$first" = 1 ] || out+=","; first=0
+    out+="$(json_str "$d")"
+  done
+  printf '%s]' "$out"
+}
+
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
@@ -108,6 +120,7 @@ report_done() { # status message
   body+="\"snapshot_id\":$(json_str "${S_SNAP:-}"),\"duration_seconds\":$dur,"
   body+="\"consistency_achieved\":$(json_str "$ACHIEVED"),\"snapshot_backend\":$(json_str "$SNAP_BACKEND"),"
   body+="\"freeze_ms\":$(num "$FREEZE_MS"),\"hook_results\":$(hook_results_json),"
+  body+="\"docker_detected\":$DOCKER_DETECTED,\"docker_projects\":$(docker_projects_json),\"docker_containers\":$(num "$DOCKER_CONTAINERS"),"
   body+="\"log\":$(json_str "$(tail -n 300 "$LOG")")}"
   http_post_json "$API/backup/agent/report/" "$body" || echo "could not post the result to $API"
   REPORTED=1
@@ -622,6 +635,7 @@ cleanup() {
   consistency_cleanup   # first: thaw anything frozen, so the log/report below cannot hang
   [ "$REPORTED" = 1 ] || report_done error "runner exited unexpectedly (see log)"
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT"; then umount "$NFS_MNT" || umount -l "$NFS_MNT"; fi
+  rm -rf "$DOCKER_EXPORT"   # may hold expanded compose config (secrets): never left behind
   rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
 }
 trap cleanup EXIT
@@ -685,6 +699,31 @@ unset DOC
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
 log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER"
 start_cancel_poller
+
+# ---------------------------------------------------------------- docker detection
+# detected = docker CLI present AND (/var/lib/docker exists OR `docker compose ls` works).
+# Only directory names and counts are collected and reported; never env values or file contents.
+detect_docker() {
+  command -v docker >/dev/null 2>&1 || return 0
+  if [ -d /var/lib/docker ] || timeout 20 docker compose ls >/dev/null 2>&1; then DOCKER_DETECTED=true; else return 0; fi
+  local n; n=$(timeout 20 docker ps -a --format '{{.Names}}' 2>/dev/null | sed '/^$/d' | wc -l)
+  DOCKER_CONTAINERS=$(num "$(printf '%s' "$n" | tr -d ' ')")
+  if command -v jq >/dev/null 2>&1; then
+    local line cfgs first dir seen=$'\n'
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      cfgs=${line#*$'\t'}; first=${cfgs%%,*}; first=${first# }
+      case $first in /*) ;; *) continue ;; esac
+      dir=$(dirname "$first")
+      case "$seen" in *$'\n'"$dir"$'\n'*) continue ;; esac
+      seen+="$dir"$'\n'
+      [ ${#DOCKER_PROJECTS[@]} -lt 50 ] || break
+      DOCKER_PROJECTS+=("$dir"); DOCKER_FILES+=("$cfgs")
+    done < <(timeout 20 docker compose ls -a --format json 2>/dev/null | jq -r '.[]? | [(.Name // ""), (.ConfigFiles // "")] | join("\t")' 2>/dev/null)
+  fi
+  log "docker detected: ${#DOCKER_PROJECTS[@]} compose project(s), $DOCKER_CONTAINERS container(s)"
+}
+detect_docker || true
 
 # ---------------------------------------------------------------- consistency settings
 cfg() { local e="RMM_BACKUP_$1" j="J_$1"; printf '%s' "${!e:-${!j:-$2}}"; }
@@ -840,6 +879,54 @@ printf '%s\n' "$J_EXCLUDES" | sed '/^$/d' > "$BASE/work/excludes"
 [ -s "$BASE/work/paths" ] || fail "none of the job's paths exist on this host: $(echo "$J_PATHS" | tr '\n' ' ')"
 [ ${#missing[@]} -gt 0 ] && log "skipping paths that do not exist: ${missing[*]}"
 
+# ---------------------------------------------------------------- optional: Docker configs
+# RMM_BACKUP_INCLUDE_DOCKER=1 adds /docker, /etc/docker, the compose project dirs and an export of
+# the docker configuration. /var/lib/docker (image layers, runtime data) is deliberately NOT added.
+INCLUDE_DOCKER=$(cfg INCLUDE_DOCKER "${J_RMM_BACKUP_INCLUDE_DOCKER:-0}")
+docker_export() {
+  local d="$DOCKER_EXPORT" i p f name cf args ids
+  rm -rf "$d"; (umask 077; mkdir -p "$d/docker-compose-config") || { log "docker export: cannot create the staging directory"; return 1; }
+  chmod 700 "$d"
+  ids=$(timeout 60 docker ps -aq 2>/dev/null)
+  if [ -n "$ids" ]; then
+    # shellcheck disable=SC2086
+    timeout 120 docker inspect $ids > "$d/docker-inspect.json" 2>/dev/null || log "docker export: docker inspect failed"
+  else
+    echo '[]' > "$d/docker-inspect.json"
+  fi
+  timeout 60 docker images --format '{{.Repository}}:{{.Tag}}' > "$d/docker-images.txt" 2>/dev/null || true
+  timeout 60 docker volume ls --format '{{.Name}}' > "$d/docker-volumes.txt" 2>/dev/null || true
+  for i in "${!DOCKER_PROJECTS[@]}"; do
+    p=${DOCKER_PROJECTS[$i]}; args=()
+    IFS=, read -ra cf <<< "${DOCKER_FILES[$i]}"
+    for f in "${cf[@]}"; do f=${f# }; [ -f "$f" ] && args+=(-f "$f"); done
+    if [ ${#args[@]} -eq 0 ]; then
+      for f in compose.yml compose.yaml docker-compose.yml; do [ -f "$p/$f" ] && { args=(-f "$p/$f"); break; }; done
+    fi
+    [ ${#args[@]} -gt 0 ] || continue
+    name=$(printf '%s' "${p#/}" | tr -c 'A-Za-z0-9._-' '_')
+    # output goes straight to the file; stderr is discarded, so nothing from it can reach the log
+    (cd "$p" && timeout 60 docker compose "${args[@]}" config > "$d/docker-compose-config/$name.yml" 2>/dev/null) \
+      || { log "docker export: compose config failed for $p"; rm -f "$d/docker-compose-config/$name.yml"; }
+  done
+  return 0
+}
+if [ "$INCLUDE_DOCKER" = 1 ]; then
+  if [ "$DOCKER_DETECTED" = true ]; then
+    log "including Docker configs in this backup"
+    if docker_export; then
+      for p in /docker /etc/docker ${DOCKER_PROJECTS[@]+"${DOCKER_PROJECTS[@]}"}; do
+        [ -e "$p" ] || continue
+        case $p in /docker|/docker/*) [ "$p" = /docker ] || continue ;; esac
+        printf '%s\n' "$p" >> "$BASE/work/paths"
+      done
+      printf '%s\n' "$DOCKER_EXPORT" >> "$BASE/work/paths"
+    fi
+  else
+    log "Docker configs requested but Docker was not detected on this host; skipped"
+  fi
+fi
+
 LIMIT=()
 [ "$(num "$J_LIMIT_UPLOAD_KIB")" -gt 0 ] && LIMIT=(--limit-upload "$J_LIMIT_UPLOAD_KIB")
 
@@ -910,6 +997,7 @@ if [ "$USE_SNAP" = 1 ]; then   # a snapshot whose copy-on-write area overflowed 
     fi
   done
 fi
+rm -rf "$DOCKER_EXPORT"   # the export is in the repository now
 consistency_cleanup   # snapshots, scratch and staging are done with; the repo is all that remains
 if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then
   MSG="$MSG; consistency: $ACHIEVED ($SNAP_BACKEND$([ "$USE_SNAP" = 1 ] && echo ", frozen $FREEZE_MS ms"))"

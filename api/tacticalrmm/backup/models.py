@@ -132,6 +132,7 @@ class BackupPolicy(models.Model):
     db_hooks = models.JSONField(default=list, blank=True)         # [{"type": "postgres", "database": "x"}, ...]
     freeze_max_seconds = models.PositiveIntegerField(default=10)
     cow_percent = models.PositiveIntegerField(default=15)
+    include_docker_config = models.BooleanField(default=False)   # also back up /docker, /etc/docker, compose dirs + an export
     # when
     schedule = models.CharField(max_length=100, blank=True, default="")  # legacy cron text
     schedule_time = models.CharField(max_length=5, default="02:00")      # HH:MM, policy tz
@@ -211,6 +212,10 @@ class BackupRun(models.Model):
     snapshot_backend = models.CharField(max_length=10, blank=True, default="")
     freeze_ms = models.PositiveIntegerField(null=True, blank=True)
     hook_results = models.JSONField(default=dict, blank=True)     # hook name -> ok | failed
+    docker_detected = models.BooleanField(default=False)          # reported by the runner on every run
+    docker_seen_at = models.DateTimeField(null=True, blank=True)  # set when the runner saw Docker
+    docker_projects = models.JSONField(default=list, blank=True)  # compose working dirs, max 50, no secrets
+    docker_containers = models.PositiveIntegerField(default=0)
     duration_seconds = models.PositiveIntegerField(default=0)
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
