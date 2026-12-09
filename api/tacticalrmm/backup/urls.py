@@ -6,6 +6,7 @@ urlpatterns = [
     path("summary/", views.GetBackupSummary.as_view()),
     path("runs/", views.GetRunBackupRuns.as_view()),
     path("runs/<int:pk>/log/", views.GetRunLog.as_view()),
+    path("runs/<int:pk>/cancel/", views.CancelRun.as_view()),
     # "policies" in the API, "Jobs" in the UI
     path("policies/", views.GetAddJobs.as_view()),
     path("policies/<int:pk>/", views.GetUpdateDeleteJob.as_view()),
@@ -21,4 +22,5 @@ urlpatterns = [
     # called by the runner on the agent, authenticated by the run's one-time token
     path("agent/job/", views.AgentJob.as_view()),
     path("agent/report/", views.AgentReport.as_view()),
+    path("agent/cancel/", views.AgentCancel.as_view()),
 ]

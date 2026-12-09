@@ -22,6 +22,7 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 
 from agents.models import Agent
+from tacticalrmm.constants import AGENT_STATUS_ONLINE
 from backup import logic, notify
 from backup.models import BackupPolicy, BackupRun
 
@@ -132,6 +133,11 @@ class Command(BaseCommand):
     def expire(self, now):
         if self.dry:
             return
+        # Stop pressed but the agent never picked it up (offline): end it as cancelled, not error
+        for run in BackupRun.objects.filter(status__in=["dispatched", "running"], cancel_requested=True):
+            agent = Agent.objects.filter(agent_id=run.agent_id).first()
+            if agent is None or agent.status != AGENT_STATUS_ONLINE:
+                logic.finish(run, "cancelled", "cancelled by an operator; the agent is offline")
         for run in BackupRun.objects.select_related("policy").filter(status="dispatched", dispatched_at__lt=now - NOT_STARTED):
             logic.finish(run, "error", "runner never started (agent did not run the script, or cannot reach the API)")
         for run in BackupRun.objects.select_related("policy").filter(status="running"):

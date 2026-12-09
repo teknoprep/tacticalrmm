@@ -42,6 +42,9 @@ Set-Content -Path $LogFile -Value '' -Encoding UTF8
 $T0 = Get-Date
 $Headers = @{ 'X-Backup-Token' = $Token }
 $script:Reported = $false
+$CancelFlag = Join-Path $Work "cancel-$PID.flag"
+Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
+$script:PollJob = $null
 $script:Stats = @{ bytes_added = 0; total_bytes = 0; files_new = 0; snapshots = 0; snapshot_id = '' }
 $script:Consistency = 'none'
 $script:SnapBackend = 'vss'
@@ -58,6 +61,7 @@ function Log([string]$msg) {
 }
 
 function Report-Done([string]$status, [string]$message) {
+    if (Test-Path $CancelFlag) { $status = 'cancelled'; $message = 'cancelled by the operator (restic stopped, staging cleaned up)' }
     Log "result: $status - $message"
     $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
     $body = @{
@@ -105,6 +109,32 @@ function Join-RepoPath([string[]]$parts) {
     ($parts | ForEach-Object { if ($_) { $_.Trim('/', '\') } } | Where-Object { $_ }) -join '/'
 }
 
+# After every external tool: if the operator pressed Stop, report cancelled and unwind (finally cleans up).
+function Test-Cancelled {
+    if ((Test-Path $CancelFlag) -and (-not $script:Reported)) { Fail 'cancelled by the operator' }
+}
+
+# Every 15 s ask the API whether the operator stopped this run; if so write the flag file and keep
+# stopping restic until the runner has unwound. Runs as a background job, stopped in 'finally'.
+function Start-CancelPoller {
+    $sb = {
+        param([string]$api, [string]$tok, [string]$flag)
+        $h = @{ 'X-Backup-Token' = $tok }
+        $stop = $false
+        while ($true) {
+            if ($stop) { Start-Sleep -Seconds 2 } else { Start-Sleep -Seconds 15 }
+            if (-not $stop) {
+                try {
+                    $r = Invoke-RestMethod -Uri "$api/backup/agent/cancel/" -Headers $h -UseBasicParsing
+                    if ($r.cancel -eq $true) { Set-Content -Path $flag -Value 'cancel'; $stop = $true }
+                } catch { }
+            }
+            if ($stop) { Get-Process -Name 'restic-*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+        }
+    }
+    $script:PollJob = Start-Job -ScriptBlock $sb -ArgumentList $Api, $Token, $CancelFlag
+}
+
 # Run an executable, append its stderr to the log, return stdout lines. Sets $script:LastExit.
 function Invoke-Tool([string]$exe, [string[]]$arguments) {
     # PS 5.1 turns redirected native stderr into errors; under 'Stop' that would abort the run
@@ -116,6 +146,7 @@ function Invoke-Tool([string]$exe, [string[]]$arguments) {
         Get-Content $errFile | Select-Object -Last 200 | ForEach-Object { Add-Content -Path $LogFile -Value $_ -Encoding UTF8 }
         Remove-Item $errFile -Force
     }
+    Test-Cancelled
     return $out
 }
 
@@ -138,6 +169,7 @@ function Invoke-Merged([string]$exe, [string[]]$arguments) {
         & $exe @arguments 2>&1
     }
     $script:LastExit = $LASTEXITCODE
+    Test-Cancelled
     return @($o | ForEach-Object { "$_" })
 }
 
@@ -386,6 +418,7 @@ try {
     catch { Fail "could not fetch the job from $Api (expired token or API error): $($_.Exception.Message)" }
     Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers -ContentType 'application/json' `
         -Body '{"phase":"start","message":"running"}' | Out-Null
+    Start-CancelPoller
     $D = $J.dest
     Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider)"
 
@@ -598,8 +631,10 @@ finally {
     foreach ($v in @('RESTIC_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'RCLONE_CONFIG_RMMB_PASS')) {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
+    if ($script:PollJob) { try { Stop-Job $script:PollJob -ErrorAction SilentlyContinue; Remove-Job $script:PollJob -Force -ErrorAction SilentlyContinue } catch { } }
     try { Remove-SqlStaging } catch { }
     try { Remove-WsbDir } catch { }
     try { $mutex.ReleaseMutex() } catch { }
     Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
+    Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
 }

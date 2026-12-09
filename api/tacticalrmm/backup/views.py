@@ -544,7 +544,7 @@ class AgentReport(APIView):
         if phase != "done":
             return Response({"detail": "phase must be start or done"}, status=400)
         status = d.get("status")
-        if status not in ("ok", "warn", "error"):
+        if status not in ("ok", "warn", "error", "cancelled"):
             status = "error"
         for f in self.INT_FIELDS:
             try:
@@ -561,8 +561,41 @@ class AgentReport(APIView):
             *self.INT_FIELDS, "snapshot_id", "log",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
         ])
+        if status == "cancelled" and not run.cancel_requested:
+            status = "error"   # only an operator's Stop can end a run as cancelled
         logic.finish(run, status, str(d.get("message", "")))
         return Response("ok")
+
+
+class AgentCancel(APIView):
+    """The runner polls this every 15 s; true once an operator pressed Stop on the run."""
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        run = _run_for_token(request)
+        if run is None or run.status not in ("dispatched", "running"):
+            return Response({"detail": "invalid or expired token"}, status=403)
+        return Response({"cancel": bool(run.cancel_requested)})
+
+
+class CancelRun(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        run = get_object_or_404(_scoped_runs(request), pk=pk)
+        if run.status in ("ok", "warn", "error", "cancelled"):
+            return Response({"detail": f"This run is already {run.status}."}, status=409)
+        if run.status == "pending":
+            logic.finish(run, "cancelled", "cancelled by an operator before it started")
+            code = 200
+        else:
+            run.cancel_requested = True
+            run.message = "stop requested; waiting for the agent to stop restic"
+            run.save(update_fields=["cancel_requested", "message"])
+            code = 202
+        run.refresh_from_db()
+        return Response(BackupRunSerializer(run).data, status=code)
 
 
 class GetRunLog(APIView):

@@ -169,6 +169,7 @@ class BackupRun(models.Model):
         ("ok", "OK"),
         ("warn", "Warning"),
         ("error", "Error"),
+        ("cancelled", "Cancelled"),    # stopped by an operator
     ]
     TRIGGERS = [
         ("schedule", "Schedule"),
@@ -196,6 +197,7 @@ class BackupRun(models.Model):
     )
     status = models.CharField(max_length=10, choices=STATUSES, default="pending")
     trigger = models.CharField(max_length=10, choices=TRIGGERS, default="schedule")
+    cancel_requested = models.BooleanField(default=False)   # operator pressed Stop; the runner polls for it
     token = models.CharField(max_length=64, unique=True, null=True, blank=True)
     token_expires = models.DateTimeField(null=True, blank=True)
     dispatch_after = models.DateTimeField(null=True, blank=True)  # schedule time + jitter

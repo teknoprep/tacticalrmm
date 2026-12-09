@@ -42,6 +42,8 @@ find "$BASE/work" -maxdepth 1 -name 'run-*.log' -mmin +1440 -delete 2>/dev/null 
 LOG="$BASE/work/run-$$.log"
 : > "$LOG"
 T0=$(date +%s)
+CANCEL_FLAG="$BASE/work/cancel-$$.flag"; POLL_PID=""   # the cancel poller creates the flag when the operator pressed Stop
+rm -f "$CANCEL_FLAG"
 
 # consistency state (reported even when the feature is off)
 ACHIEVED=none; SNAP_BACKEND=none; FREEZE_MS=0
@@ -97,6 +99,7 @@ hook_results_json() {
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
+  if [ -e "$CANCEL_FLAG" ]; then status=cancelled; msg="cancelled by the operator (restic stopped, snapshots and mounts cleaned up)"; fi
   log "result: $status — $msg"
   local body
   body="{\"phase\":\"done\",\"status\":$(json_str "$status"),\"message\":$(json_str "$msg"),"
@@ -615,10 +618,11 @@ prepare_snapshots() {
 
 cleanup() {
   trap '' INT TERM HUP   # a second signal must not interrupt the cleanup
+  [ -n "$POLL_PID" ] && kill "$POLL_PID" 2>/dev/null   # stop the cancel poller (the flag file stays until the end)
   consistency_cleanup   # first: thaw anything frozen, so the log/report below cannot hang
   [ "$REPORTED" = 1 ] || report_done error "runner exited unexpectedly (see log)"
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT"; then umount "$NFS_MNT" || umount -l "$NFS_MNT"; fi
-  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG"
+  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -638,6 +642,38 @@ if command -v flock >/dev/null && ! flock -n 9; then
   fi
 fi
 
+# ---------------------------------------------------------------- cancel (Stop button)
+# Every 15 s ask the API whether the operator stopped this run. If so: flag file, stop restic (and
+# its children) and TERM the runner, whose trap runs the normal cleanup (thaw, hooks, LVM snapshots).
+MAIN_PID=$$
+descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done; }
+stop_restic() {
+  local p comm
+  for p in $(descendants "$MAIN_PID"); do
+    comm=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+    case $comm in restic*) kill -TERM "$p" 2>/dev/null ;; esac
+  done
+}
+start_cancel_poller() {
+  (
+    trap 'exit 0' TERM
+    termed=0
+    while :; do
+      if [ "$termed" = 0 ]; then sleep 15 & else sleep 2 & fi
+      wait $!
+      if [ "$termed" = 1 ]; then stop_restic; continue; fi
+      if http_get "$API/backup/agent/cancel/" 2>/dev/null | grep -q '"cancel": *true'; then
+        : > "$CANCEL_FLAG"
+        printf '%s %s\n' "$(date -u +%FT%TZ)" "cancel requested: stopping restic" >> "$LOG"
+        stop_restic
+        kill -TERM "$MAIN_PID" 2>/dev/null
+        termed=1
+      fi
+    done
+  ) 9>&- >/dev/null 2>&1 &
+  POLL_PID=$!
+}
+
 # ---------------------------------------------------------------- job document
 DOC=$(http_get "$API/backup/agent/job/?as=env" 2>>"$LOG") || fail "could not fetch the job from $API (expired token or API error — see log)"
 while IFS= read -r line; do
@@ -648,6 +684,7 @@ done <<< "$DOC"
 unset DOC
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
 log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER"
+start_cancel_poller
 
 # ---------------------------------------------------------------- consistency settings
 cfg() { local e="RMM_BACKUP_$1" j="J_$1"; printf '%s' "${!e:-${!j:-$2}}"; }
