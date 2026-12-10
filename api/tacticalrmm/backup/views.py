@@ -892,7 +892,10 @@ class GetRunLog(APIView):
 
     def get(self, request, pk):
         run = get_object_or_404(_scoped_runs(request), pk=pk)
-        return Response({"id": run.id, "log": run.log, "message": run.message})
+        from . import report
+
+        return Response({"id": run.id, "log": run.log, "message": run.message, "status": run.status,
+                         "summary": report.run_summary(run)})
 
 
 # --------------------------------------------------------------------------- browse a repository (runs on the agent)
