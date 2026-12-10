@@ -775,7 +775,7 @@ detect_docker() {
 [ "$MODE" = backup ] && { detect_docker || true; }
 
 # ---------------------------------------------------------------- consistency settings
-cfg() { local e="RMM_BACKUP_$1" j="J_$1"; printf '%s' "${!e:-${!j:-$2}}"; }
+cfg() { local e="RMM_BACKUP_$1" j="J_RMM_BACKUP_$1" o="J_$1"; printf '%s' "${!e:-${!j:-${!o:-$2}}}"; }
 CONSISTENCY=$(cfg CONSISTENCY none | tr A-Z a-z)
 IMAGE_MODE=$(cfg IMAGE_MODE off | tr A-Z a-z)
 DB_HOOKS=$(cfg DB_HOOKS '')
