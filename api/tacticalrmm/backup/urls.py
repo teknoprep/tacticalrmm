@@ -14,6 +14,7 @@ urlpatterns = [
     path("storage/", views.GetAddStorage.as_view()),
     path("storage/<int:pk>/", views.GetUpdateDeleteStorage.as_view()),
     path("storage/<int:pk>/browse/", views.BrowseStorage.as_view()),
+    path("storage/<int:pk>/hosts/", views.GetBrowseHosts.as_view()),
     path("browse/<int:pk>/", views.GetBrowse.as_view()),
     path("restores/", views.GetAddRestores.as_view()),
     path("restores/<int:pk>/", views.GetRestore.as_view()),

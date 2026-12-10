@@ -842,6 +842,56 @@ class BrowseStorage(APIView):
         return Response({"id": br.id, "status": br.status}, status=202)
 
 
+class GetBrowseHosts(APIView):
+    """GET /backup/storage/<pk>/hosts/ — only agents that really have a backup in this location.
+
+    A host qualifies with a BackupRepoKey row for the location AND at least one ok/warn
+    BackupRun there with a snapshot id. Database only, no agent round trip.
+    """
+
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def get(self, request, pk):
+        backend = get_object_or_404(_scoped_backends(request), pk=pk)
+        keyed = set(BackupRepoKey.objects.filter(backend=backend).values_list("agent_id", flat=True))
+        good = {}
+        runs = (
+            BackupRun.objects.filter(backend=backend, agent_id__in=keyed, status__in=["ok", "warn"])
+            .exclude(snapshot_id="")
+            .order_by("-finished_at", "-id")
+            .only("agent_id", "snapshot_id", "finished_at", "created_time")
+        )
+        for r in runs:
+            when = r.finished_at or r.created_time
+            g = good.get(r.agent_id)
+            if g is None:
+                good[r.agent_id] = {"at": when, "snap": r.snapshot_id, "n": 1}
+            else:
+                g["n"] += 1
+                if when and (g["at"] is None or when > g["at"]):
+                    g["at"], g["snap"] = when, r.snapshot_id
+        rows = []
+        for a in _scoped_agents(request).filter(agent_id__in=list(good)):
+            if not _has_perm_on_agent(request.user, a.agent_id):
+                continue
+            g = good[a.agent_id]
+            rows.append(
+                {
+                    "agent_id": a.agent_id,
+                    "host": a.hostname,
+                    "os": a.plat,
+                    "client_name": a.site.client.name,
+                    "site_name": a.site.name,
+                    "agent_status": a.status,
+                    "last_good_at": g["at"],
+                    "last_snapshot_id": g["snap"],
+                    "good_runs": g["n"],
+                }
+            )
+        rows.sort(key=lambda r: (r["client_name"].lower(), r["host"].lower()))
+        return Response(rows)
+
+
 def _scoped_browse(request, pk):
     br = get_object_or_404(BrowseRequest.objects.select_related("backend"), pk=pk)
     if not _scoped_agents(request).filter(agent_id=br.agent_id).exists():
