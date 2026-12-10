@@ -775,7 +775,7 @@ class AgentReport(APIView):
         if not isinstance(data, list):
             logic.finish_browse(br, "error", "the agent sent no listing")
             return Response("ok")
-        result, truncated = logic.clean_listing(br.op, data, skip_path=br.path)
+        result, truncated = logic.clean_listing(br.op, data, skip_path=br.path, sizes=d.get("sizes") if br.op == "snapshots" else None)
         logic.finish_browse(br, "done", result=result, truncated=truncated or d.get("truncated") is True)
         return Response("ok")
 

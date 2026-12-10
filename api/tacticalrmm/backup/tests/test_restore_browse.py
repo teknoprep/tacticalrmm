@@ -123,6 +123,24 @@ class ListingTests(TacticalTestCase):
         )
         self.assertEqual(res["entries"], [{"name": "b", "path": "/a/b", "type": "file", "size": 0, "mtime": ""}])
 
+    def test_snapshot_sizes_from_summary(self):
+        old = ["id", "short_id", "time", "hostname", "paths", "tags"]
+        snaps = [
+            {"id": "a" * 64, "time": "2025-01-02T00:00:00Z", "tags": ["x"], "summary": {
+                "total_bytes_processed": 1000, "data_added": 50, "data_added_packed": 20, "total_files_processed": 7}},
+            {"id": "b" * 64, "time": "2025-01-01T00:00:00Z"},
+            {"id": "c" * 64, "time": "2024-12-01T00:00:00Z", "summary": {"total_bytes_processed": "junk"}},
+        ]
+        res, _ = logic.clean_listing("snapshots", snaps, sizes={"b" * 64: 5, "c" * 64: -1})
+        a, b, c = res["snapshots"]
+        self.assertEqual((a["size"], a["added"], a["added_packed"], a["files"]), (1000, 50, 20, 7))
+        self.assertEqual((b["size"], b["added"], b["files"]), (5, None, None))   # runner fallback
+        self.assertIsNone(c["size"])
+        res, _ = logic.clean_listing("snapshots", snaps[1:2])
+        self.assertIsNone(res["snapshots"][0]["size"])                            # no summary, no fallback
+        for k in old:
+            self.assertIn(k, a)
+
     def test_snapshots_need_a_real_id_and_are_newest_first(self):
         res, _ = logic.clean_listing(
             "snapshots",

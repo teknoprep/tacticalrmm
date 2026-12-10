@@ -27,7 +27,7 @@
 #   RMM_BACKUP_FREEZE_MAX   seconds a filesystem may stay frozen before the watchdog thaws it (10)
 #   RMM_BACKUP_COW_PERCENT  snapshot copy-on-write size as % of the origin LV (15)
 # Browse + restore (set by the dispatcher; default backup):
-#   RMM_BACKUP_MODE=list     read-only: `restic snapshots --json` or `restic ls --json <snap> <dir>`
+#   RMM_BACKUP_MODE=list     read-only: `restic snapshots --json` (+ up to 20 `restic stats` for snapshots without a summary) or `restic ls --json <snap> <dir>`
 #                            (not recursive). No init, no host lock, no restic repo lock, fails when the
 #                            repository does not exist. The result is posted back as JSON, at most 5000 entries.
 #   RMM_BACKUP_MODE=restore  files: `restic restore <snap> --include <path>... --target <dir> --verify`
@@ -171,6 +171,7 @@ report_read() { # status message — the report of a list or restore run
         printf '"entries":['; [ -s "$LIST_NODES" ] && paste -sd, "$LIST_NODES"; printf '],'
       elif [ "$status" = ok ]; then
         printf '"snapshots":'; if [ -s "$LIST_SNAPS" ]; then cat "$LIST_SNAPS"; else printf '[]'; fi; printf ','
+        printf '"sizes":{%s},' "${LIST_SIZES:-}"
       fi
     else
       printf '"files_restored":%s,"bytes_restored":%s,' "$(num "$RES_FILES")" "$(num "$RES_BYTES")"
@@ -1050,6 +1051,16 @@ run_list() {
       r snapshots --no-lock --json > "$LIST_SNAPS" 2>>"$LOG"; rc=$?
       [ $rc -eq 0 ] || fail "restic snapshots failed (exit $rc) — see log"
       [ "$(stat -c %s "$LIST_SNAPS")" -le 8000000 ] || fail "too many snapshots to list in one answer"
+      # snapshots without a "summary" (old restic): size from `restic stats --mode restore-size`, newest 20 only,
+      # once; a failure just leaves that size unknown. One record per line: the top-level "time" starts a record.
+      LIST_SIZES=""
+      local sid sz n=0
+      while IFS= read -r sid; do
+        sz=$(r stats --no-lock "$sid" --mode restore-size --json 2>>"$LOG" | sed -n 's/.*"total_size":\([0-9]*\).*/\1/p' | head -n 1)
+        [ -n "$sz" ] && LIST_SIZES="${LIST_SIZES:+$LIST_SIZES,}\"$sid\":$sz"
+        n=$((n + 1)); [ $n -ge 20 ] && break
+      done < <(sed 's/{"time":/\n{"time":/g' "$LIST_SNAPS" | grep -v '"summary":' | grep '"id":"[0-9a-f]\{64\}"' \
+                 | sed -n 's/^{"time":"\([^"]*\)".*"id":"\([0-9a-f]\{64\}\)".*/\1 \2/p' | sort -r | head -n 20 | cut -d' ' -f2)
       ;;
     ls)
       is_hex64 "${J_SNAPSHOT_ID:-}" || fail "snapshot id must be 64 hex characters"

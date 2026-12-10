@@ -28,7 +28,7 @@
 # The report adds consistency_achieved, snapshot_backend, freeze_ms and hook_results.
 #
 # Browse + restore (env RMM_BACKUP_MODE, default backup):
-#   list     read-only `restic snapshots --json` / `restic ls --json <snap> <dir>` (one level). No init, no
+#   list     read-only `restic snapshots --json` (+ up to 20 `restic stats` when there is no summary) / `restic ls --json <snap> <dir>` (one level). No init, no
 #            host mutex, no restic lock; fails when the repository is missing. At most 5000 entries.
 #   restore  files: `restic restore <snap> --include <path>... --target <dir> --verify`, never --delete. Restic
 #            names snapshot paths /C/Users/x, so a new target holds <target>\C\Users\x. Restoring over the
@@ -49,6 +49,7 @@ if (-not $Mode) { $Mode = 'backup' }
 if ($Mode -cnotmatch '^(backup|list|restore)$') { Write-Output 'RMM_BACKUP_MODE must be backup, list or restore'; exit 2 }
 $ListMax = 5000
 $script:ListNodes = @(); $script:ListSnaps = ''; $script:ListTrunc = $false
+$script:ListSizes = ''
 $script:ResFiles = 0; $script:ResBytes = 0; $script:ListOp = ''
 
 $Base = Join-Path $env:ProgramData 'RMMBackup'
@@ -120,7 +121,7 @@ function Report-Read([string]$status, [string]$message) {
             [void]$b.Append('"entries":[' + (@($script:ListNodes) -join ',') + '],')
         } elseif ($status -ceq 'ok') {
             $sn = $script:ListSnaps; if (-not $sn) { $sn = '[]' }
-            [void]$b.Append('"snapshots":' + $sn + ',')
+            [void]$b.Append('"snapshots":' + $sn + ',"sizes":{' + [string]$script:ListSizes + '},')
         }
     } else {
         [void]$b.Append('"files_restored":' + [int64]$script:ResFiles + ',"bytes_restored":' + [int64]$script:ResBytes + ',')
@@ -838,6 +839,18 @@ try {
             if ($script:LastExit -ne 0) { Fail "restic snapshots failed (exit $($script:LastExit)) - see log" }
             $script:ListSnaps = (@($o) -join '')
             if ($script:ListSnaps.Length -gt 8000000) { Fail 'too many snapshots to list in one answer' }
+            # snapshots without a summary (old restic): restore-size via `restic stats`, newest 20 only, once;
+            # a failure leaves that size unknown
+            try {
+                $noSum = @(($script:ListSnaps | ConvertFrom-Json) | Where-Object { -not $_.summary -and $_.id -cmatch '^[0-9a-f]{64}$' } |
+                    Sort-Object { [string]$_.time } -Descending | Select-Object -First 20)
+                $parts = @()
+                foreach ($ns in $noSum) {
+                    $so = Invoke-Restic @('stats', '--no-lock', [string]$ns.id, '--mode', 'restore-size', '--json')
+                    if ($script:LastExit -eq 0 -and ((@($so) -join '') -match '"total_size":(\d+)')) { $parts += ('"' + $ns.id + '":' + $Matches[1]) }
+                }
+                $script:ListSizes = ($parts -join ',')
+            } catch { Log "size lookup skipped: $($_.Exception.Message)" }
         } elseif ($script:ListOp -ceq 'ls') {
             if (-not (Test-SnapId ([string]$J.snapshot_id))) { Fail 'snapshot id must be 64 hex characters' }
             $dir = [string]$J.path; if (-not $dir) { $dir = '/' }

@@ -268,6 +268,8 @@ def build(agents, jobs, days: int = 7) -> dict:
         for r in hj:
             run = r["run"]
             if run and run.status in ("ok", "warn"):
+                # r["run"] is the LATEST run of this job; total_bytes is its LOGICAL size (what a restore would
+                # write), never the space used in the repository. Runs are not summed over time.
                 c["protected_bytes"] += run.total_bytes or 0
             if run and run.status == "error" and (
                 c["last_failure"] is None or (run.finished_at or run.created_time) > c["last_failure"]["at"]
@@ -386,14 +388,17 @@ def render_email(report: dict, scope: str, tz) -> tuple[str, str]:
              f"stale {t['stale']}  never {t['never']}  running {t['running']}",
              f"Servers in no backup job: {t['servers_unprotected']}",
              f"Run success over {report['days']} days: {rate(t['success_rate'])}  "
-             f"Protected data: {human_bytes(t['protected_bytes'])}", ""]
+             f"Latest logical size of protected data: {human_bytes(t['protected_bytes'])}"
+             + (f"  Repository on disk: {human_bytes(t['repo_bytes'])}" if t.get("repo_bytes") is not None else ""), ""]
     h = [f'<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222">',
          f'<h2 style="margin:0 0 8px">{escape(subject_for(report, scope))}</h2>',
          f'<p>Hosts in a job: <b>{t["hosts"]}</b> &nbsp; {badge("ok")} {t["ok"]} &nbsp; {badge("warn")} {t["warn"]}'
          f' &nbsp; {badge("failing")} {t["failing"]} &nbsp; {badge("stale")} {t["stale"]} &nbsp; {badge("never")}'
          f' {t["never"]} &nbsp; {badge("unprotected")} {t["servers_unprotected"]} servers in no job<br>'
          f'Run success over {report["days"]} days: <b>{rate(t["success_rate"])}</b> &nbsp; '
-         f'Protected data: <b>{human_bytes(t["protected_bytes"])}</b></p>']
+         f'Latest logical size of protected data: <b>{human_bytes(t["protected_bytes"])}</b>'
+         + (f' &nbsp; Repository on disk: <b>{human_bytes(t["repo_bytes"])}</b>' if t.get("repo_bytes") is not None else "")
+         + '</p>']
 
     if report["problems"]:
         lines.append("NEEDS ATTENTION")
@@ -418,7 +423,7 @@ def render_email(report: dict, scope: str, tz) -> tuple[str, str]:
         lines.append("BY CLIENT")
         h.append('<h3 style="margin:16px 0 4px">By client</h3><table style="border-collapse:collapse">'
                  f'<tr><th {th}>Client</th><th {th}>Hosts</th><th {th}>OK</th><th {th}>Problems</th>'
-                 f'<th {th}>Servers in no job</th><th {th}>Success ({report["days"]}d)</th><th {th}>Protected</th></tr>')
+                 f'<th {th}>Servers in no job</th><th {th}>Success ({report["days"]}d)</th><th {th}>Logical size</th></tr>')
         for c in report["clients"]:
             bad = c["failing"] + c["stale"] + c["never"]
             lines.append(f"- {c['client_name']}: {c['ok'] + c['warn']}/{c['hosts']} ok, {bad} problems, "

@@ -684,8 +684,18 @@ def validate_restore(
     return {"kind": kind, "paths": clean_paths, "target_path": target, "overwrite": False}
 
 
-def clean_listing(op: str, data, skip_path: str = "") -> tuple[dict, bool]:
-    """Whitelist and cap what a runner posted. Returns ({"entries"|"snapshots": [...]}, truncated)."""
+def _nonneg_int(v):
+    """A non-negative int from a JSON number, else None (bools and junk are not sizes)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0 or v > 2**62:
+        return None
+    return int(v)
+
+
+def clean_listing(op: str, data, skip_path: str = "", sizes=None) -> tuple[dict, bool]:
+    """Whitelist and cap what a runner posted. Returns ({"entries"|"snapshots": [...]}, truncated).
+
+    `sizes` (snapshots only) is the runner's optional {snapshot_id: bytes} map from
+    `restic stats --mode restore-size`, used when a snapshot has no summary."""
     cap = BrowseRequest.MAX_ENTRIES
     if op == "ls":
         out, truncated = [], False
@@ -712,6 +722,12 @@ def clean_listing(op: str, data, skip_path: str = "") -> tuple[dict, bool]:
     for e in data if isinstance(data, list) else []:
         if not isinstance(e, dict) or not isinstance(e.get("id"), str) or not HEX64.match(e["id"]):
             continue
+        summ = e.get("summary") if isinstance(e.get("summary"), dict) else {}
+        # size = summary.total_bytes_processed: the LOGICAL size of everything in the snapshot (what a restore
+        # would write), not what it costs in the repository. None (never 0) means "unknown".
+        size = _nonneg_int(summ.get("total_bytes_processed"))
+        if size is None and isinstance(sizes, dict):
+            size = _nonneg_int(sizes.get(e["id"]))
         snaps.append(
             {
                 "id": e["id"],
@@ -720,6 +736,10 @@ def clean_listing(op: str, data, skip_path: str = "") -> tuple[dict, bool]:
                 "hostname": str(e.get("hostname") or "")[:255],
                 "paths": [str(x)[:1024] for x in (e.get("paths") or []) if isinstance(x, str)][:50],
                 "tags": [str(x)[:200] for x in (e.get("tags") or []) if isinstance(x, str)][:50],
+                "size": size,
+                "added": _nonneg_int(summ.get("data_added")),  # newly written by this snapshot (deduplicated)
+                "added_packed": _nonneg_int(summ.get("data_added_packed")),
+                "files": _nonneg_int(summ.get("total_files_processed")),
             }
         )
     snaps.sort(key=lambda x: x["time"], reverse=True)
