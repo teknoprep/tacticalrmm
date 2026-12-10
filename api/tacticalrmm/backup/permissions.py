@@ -25,3 +25,15 @@ class BackupBrowsePerms(permissions.BasePermission):
 
     def has_permission(self, r, view) -> bool:
         return _has_perm(r, "can_list_sites")
+
+
+class ValidationHostPerms(permissions.BasePermission):
+    """A validation host is infrastructure (which Proxmox box, which bridge, which hosts may be reached):
+    anyone who may read the backup tab can read it, only a superuser can create or change it."""
+
+    def has_permission(self, r, view) -> bool:
+        if r.method in permissions.SAFE_METHODS:
+            return _has_perm(r, "can_list_sites")
+        user = r.user
+        role = getattr(user, "role", None)
+        return bool(user.is_superuser or (role and getattr(role, "is_superuser", False)))

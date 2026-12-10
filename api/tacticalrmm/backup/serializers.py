@@ -6,7 +6,17 @@ from rest_framework import serializers
 
 from tacticalrmm.permissions import _has_perm_on_client
 
-from .models import BackupNotify, BackupPolicy, BackupRun, RestoreJob, StorageBackend
+from .models import (
+    BackupNotify,
+    BackupPolicy,
+    BackupRun,
+    RestoreJob,
+    StorageBackend,
+    ValidationHost,
+    ValidationRun,
+    ValidationSchedule,
+    ValidationTemplate,
+)
 
 
 def _is_superuser(user) -> bool:
@@ -340,3 +350,267 @@ class BackupNotifySerializer(serializers.ModelSerializer):
             except (ZoneInfoNotFoundError, ValueError):
                 raise serializers.ValidationError({"timezone": "Unknown time zone."})
         return data
+
+
+# --------------------------------------------------------------------------- restore validation
+# Everything below ends up in shell commands on a Proxmox host (names, bridge, storage, hosts), so
+# each value is checked against a strict whitelist here, and the runner quotes it again.
+
+import ipaddress  # noqa: E402
+
+_PVE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}$")
+_BRIDGE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,14}$")
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?$")
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_FEATURE = re.compile(r"^[a-z0-9_]{1,32}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+DB_CHECK_TYPES = ("postgres", "mariadb")
+MAX_DB_CHECKS = 10
+
+
+def _ipv4(value, field):
+    try:
+        return ipaddress.IPv4Address(str(value))
+    except ValueError:
+        raise serializers.ValidationError({field: f"{value!r} is not an IPv4 address."})
+
+
+def clean_db_checks(value) -> list:
+    """[{type, name, dump_path, database, query, min}] — a dump to load into a throw-away database, and
+    one query whose single numeric result must be at least `min`. The runner passes every value as an
+    argument, never through a shell string."""
+    if not isinstance(value, list) or len(value) > MAX_DB_CHECKS:
+        raise serializers.ValidationError({"db_checks": f"Must be a list of at most {MAX_DB_CHECKS} checks."})
+    out = []
+    for c in value:
+        if not isinstance(c, dict):
+            raise serializers.ValidationError({"db_checks": "Each check must be an object."})
+        typ = c.get("type")
+        dump = c.get("dump_path")
+        db = c.get("database", "")
+        query = c.get("query")
+        minimum = c.get("min", 1)
+        if typ not in DB_CHECK_TYPES:
+            raise serializers.ValidationError({"db_checks": f"type must be one of {', '.join(DB_CHECK_TYPES)}."})
+        if not isinstance(dump, str) or not dump.startswith("/") or ".." in dump.split("/") or _BAD_CTRL.search(dump):
+            raise serializers.ValidationError({"db_checks": "dump_path must be an absolute path inside the restored paths."})
+        if not isinstance(db, str) or (db and not DB_NAME_RE.match(db)):
+            raise serializers.ValidationError({"db_checks": "database has characters that are not allowed."})
+        if not isinstance(query, str) or not query.strip() or len(query) > 1000 or _BAD_CTRL.search(query):
+            raise serializers.ValidationError({"db_checks": "query is required (max 1000 characters, one line)."})
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
+            raise serializers.ValidationError({"db_checks": "min must be a whole number, 0 or more."})
+        out.append({"type": typ, "dump_path": dump, "database": db, "query": query.strip(), "min": minimum})
+    return out
+
+
+_BAD_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _eff(serializer, attrs, name):
+    """The value a field will have after this save: the new value, else the stored one, else the model default."""
+    if name in attrs:
+        return attrs[name]
+    if serializer.instance is not None:
+        return getattr(serializer.instance, name)
+    return serializer.Meta.model._meta.get_field(name).get_default()
+
+
+class ValidationHostSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ValidationHost
+        fields = [
+            "id", "name", "agent_id", "node", "storage", "bridge", "cidr", "gateway", "vmid_min", "vmid_max",
+            "max_concurrent", "disk_quota_gb", "min_free_pct", "rmm_hosts", "dns_allow", "enabled",
+            "created_time", "modified_time",
+        ]
+        read_only_fields = ["id", "created_time", "modified_time"]
+
+    def validate_node(self, v):
+        if not _PVE_NAME.match(v):
+            raise serializers.ValidationError("Letters, digits, dot, dash and underscore only.")
+        return v
+
+    validate_storage = validate_node
+
+    def validate_bridge(self, v):
+        if not _BRIDGE.match(v):
+            raise serializers.ValidationError("Must look like vmbr9.")
+        return v
+
+    def validate_agent_id(self, v):
+        if not re.match(r"^[A-Za-z0-9]{10,64}$", v or ""):
+            raise serializers.ValidationError("Not a valid agent id.")
+        return v
+
+    def validate_rmm_hosts(self, v):
+        v = _str_list(v, "rmm_hosts")
+        if not v or len(v) > 10:
+            raise serializers.ValidationError("One to ten host names or IPv4 addresses.")
+        for h in v:
+            if not _HOSTNAME.match(h):
+                raise serializers.ValidationError(f"{h!r} is not a host name or IPv4 address.")
+        return v
+
+    def validate_dns_allow(self, v):
+        v = _str_list(v, "dns_allow")
+        if len(v) > 4:
+            raise serializers.ValidationError("At most four DNS servers.")
+        for ip in v:
+            _ipv4(ip, "dns_allow")
+        return v
+
+    def validate(self, attrs):
+        g = lambda k: _eff(self, attrs, k)  # noqa: E731
+        try:
+            net = ipaddress.IPv4Network(g("cidr"), strict=True)
+        except (ValueError, TypeError):
+            raise serializers.ValidationError({"cidr": "Must be an IPv4 network like 10.99.0.0/24."})
+        if net.prefixlen > 28 or net.prefixlen < 16:
+            raise serializers.ValidationError({"cidr": "Prefix must be between /16 and /28."})
+        if _ipv4(g("gateway"), "gateway") not in net:
+            raise serializers.ValidationError({"gateway": "The gateway must be inside cidr."})
+        lo, hi = g("vmid_min"), g("vmid_max")
+        if not (100 <= lo <= hi <= 999999999) or hi - lo > 99:
+            raise serializers.ValidationError({"vmid_max": "Range must be inside 100.. and at most 100 ids wide."})
+        if not 1 <= g("max_concurrent") <= 4:
+            raise serializers.ValidationError({"max_concurrent": "Between 1 and 4."})
+        if not 10 <= g("min_free_pct") <= 90:
+            raise serializers.ValidationError({"min_free_pct": "Between 10 and 90."})
+        if not 1 <= g("disk_quota_gb") <= 100000:
+            raise serializers.ValidationError({"disk_quota_gb": "Between 1 and 100000."})
+        return attrs
+
+
+class ValidationTemplateSerializer(serializers.ModelSerializer):
+    host_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ValidationTemplate
+        fields = ["id", "host", "host_name", "name", "os", "template_vmid", "cores", "memory_mb", "features", "enabled"]
+        read_only_fields = ["id"]
+
+    def get_host_name(self, obj):
+        return obj.host.name
+
+    def validate_features(self, v):
+        v = _str_list(v, "features")
+        for f in v:
+            if not _FEATURE.match(f):
+                raise serializers.ValidationError(f"{f!r}: lowercase letters, digits and underscore only.")
+        return v
+
+    def validate(self, attrs):
+        host = _eff(self, attrs, "host")
+        vmid = _eff(self, attrs, "template_vmid")
+        if host and host.vmid_min <= vmid <= host.vmid_max:
+            raise serializers.ValidationError({"template_vmid": "A template must not live in the validation VM id range."})
+        if not 1 <= _eff(self, attrs, "cores") <= 16:
+            raise serializers.ValidationError({"cores": "Between 1 and 16."})
+        if not 512 <= _eff(self, attrs, "memory_mb") <= 65536:
+            raise serializers.ValidationError({"memory_mb": "Between 512 and 65536."})
+        return attrs
+
+
+class ValidationScheduleSerializer(serializers.ModelSerializer):
+    client_name = serializers.SerializerMethodField()
+    template_name = serializers.SerializerMethodField()
+    backend_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ValidationSchedule
+        fields = [
+            "id", "name", "client", "client_name", "backend", "backend_name", "source_agent_id", "source_host",
+            "snapshot", "template", "template_name", "paths", "sample_files", "sample_max_mb", "db_checks",
+            "max_restore_gb", "frequency", "run_time", "timezone", "last_dispatch_date", "enabled",
+            "created_time", "modified_time",
+        ]
+        read_only_fields = ["id", "source_host", "last_dispatch_date", "created_time", "modified_time"]
+
+    def get_client_name(self, obj):
+        return obj.client.name if obj.client else None
+
+    def get_template_name(self, obj):
+        return obj.template.name
+
+    def get_backend_name(self, obj):
+        return obj.backend.name
+
+    def validate_snapshot(self, v):
+        if v != "latest_ok" and not _HEX64.match(v):
+            raise serializers.ValidationError("latest_ok, or the full 64-character snapshot id.")
+        return v
+
+    def validate_paths(self, v):
+        v = _str_list(v, "paths")
+        if not v or len(v) > 50:
+            raise serializers.ValidationError("One to 50 absolute snapshot paths.")
+        for p in v:
+            if not p.startswith("/") or ".." in p.split("/") or _BAD_CTRL.search(p) or p.strip("/") == "":
+                raise serializers.ValidationError(f"Not an acceptable path: {p[:100]!r}")
+        return v
+
+    def validate_db_checks(self, v):
+        return clean_db_checks(v)
+
+    def validate_run_time(self, v):
+        if not _HHMM.match(v):
+            raise serializers.ValidationError("HH:MM.")
+        return v
+
+    def validate_timezone(self, v):
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise serializers.ValidationError("Unknown time zone.")
+        return v
+
+    def validate(self, attrs):
+        g = lambda k: _eff(self, attrs, k)  # noqa: E731
+        _check_client(self, g("client"))
+        if not 1 <= g("frequency") <= 365:
+            raise serializers.ValidationError({"frequency": "Between 1 and 365 days."})
+        if not 1 <= g("sample_files") <= 500:
+            raise serializers.ValidationError({"sample_files": "Between 1 and 500."})
+        if not 1 <= g("sample_max_mb") <= 4096:
+            raise serializers.ValidationError({"sample_max_mb": "Between 1 and 4096."})
+        tpl = g("template")
+        if tpl and not tpl.enabled:
+            raise serializers.ValidationError({"template": "This template is disabled."})
+        if tpl and not 1 <= g("max_restore_gb") <= tpl.host.disk_quota_gb:
+            raise serializers.ValidationError({"max_restore_gb": f"Between 1 and the host quota ({tpl.host.disk_quota_gb} GB)."})
+        backend = g("backend")
+        client = g("client")
+        if backend and backend.client_id and client and backend.client_id != client.pk:
+            raise serializers.ValidationError({"backend": "This location belongs to another client."})
+        for c in g("db_checks") or []:
+            feat = "pg" if c["type"] == "postgres" else "mariadb"
+            if tpl and feat not in (tpl.features or []):
+                raise serializers.ValidationError({"db_checks": f"The template has no '{feat}' feature."})
+        return attrs
+
+
+class ValidationRunSerializer(serializers.ModelSerializer):
+    """Never the token, never the log (own endpoint). `evidence.plan` is server-side config, no secrets."""
+
+    client_name = serializers.SerializerMethodField()
+    schedule_name = serializers.SerializerMethodField()
+    source_host = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ValidationRun
+        fields = [
+            "id", "schedule", "schedule_name", "client", "client_name", "backend", "mode", "source_agent_id",
+            "source_host", "snapshot_id", "snapshot_time", "template_name", "pve_agent_id", "vmid", "vm_name",
+            "status", "verdict", "checks", "evidence", "cancel_requested", "dispatched_at", "started_at",
+            "finished_at", "cleaned_at", "message", "created_time",
+        ]
+
+    def get_client_name(self, obj):
+        return obj.client.name if obj.client else None
+
+    def get_schedule_name(self, obj):
+        return obj.schedule.name if obj.schedule else None
+
+    def get_source_host(self, obj):
+        return (obj.evidence or {}).get("plan", {}).get("source_host", "")

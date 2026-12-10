@@ -7,6 +7,14 @@ def _all_days():
     return [0, 1, 2, 3, 4, 5, 6]
 
 
+def _default_rmm_hosts():
+    return ["api.blueuc.com"]
+
+
+def _default_dns_allow():
+    return ["8.8.8.8"]
+
+
 class StorageBackend(models.Model):
     """A backup destination. Per company (client set) or global (client empty, superadmin).
 
@@ -384,3 +392,153 @@ class RestoreJob(models.Model):
 
     def __str__(self) -> str:
         return f"restore {self.host} {self.status} {self.created_time:%Y-%m-%d %H:%M}"
+
+
+# --------------------------------------------------------------------------- restore validation
+# A restore is only proven when it was restored somewhere and looked at. These models drive a
+# throw-away VM on a Proxmox host: restic runs on the Proxmox host, the VM only sees the restored
+# files, behind a deny-by-default firewall that the runner self-tests before any data is attached.
+# The verdict is computed on the server from the reported checks (validation.evaluate_validation).
+
+
+class ValidationHost(models.Model):
+    """A Proxmox host that may run validation VMs. Infrastructure config: superuser only."""
+
+    name = models.CharField(max_length=100)
+    agent_id = models.CharField(max_length=255, unique=True, help_text="TRMM agent of the Proxmox host")
+    node = models.CharField(max_length=100)
+    storage = models.CharField(max_length=100)
+    bridge = models.CharField(max_length=32, help_text="isolated bridge, e.g. vmbr9")
+    cidr = models.CharField(max_length=64, help_text="network of the bridge, e.g. 10.99.0.0/24")
+    gateway = models.CharField(max_length=64)
+    vmid_min = models.PositiveIntegerField(default=9900)
+    vmid_max = models.PositiveIntegerField(default=9919)
+    max_concurrent = models.PositiveIntegerField(default=1)
+    disk_quota_gb = models.PositiveIntegerField(default=200)
+    min_free_pct = models.PositiveIntegerField(default=25)
+    rmm_hosts = models.JSONField(default=_default_rmm_hosts, blank=True)
+    dns_allow = models.JSONField(default=_default_dns_allow, blank=True)
+    enabled = models.BooleanField(default=True)
+    created_time = models.DateTimeField(auto_now_add=True)
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ValidationTemplate(models.Model):
+    """A prepared Proxmox VM template (cloud-init, qemu-guest-agent) the clone is made from."""
+
+    OS = [("linux", "Linux"), ("windows", "Windows")]
+
+    host = models.ForeignKey(ValidationHost, on_delete=models.CASCADE, related_name="templates")
+    name = models.CharField(max_length=100)
+    os = models.CharField(max_length=10, choices=OS, default="linux")
+    template_vmid = models.PositiveIntegerField()
+    cores = models.PositiveIntegerField(default=2)
+    memory_mb = models.PositiveIntegerField(default=4096)
+    features = models.JSONField(default=list, blank=True)  # e.g. ["pg", "mariadb", "guest_agent"]
+    enabled = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ValidationSchedule(models.Model):
+    """Restore one host's latest good snapshot into a temporary VM every `frequency` days."""
+
+    name = models.CharField(max_length=100)
+    client = models.ForeignKey(
+        "clients.Client", null=True, blank=True, on_delete=models.CASCADE, related_name="backup_validations",
+    )
+    backend = models.ForeignKey(StorageBackend, on_delete=models.CASCADE, related_name="validation_schedules")
+    source_agent_id = models.CharField(max_length=255)
+    source_host = models.CharField(max_length=255, blank=True, default="")
+    snapshot = models.CharField(max_length=64, default="latest_ok")   # latest_ok | a 64-hex snapshot id
+    template = models.ForeignKey(ValidationTemplate, on_delete=models.CASCADE, related_name="schedules")
+    paths = models.JSONField(default=list, blank=True)
+    sample_files = models.PositiveIntegerField(default=20)
+    sample_max_mb = models.PositiveIntegerField(default=200)
+    db_checks = models.JSONField(default=list, blank=True)
+    max_restore_gb = models.PositiveIntegerField(default=200)
+    frequency = models.PositiveIntegerField(default=30)   # days
+    run_time = models.CharField(max_length=5, default="03:00")
+    timezone = models.CharField(max_length=64, default="America/New_York")
+    last_dispatch_date = models.DateField(null=True, blank=True)
+    enabled = models.BooleanField(default=True)
+    created_time = models.DateTimeField(auto_now_add=True)
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ValidationRun(models.Model):
+    """One validation (or one orphan sweep) on a Proxmox host. `verdict` is set by the server only."""
+
+    STATUSES = [
+        ("pending", "Pending"),
+        ("dispatched", "Dispatched"),
+        ("running", "Running"),
+        ("ok", "OK"),
+        ("warn", "Warning"),
+        ("error", "Error"),
+        ("cancelled", "Cancelled"),
+    ]
+    VERDICTS = [("pass", "Pass"), ("fail", "Fail")]
+    MODES = [("validate", "Validate"), ("sweep", "Sweep")]
+
+    schedule = models.ForeignKey(
+        ValidationSchedule, null=True, blank=True, on_delete=models.SET_NULL, related_name="runs",
+    )
+    client = models.ForeignKey(
+        "clients.Client", null=True, blank=True, on_delete=models.SET_NULL, related_name="backup_validation_runs",
+    )
+    backend = models.ForeignKey(
+        StorageBackend, null=True, blank=True, on_delete=models.SET_NULL, related_name="validation_runs",
+    )
+    mode = models.CharField(max_length=10, choices=MODES, default="validate")
+    source_agent_id = models.CharField(max_length=255, blank=True, default="")
+    snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    snapshot_time = models.DateTimeField(null=True, blank=True)
+    template_name = models.CharField(max_length=100, blank=True, default="")
+    pve_agent_id = models.CharField(max_length=255, blank=True, default="")
+    vmid = models.PositiveIntegerField(null=True, blank=True)
+    vm_name = models.CharField(max_length=100, blank=True, default="")
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    verdict = models.CharField(max_length=4, choices=VERDICTS, blank=True, default="")
+    checks = models.JSONField(default=list, blank=True)     # [{id,status,expected,observed,evidence,started,finished}]
+    evidence = models.JSONField(default=dict, blank=True)   # {"plan": server-side, "runner": reported}
+    cancel_requested = models.BooleanField(default=False)
+    token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires = models.DateTimeField(null=True, blank=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    cleaned_at = models.DateTimeField(null=True, blank=True)
+    message = models.TextField(blank=True, default="")
+    log = models.TextField(blank=True, default="")
+    created_time = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_time"]
+        indexes = [models.Index(fields=["schedule", "-created_time"], name="backup_valrun_sched_idx")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["pve_agent_id", "vmid"],
+                condition=models.Q(status__in=["pending", "dispatched", "running"], vmid__isnull=False),
+                name="backup_valrun_active_vmid_uniq",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"validation {self.id} {self.status} {self.verdict}"

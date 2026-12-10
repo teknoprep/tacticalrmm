@@ -1,0 +1,753 @@
+#!/usr/bin/env bash
+# RMM Backup — restore validation runner. Runs as root on a PROXMOX HOST (through its TRMM agent).
+#
+# Static script: no template markers, nothing is substituted into it. Everything it needs arrives
+# in the environment (set by the dispatcher) or in the job document fetched over HTTPS with the
+# one-run token. Secrets (restic repository password, storage secret) exist only in this process's
+# memory, are never written to the log, and are never given to the guest VM: restic runs HERE.
+#
+#   RMM_BACKUP_API    base URL of the RMM API         RMM_BACKUP_TOKEN  one-run token (64 hex)
+#   RMM_BACKUP_MODE   validate | sweep
+#
+# validate: clone the template into an isolated VM, prove its firewall (self-test, BEFORE any data),
+#           restore the selected paths from the repository into a fresh zvol, attach it, boot, check
+#           files + sample hashes (+ database load), then destroy the VM and the zvol and confirm.
+# sweep:    destroy orphaned rmmv-* VMs (name prefix + vmid range + description tag + age must all
+#           match), their leftover zvols and firewall files, and stale mounts.
+#
+# The runner reports OBSERVATIONS (check id, status, expected, observed). The verdict (pass/fail)
+# is decided by the server from the list of checks alone.
+
+# hard cap: the whole runner (lock wait included) is killed after 120 min; the EXIT trap still cleans up
+if [ -z "${RMMV_CAPPED:-}" ]; then
+  [ -r "$0" ] || { echo "cannot re-execute $0 under the time cap"; exit 2; }
+  export RMMV_CAPPED=1
+  exec timeout --signal=TERM --kill-after=300 7200 bash "$0" "$@"
+fi
+
+set -u -o pipefail
+
+API="${RMM_BACKUP_API:-}"
+TOKEN="${RMM_BACKUP_TOKEN:-}"
+if [ -z "$API" ] || [ -z "$TOKEN" ]; then echo "RMM_BACKUP_API / RMM_BACKUP_TOKEN not set"; exit 2; fi
+MODE="${RMM_BACKUP_MODE:-validate}"
+case "$MODE" in validate|sweep) ;; *) echo "RMM_BACKUP_MODE must be validate or sweep"; exit 2 ;; esac
+[ "$(id -u)" = 0 ] || { echo "must run as root on the Proxmox host"; exit 2; }
+umask 077
+
+BASE=/var/lib/rmm-validate
+BIN="$BASE/bin"
+mkdir -p "$BIN" "$BASE/cache" "$BASE/work" "$BASE/mnt" && chmod 700 "$BASE"
+find "$BASE/work" -maxdepth 1 -name 'run-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+W="$BASE/work/run-$$"; mkdir -p "$W"
+LOG="$W/run.log"; : > "$LOG"
+CANCEL_FLAG="$W/cancel.flag"
+REPORT_URL="$API/backup/agent/validate/report/"
+
+VMID=""; VM_TAG=""; DATA_VOL=""; MNT=""; MNT_ACTIVE=0; CHILD=""; POLL_PID=""
+RESULT_STATUS=error; RESULT_MSG="runner stopped before it finished"; FW_FILE=""
+LAST_T=$(date -u +%FT%TZ); CLEAN_DONE=0; GROOT=""; EVID=""
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
+ev_add() { EVID+="${EVID:+; }$*"; }
+
+# ---------------------------------------------------------------- HTTP
+http_get() {
+  if command -v curl >/dev/null; then curl -fsSL --retry 3 -H "X-Backup-Token: $TOKEN" "$1"
+  else wget -qO- --header="X-Backup-Token: $TOKEN" "$1"; fi
+}
+http_download() { if command -v curl >/dev/null; then curl -fsSL --retry 3 -o "$2" "$1"; else wget -qO "$2" "$1"; fi; }
+post_file() { # file
+  if command -v curl >/dev/null; then
+    curl -fsS --retry 3 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$REPORT_URL" >/dev/null
+  else
+    wget -qO- --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$1" "$REPORT_URL" >/dev/null
+  fi
+}
+post_json() { printf '%s' "$1" > "$W/post.json"; post_file "$W/post.json"; }
+json_str() {
+  local s
+  s=$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037')
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}; s=${s//$'\t'/\\t}
+  printf '"%s"' "$s"
+}
+
+# grep -q on a pipe without SIGPIPE-ing the producer (pipefail would turn a match into a failure)
+qgrep() { local d; d=$(cat); grep -q "$@" <<<"$d"; }
+
+# report one finished check: id status expected observed [evidence]
+chk() {
+  local id=$1 st=$2 exp=$3 obs=$4 evi=${5:-} now
+  now=$(date -u +%FT%TZ)
+  log "check $id: $st | expected: $exp | observed: $obs"
+  post_json "{\"phase\":\"check\",\"check\":{\"id\":$(json_str "$id"),\"status\":$(json_str "$st"),\"expected\":$(json_str "$exp"),\"observed\":$(json_str "$obs"),\"evidence\":$(json_str "$evi"),\"started\":$(json_str "$LAST_T"),\"finished\":$(json_str "$now")}}" \
+    || log "warning: could not report check $id"
+  LAST_T=$now
+}
+
+die() { RESULT_MSG="$*"; RESULT_STATUS=error; log "FATAL: $*"; exit 1; }
+
+# run a long command so a TERM (time cap, cancel) is handled at once instead of after the command
+bg() { "$@" & CHILD=$!; wait "$CHILD"; local rc=$?; CHILD=""; return $rc; }
+
+cancelled() { [ -e "$CANCEL_FLAG" ]; }
+need_go() { cancelled && { RESULT_STATUS=cancelled; RESULT_MSG="cancelled by an operator"; exit 143; }; return 0; }
+
+# ---------------------------------------------------------------- final cleanup (always runs)
+safe_destroy() { # vmid expected_run_id|"" -> 0 gone / destroyed, 1 refused or failed
+  local v=$1 run=${2:-} cfg name desc
+  [[ $v =~ ^[0-9]+$ ]] || return 1
+  { [ "$v" -ge "$J_VMID_MIN" ] && [ "$v" -le "$J_VMID_MAX" ]; } || { log "refusing to destroy $v: outside $J_VMID_MIN-$J_VMID_MAX"; return 1; }
+  if ! cfg=$(qm config "$v" 2>/dev/null); then return 0; fi   # does not exist: nothing to do
+  name=$(printf '%s\n' "$cfg" | sed -n 's/^name: //p')
+  desc=$(printf '%s\n' "$cfg" | sed -n 's/^description: //p' | sed 's/%3D/=/g;s/%3B/;/g;s/%20/ /g')
+  [[ $name == rmmv-* ]] || { log "refusing to destroy $v: name '$name' lacks the rmmv- prefix"; return 1; }
+  if [ -n "$run" ]; then
+    [[ $desc == "rmmv-run=$run;"* ]] || { log "refusing to destroy $v: description tag is not rmmv-run=$run"; return 1; }
+  else
+    [[ $desc =~ ^rmmv-run=[0-9]+ ]] || { log "refusing to destroy $v: no rmmv-run tag"; return 1; }
+  fi
+  qm stop "$v" --timeout 30 >>"$LOG" 2>&1 || true
+  qm destroy "$v" --purge --destroy-unreferenced-disks 1 >>"$LOG" 2>&1 || { log "qm destroy $v failed"; return 1; }
+  rm -f "/etc/pve/firewall/$v.fw" 2>/dev/null || true
+  return 0
+}
+
+vm_gone() { # vmid
+  [ ! -e "/etc/pve/qemu-server/$1.conf" ] || return 1
+  [ ! -e "/etc/pve/nodes/$J_NODE/qemu-server/$1.conf" ] || return 1
+  if [ -n "${J_STORAGE:-}" ] && pvesm list "$J_STORAGE" --vmid "$1" 2>/dev/null | awk 'NR>1' | qgrep .; then return 1; fi
+  return 0
+}
+
+unmount_data() {
+  if [ "$MNT_ACTIVE" = 1 ] && [ -n "$MNT" ]; then
+    sync; umount "$MNT" >>"$LOG" 2>&1 || umount -l "$MNT" >>"$LOG" 2>&1 || true
+    MNT_ACTIVE=0
+  fi
+  [ -n "$MNT" ] && rmdir "$MNT" 2>/dev/null || true
+}
+
+final_cleanup() {
+  [ "$CLEAN_DONE" = 1 ] && return 0
+  CLEAN_DONE=1
+  [ -n "$POLL_PID" ] && kill "$POLL_PID" 2>/dev/null
+  [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
+  unmount_data
+  if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT" 2>/dev/null; then umount "$NFS_MNT" >>"$LOG" 2>&1 || umount -l "$NFS_MNT" >>"$LOG" 2>&1; rmdir "$NFS_MNT" 2>/dev/null; fi
+  if [ "$MODE" = validate ]; then
+    if [ -n "$VMID" ]; then
+      local ok=1 i
+      safe_destroy "$VMID" "$J_RUN_ID" || ok=0
+      for i in 1 2 3 4 5; do vm_gone "$VMID" && break; sleep 2; done
+      if [ "$ok" = 1 ] && vm_gone "$VMID"; then
+        chk cleanup pass "VM and data volume destroyed and gone" "vm $VMID, its disks and its firewall file are gone"
+      else
+        chk cleanup fail "VM and data volume destroyed and gone" "vm $VMID is still present or could not be destroyed; the sweep retries it (tag rmmv-run=$J_RUN_ID)"
+      fi
+    else
+      chk cleanup pass "VM and data volume destroyed and gone" "no VM was created"
+    fi
+  fi
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT TERM INT HUP
+  final_cleanup
+  if cancelled && [ "$RESULT_STATUS" != ok ]; then RESULT_STATUS=cancelled; fi
+  python3 - "$RESULT_STATUS" "$RESULT_MSG" "$LOG" "$EVID" "${VMID:-}" > "$W/done.json" <<'PY'
+import json, sys
+st, msg, logf, evid, vmid = sys.argv[1:6]
+try:
+    log = open(logf, errors="replace").read()[-60000:]
+except OSError:
+    log = ""
+print(json.dumps({"phase": "done", "status": st, "message": msg[:1500], "log": log,
+                  "evidence": {"summary": evid[:4000], "vmid": vmid}}))
+PY
+  post_file "$W/done.json" || echo "could not post the final report"
+  rm -rf "$W"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 143' TERM INT HUP
+
+# ---------------------------------------------------------------- job document
+DOC=$(http_get "$API/backup/agent/validate/job/?as=env" 2>>"$LOG") || die "could not fetch the job from $API (expired token or API error)"
+while IFS= read -r line; do
+  k=${line%%=*}; v=${line#*=}
+  [[ $k =~ ^[A-Z0-9_]+$ ]] || continue
+  printf -v "J_$k" '%s' "$(printf '%s' "$v" | base64 -d)"
+done <<< "$DOC"
+unset DOC
+[ "${J_MODE:-}" = "$MODE" ] || die "the job document is for mode '${J_MODE:-?}' but this runner was started in mode '$MODE'"
+post_json '{"phase":"start","message":"running"}' || true
+log "run ${J_RUN_ID:-?} ($MODE) on node ${J_NODE:-?}"
+
+# sanity of values that reach commands (the server validates them too)
+[[ ${J_RUN_ID:-} =~ ^[0-9]+$ ]] || die "bad run id"
+[[ ${J_NODE:-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "bad node"
+[[ ${J_STORAGE:-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "bad storage"
+[[ ${J_BRIDGE:-} =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || die "bad bridge"
+[[ ${J_VMID_MIN:-} =~ ^[0-9]+$ && ${J_VMID_MAX:-} =~ ^[0-9]+$ ]] || die "bad vmid range"
+[ "$J_VMID_MIN" -ge 100 ] && [ "$J_VMID_MIN" -le "$J_VMID_MAX" ] || die "bad vmid range"
+
+for t in python3 qm pvesm pvesh flock timeout sha256sum; do command -v "$t" >/dev/null || die "missing tool on the Proxmox host: $t"; done
+
+# cancel poller (Stop button)
+MAIN_PID=$$
+start_cancel_poller() {
+  (
+    trap 'exit 0' TERM
+    while :; do
+      sleep 15 & wait $!
+      if http_get "$API/backup/agent/validate/cancel/" 2>/dev/null | qgrep '"cancel": *true'; then
+        : > "$CANCEL_FLAG"
+        kill -TERM "$MAIN_PID" 2>/dev/null
+        break
+      fi
+    done
+  ) 9>&- >/dev/null 2>&1 &
+  POLL_PID=$!
+}
+start_cancel_poller
+
+# one validation at a time per Proxmox host
+exec 9>"$BASE/lock"
+if ! flock -n 9; then
+  post_json '{"phase":"start","message":"waiting for another validation on this host"}' || true
+  flock -w 600 9 || die "another validation held this host for over 10 minutes"
+fi
+
+# ---------------------------------------------------------------- vm helpers
+in_range() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge "$J_VMID_MIN" ] && [ "$1" -le "$J_VMID_MAX" ]; }
+
+epoch_of_tag() { # description (decoded) -> epoch or ""
+  [[ $1 =~ rmmv-run=[0-9]+\;t=([0-9]+) ]] && printf '%s' "${BASH_REMATCH[1]}"
+}
+
+sweep_orphans() {
+  local v cfg name desc t now age max=$(( ${J_MAX_AGE_MINUTES:-130} * 60 )) n_vm=0 n_vol=0 n_fw=0 n_mnt=0 m vol id
+  now=$(date +%s)
+  # VMs: name prefix AND vmid in range AND description tag AND older than the maximum run age
+  while read -r v _; do
+    [[ $v =~ ^[0-9]+$ ]] || continue
+    in_range "$v" || continue
+    cfg=$(qm config "$v" 2>/dev/null) || continue
+    name=$(printf '%s\n' "$cfg" | sed -n 's/^name: //p')
+    [[ $name == rmmv-* ]] || continue
+    desc=$(printf '%s\n' "$cfg" | sed -n 's/^description: //p' | sed 's/%3D/=/g;s/%3B/;/g;s/%20/ /g')
+    t=$(epoch_of_tag "$desc")
+    if [ -z "$t" ]; then log "sweep: $v ($name) has no usable age tag; left alone"; continue; fi
+    age=$(( now - t ))
+    if [ "$age" -le "$max" ]; then log "sweep: $v ($name) is ${age}s old, younger than the cap; left alone"; continue; fi
+    log "sweep: destroying orphan $v ($name), ${age}s old"
+    if safe_destroy "$v" ""; then n_vm=$((n_vm+1)); fi
+  done < <(qm list 2>/dev/null | awk 'NR>1{print $1}')
+  # zvols of ids in range whose VM is gone
+  while read -r vol _; do
+    [[ $vol =~ :vm-([0-9]+)-disk- ]] || continue
+    id=${BASH_REMATCH[1]}
+    in_range "$id" || continue
+    [ -e "/etc/pve/qemu-server/$id.conf" ] && continue
+    log "sweep: freeing orphan volume $vol"
+    pvesm free "$vol" >>"$LOG" 2>&1 && n_vol=$((n_vol+1))
+  done < <(pvesm list "$J_STORAGE" 2>/dev/null | awk 'NR>1{print $1}')
+  # firewall files without a VM
+  for f in /etc/pve/firewall/*.fw; do
+    [ -e "$f" ] || continue
+    id=$(basename "$f" .fw)
+    in_range "$id" || continue
+    [ -e "/etc/pve/qemu-server/$id.conf" ] && continue
+    rm -f "$f" && n_fw=$((n_fw+1))
+  done
+  # stale mounts from a killed runner (never the current run's)
+  for m in "$BASE"/mnt/*; do
+    [ -d "$m" ] || continue
+    [ "$(basename "$m")" = "${J_RUN_ID:-}" ] && continue
+    if mountpoint -q "$m"; then umount "$m" >>"$LOG" 2>&1 || umount -l "$m" >>"$LOG" 2>&1; fi
+    mountpoint -q "$m" || { rmdir "$m" 2>/dev/null; n_mnt=$((n_mnt+1)); }
+  done
+  log "sweep done: $n_vm VM(s), $n_vol volume(s), $n_fw firewall file(s), $n_mnt mount(s)"
+  ev_add "sweep vm=$n_vm vol=$n_vol fw=$n_fw mnt=$n_mnt"
+}
+
+sweep_orphans
+if [ "$MODE" = sweep ]; then RESULT_STATUS=ok; RESULT_MSG="sweep finished: $EVID"; exit 0; fi
+
+# ================================================================= validate
+need_go
+[[ ${J_SNAPSHOT_ID:-} =~ ^[0-9a-f]{64}$ ]] || die "the job document has no full snapshot id"
+[ -n "${J_PATHS:-}" ] || die "the job document has no paths"
+[[ ${J_TEMPLATE_VMID:-} =~ ^[0-9]+$ ]] || die "bad template id"
+J_OS=${J_OS:-linux}; case "$J_OS" in linux|windows) ;; *) die "bad os" ;; esac
+mapfile -t PATHS <<< "$J_PATHS"
+for p in "${PATHS[@]}"; do [[ $p == /* && $p != *$'\n'* && $p != */../* && $p != */.. ]] || die "bad path in the job"; done
+SAMPLE_N=${J_SAMPLE_FILES:-20}; SAMPLE_MB=${J_SAMPLE_MAX_MB:-200}
+[[ $SAMPLE_N =~ ^[0-9]+$ && $SAMPLE_MB =~ ^[0-9]+$ ]] || die "bad sample settings"
+MAXGB=${J_MAX_RESTORE_GB:-0}; [[ $MAXGB =~ ^[0-9]+$ ]] && [ "$MAXGB" -gt 0 ] || die "bad max_restore_gb"
+FREEPCT=${J_MIN_FREE_PCT:-25}
+if [ "$J_OS" = windows ]; then FS=ntfs; command -v mkfs.ntfs >/dev/null && command -v ntfs-3g >/dev/null || die "Windows validation needs ntfs-3g and ntfsprogs on the Proxmox host"
+else FS=ext4; command -v mkfs.ext4 >/dev/null || die "mkfs.ext4 missing"; fi
+
+# ---- restic (pinned + verified, same as the backup runner)
+case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
+verify() { local got; got=$(sha256sum "$1" | cut -d' ' -f1); [ "$got" = "$2" ] || { log "checksum mismatch for $1"; return 1; }; }
+RESTIC="$BIN/restic-$J_RESTIC_VERSION"
+if [ ! -x "$RESTIC" ]; then
+  log "installing restic $J_RESTIC_VERSION"
+  sha_var="J_SHA_RESTIC_LINUX_$(echo "$ARCH" | tr a-z A-Z)"
+  tmp="$W/restic.bz2"
+  http_download "https://github.com/restic/restic/releases/download/v$J_RESTIC_VERSION/restic_${J_RESTIC_VERSION}_linux_$ARCH.bz2" "$tmp" || die "restic download failed"
+  verify "$tmp" "${!sha_var}" || die "restic download failed its checksum"
+  python3 -c 'import bz2,sys; sys.stdout.buffer.write(bz2.open(sys.argv[1]).read())' "$tmp" > "$RESTIC.new" || die "could not unpack restic"
+  chmod 755 "$RESTIC.new" && mv "$RESTIC.new" "$RESTIC" && rm -f "$tmp"
+fi
+RCLONE="$BIN/rclone-$J_RCLONE_VERSION"
+need_rclone() {
+  [ -x "$RCLONE" ] && return 0
+  log "installing rclone $J_RCLONE_VERSION"
+  local sha_var="J_SHA_RCLONE_LINUX_$(echo "$ARCH" | tr a-z A-Z)" tmp="$W/rclone.zip"
+  http_download "https://downloads.rclone.org/v$J_RCLONE_VERSION/rclone-v$J_RCLONE_VERSION-linux-$ARCH.zip" "$tmp" || die "rclone download failed"
+  verify "$tmp" "${!sha_var}" || die "rclone download failed its checksum"
+  python3 -c 'import zipfile,sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$tmp" "rclone-v$J_RCLONE_VERSION-linux-$ARCH/rclone" > "$RCLONE.new" || die "could not unpack rclone"
+  chmod 755 "$RCLONE.new" && mv "$RCLONE.new" "$RCLONE" && rm -f "$tmp"
+}
+
+# ---- repository (read only; the password lives in this process's environment only)
+join_path() { local out="" p; for p in "$@"; do p=${p#/}; p=${p%/}; [ -n "$p" ] && out="${out:+$out/}$p"; done; printf '%s' "$out"; }
+export RESTIC_PASSWORD="$J_REPO_PASSWORD"
+export RESTIC_CACHE_DIR="$BASE/cache"
+RESTIC_OPTS=()
+rclone_remote() {
+  need_rclone
+  : > "$W/rclone.conf"; export RCLONE_CONFIG="$W/rclone.conf"
+  export RCLONE_CONFIG_RMMB_TYPE="$1" RCLONE_CONFIG_RMMB_HOST="$J_D_HOST"
+  [ "${J_D_PORT:-0}" != 0 ] && export RCLONE_CONFIG_RMMB_PORT="$J_D_PORT"
+  local user="$J_D_USERNAME"
+  if [ "$1" = smb ] && [[ $user == *\\* ]]; then export RCLONE_CONFIG_RMMB_DOMAIN="${user%%\\*}"; user="${user#*\\}"; fi
+  [ -n "$user" ] && export RCLONE_CONFIG_RMMB_USER="$user"
+  if [ -n "$J_D_SECRET" ]; then
+    RCLONE_CONFIG_RMMB_PASS=$(printf '%s' "$J_D_SECRET" | "$RCLONE" obscure -) || die "rclone obscure failed"
+    export RCLONE_CONFIG_RMMB_PASS
+  fi
+  if [ "$1" = ftp ] && [ "${J_D_TLS:-0}" = 1 ]; then export RCLONE_CONFIG_RMMB_EXPLICIT_TLS=true; fi
+  RESTIC_OPTS+=(-o "rclone.program=$RCLONE")
+}
+case "$J_D_PROVIDER" in
+  s3)
+    ep="$J_D_ENDPOINT"; [ -n "$ep" ] || ep="https://s3.${J_D_REGION:-us-east-1}.amazonaws.com"
+    export AWS_ACCESS_KEY_ID="$J_D_USERNAME" AWS_SECRET_ACCESS_KEY="$J_D_SECRET" AWS_DEFAULT_REGION="${J_D_REGION:-us-east-1}"
+    export RESTIC_REPOSITORY="s3:${ep%/}/$(join_path "$J_D_SHARE" "$J_D_PATH" "$J_REPO_PATH")" ;;
+  smb|ftp|sftp) rclone_remote "$J_D_PROVIDER"; export RESTIC_REPOSITORY="rclone:rmmb:$(join_path "$J_D_SHARE" "$J_D_PATH" "$J_REPO_PATH")" ;;
+  nfs)
+    command -v mount.nfs >/dev/null || die "NFS location, but mount.nfs is not installed"
+    NFS_MNT="$BASE/mnt/nfs-$J_RUN_ID"; mkdir -p "$NFS_MNT"
+    mount -t nfs -o ro,soft,timeo=600,retrans=3 "$J_D_HOST:/${J_D_SHARE#/}" "$NFS_MNT" >>"$LOG" 2>&1 || die "NFS mount failed"
+    export RESTIC_REPOSITORY="$NFS_MNT/$(join_path "$J_D_PATH" "$J_REPO_PATH")" ;;
+  local) export RESTIC_REPOSITORY="/$(join_path "$J_D_PATH" "$J_REPO_PATH")" ;;
+  *) die "unknown location type '$J_D_PROVIDER'" ;;
+esac
+unset J_D_SECRET J_REPO_PASSWORD
+log "repository: ${RESTIC_REPOSITORY%%@*}"
+r() { "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} "$@"; }
+r cat config >/dev/null 2>>"$LOG" || die "cannot open the repository (read only; nothing was created)"
+r snapshots --json "$J_SNAPSHOT_ID" >/dev/null 2>>"$LOG" || die "snapshot ${J_SNAPSHOT_ID:0:8} not found in the repository"
+
+# ---- size and the sample, from the repository listing (no data is read yet)
+need_go
+log "listing snapshot ${J_SNAPSHOT_ID:0:8}"
+bg r ls --json --recursive "$J_SNAPSHOT_ID" -- "${PATHS[@]}" > "$W/ls.jsonl" 2>>"$LOG" || die "restic ls failed"
+python3 - "$W/ls.jsonl" "$SAMPLE_N" "$SAMPLE_MB" "$J_RUN_ID" > "$W/plan.txt" 3> "$W/sample.txt" <<'PY' || die "could not read the snapshot listing"
+import json, random, sys
+src, n, mb, run = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+files = []
+for line in open(src, errors="replace"):
+    try:
+        d = json.loads(line)
+    except ValueError:
+        continue
+    if d.get("type") == "file" and isinstance(d.get("path"), str):
+        files.append((d["path"], int(d.get("size") or 0)))
+files = sorted(set(files))
+total = sum(s for _, s in files)
+eligible = [p for p, s in files if 0 < s <= mb * 1048576 and "\n" not in p and "\\" not in p]
+pick = random.Random("rmmv-%s" % run).sample(eligible, min(n, len(eligible)))
+with open(3, "w") as out:
+    for p in sorted(pick):
+        out.write(p + "\n")
+print("count=%d bytes=%d eligible=%d sample=%d" % (len(files), total, len(eligible), len(pick)))
+PY
+EXPECT_COUNT=$(sed -n 's/.*count=\([0-9]*\).*/\1/p' "$W/plan.txt"); EXPECT_BYTES=$(sed -n 's/.*bytes=\([0-9]*\).*/\1/p' "$W/plan.txt")
+EXPECT_COUNT=${EXPECT_COUNT:-0}; EXPECT_BYTES=${EXPECT_BYTES:-0}
+mapfile -t SAMPLE < "$W/sample.txt"
+log "snapshot holds $EXPECT_COUNT file(s), $EXPECT_BYTES bytes; sample of ${#SAMPLE[@]}"
+[ "$EXPECT_COUNT" -gt 0 ] || die "the selected paths contain no files in this snapshot"
+# zvol size = listing x 1.2 + 256 MiB of filesystem overhead, rounded up to whole GiB
+NEED_GB=$(python3 -c 'import sys,math;print(max(1,math.ceil((int(sys.argv[1])*1.2+256*1048576)/1073741824)))' "$EXPECT_BYTES")
+[ "$NEED_GB" -le "$MAXGB" ] || die "refused: restore needs $NEED_GB GB, above this schedule's limit of $MAXGB GB"
+[ "$NEED_GB" -le "${J_DISK_QUOTA_GB:-$MAXGB}" ] || die "refused: restore needs $NEED_GB GB, above the host disk quota"
+read -r _ _ _ ptotal _ pavail _ < <(pvesm status --storage "$J_STORAGE" 2>/dev/null | awk 'NR==2')
+[[ ${ptotal:-} =~ ^[0-9]+$ && ${pavail:-} =~ ^[0-9]+$ && $ptotal -gt 0 ]] || die "cannot read the free space of storage $J_STORAGE"
+FREE_AFTER=$(python3 -c 'import sys;t,a,n=map(int,sys.argv[1:4]);print(int(100*(a-n*1048576)/t))' "$ptotal" "$pavail" "$NEED_GB")
+[ "$FREE_AFTER" -ge "$FREEPCT" ] || die "refused: storage $J_STORAGE would have ${FREE_AFTER}% free after allocating $NEED_GB GB (minimum ${FREEPCT}%)"
+ev_add "snapshot=${J_SNAPSHOT_ID:0:12} files=$EXPECT_COUNT bytes=$EXPECT_BYTES zvol_gb=$NEED_GB pool_free_after=${FREE_AFTER}%"
+
+# ---- pick a free VM id inside the reserved range
+pick_vmid() {
+  local taken v
+  taken=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null | python3 -c 'import sys,json;print(" ".join(str(x.get("vmid")) for x in json.load(sys.stdin)))' 2>/dev/null) || taken=""
+  for ((v=J_VMID_MIN; v<=J_VMID_MAX; v++)); do
+    [[ " $taken " == *" $v "* ]] && continue
+    [ -e "/etc/pve/qemu-server/$v.conf" ] && continue
+    [ -e "/etc/pve/lxc/$v.conf" ] && continue
+    [ -e "/etc/pve/firewall/$v.fw" ] && continue
+    pvesm list "$J_STORAGE" --vmid "$v" 2>/dev/null | awk 'NR>1' | qgrep . && continue
+    printf '%s' "$v"; return 0
+  done
+  return 1
+}
+CAND=$(pick_vmid) || die "no free VM id in $J_VMID_MIN-$J_VMID_MAX"
+in_range "$CAND" || die "refusing VM id $CAND: outside the reserved range"
+qm config "$J_TEMPLATE_VMID" 2>/dev/null | qgrep '^template: 1' || die "VM $J_TEMPLATE_VMID is not a template on this host"
+HOSTSLUG=$(printf '%s' "${J_HOST:-host}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n-' '-' | cut -c1-20 | sed 's/-*$//')
+VM_NAME="rmmv-$J_RUN_ID-${HOSTSLUG:-host}"
+VM_TAG="rmmv-run=$J_RUN_ID;t=$(date +%s)"
+post_json "{\"phase\":\"vm\",\"vmid\":$CAND,\"vm_name\":$(json_str "$VM_NAME")}" || die "the server refused VM id $CAND (taken by another active run?)"
+
+# ---- firewall inputs: resolve the RMM hosts; the resolved addresses are recorded as evidence
+RMM_IPS=()
+while IFS= read -r h; do
+  [ -n "$h" ] || continue
+  if [[ $h =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then RMM_IPS+=("$h"); continue; fi
+  while read -r ip _; do [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && RMM_IPS+=("$ip"); done < <(getent ahostsv4 "$h" 2>/dev/null)
+done <<< "${J_RMM_HOSTS:-}"
+mapfile -t RMM_IPS < <(printf '%s\n' "${RMM_IPS[@]}" | sort -u)
+[ "${#RMM_IPS[@]}" -gt 0 ] && [ -n "${RMM_IPS[0]}" ] || die "could not resolve any RMM host from: ${J_RMM_HOSTS//$'\n'/, }"
+mapfile -t DNS_ALLOW <<< "${J_DNS_ALLOW:-}"
+[ -n "${DNS_ALLOW[0]:-}" ] || DNS_ALLOW=(8.8.8.8)
+for d in "${DNS_ALLOW[@]}"; do [[ $d =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad DNS server in the job"; done
+read -r VM_IP VM_PREFIX < <(python3 -c 'import ipaddress,sys
+n=ipaddress.ip_network(sys.argv[1]); i=n.network_address+10+int(sys.argv[2])-int(sys.argv[3])
+assert i in n and i!=n.broadcast_address and str(i)!=sys.argv[4]
+print(i, n.prefixlen)' "$J_CIDR" "$CAND" "$J_VMID_MIN" "$J_GATEWAY") || die "cannot derive a guest address from $J_CIDR"
+MGMT_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+[[ $MGMT_IP =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot determine the Proxmox management address"
+
+# ---- create the VM: linked clone, one NIC (virtio on the isolated bridge, firewall on), no autostart
+need_go
+VMID=$CAND
+log "cloning template $J_TEMPLATE_VMID to $VMID ($VM_NAME)"
+bg qm clone "$J_TEMPLATE_VMID" "$VMID" --name "$VM_NAME" --full 0 >>"$LOG" 2>&1 || die "qm clone failed"
+qm set "$VMID" --onboot 0 --description "$VM_TAG" --cores "${J_CORES:-2}" --memory "${J_MEMORY_MB:-4096}" \
+  --net0 "virtio,bridge=$J_BRIDGE,firewall=1" --ipconfig0 "ip=$VM_IP/$VM_PREFIX,gw=$J_GATEWAY" \
+  --nameserver "${DNS_ALLOW[0]}" >>"$LOG" 2>&1 || die "qm set failed"
+for n in $(qm config "$VMID" | sed -n 's/^\(net[0-9]\+\):.*/\1/p'); do
+  [ "$n" = net0 ] && continue
+  qm set "$VMID" --delete "$n" >>"$LOG" 2>&1 || die "could not remove $n"
+done
+
+# ---- the firewall file: deny everything, allow DNS to the allowed servers and HTTPS to the RMM hosts only
+FW_FILE="/etc/pve/firewall/$VMID.fw"
+{
+  echo "[OPTIONS]"
+  echo "enable: 1"
+  echo "policy_in: DROP"
+  echo "policy_out: DROP"
+  echo "ipfilter: 1"
+  echo "macfilter: 1"
+  echo
+  echo "[IPSET ipfilter-net0]"
+  echo "$VM_IP"
+  echo
+  echo "[IPSET rmmv-rmm]"
+  printf '%s\n' "${RMM_IPS[@]}"
+  echo
+  echo "[RULES]"
+  for d in "${DNS_ALLOW[@]}"; do
+    echo "OUT ACCEPT -dest $d -p udp -dport 53"
+    echo "OUT ACCEPT -dest $d -p tcp -dport 53"
+    echo "OUT ACCEPT -dest $d -p icmp"
+  done
+  echo "OUT ACCEPT -dest +rmmv-rmm -p tcp -dport 443"
+  echo "OUT DROP"
+  echo "IN DROP"
+} > "$FW_FILE" || die "could not write $FW_FILE"
+NET0_MAC=$(qm config "$VMID" | sed -n 's/^net0: virtio=\([0-9A-Fa-f:]*\),.*/\1/p')
+[[ $NET0_MAC =~ ^[0-9A-Fa-f:]{17}$ ]] || die "cannot read the NIC's MAC address"
+NET0_SPEC="virtio=$NET0_MAC,bridge=$J_BRIDGE,firewall=1"   # later changes keep the MAC (cloud-init may match on it)
+ev_add "vmid=$VMID ip=$VM_IP rmm_ips=${RMM_IPS[*]}"
+CFG=$(qm config "$VMID")
+if printf '%s\n' "$CFG" | grep -q "^name: $VM_NAME\$" && ! printf '%s\n' "$CFG" | grep -q '^onboot: 1'; then
+  chk vm_created pass "linked clone of template $J_TEMPLATE_VMID named $VM_NAME, onboot 0" "vm $VMID ($VM_NAME) exists, ip $VM_IP, tag $VM_TAG"
+else
+  chk vm_created fail "linked clone named $VM_NAME, onboot 0" "vm $VMID does not look as expected"; die "VM verification failed"
+fi
+
+# ---- host-side firewall check
+fw_host_check() { # -> 0 ok ; prints what was observed
+  local obs="" ok=1 st
+  st=$(pve-firewall status 2>&1 | head -n 1)
+  case "$st" in *enabled/running*) obs+="pve-firewall: $st; " ;; *) obs+="pve-firewall: ${st:-no answer}; "; ok=0 ;; esac
+  local cfg; cfg=$(qm config "$VMID")
+  grep -q '^net0: .*firewall=1' <<<"$cfg" && obs+="net0 firewall=1; " || { obs+="net0 firewall=1 MISSING; "; ok=0; }
+  [ "$(grep -c '^net[0-9]' <<<"$cfg")" = 1 ] && obs+="one NIC; " || { obs+="more than one NIC; "; ok=0; }
+  grep -q '^scsi1:' <<<"$cfg" && { obs+="data disk attached; "; ok=0; } || true
+  local opt; opt=$(sed -n '/^\[OPTIONS\]/,/^$/p' "$FW_FILE" | tr '\n' ' ')
+  for need in "enable: 1" "policy_in: DROP" "policy_out: DROP" "ipfilter: 1" "macfilter: 1"; do
+    [[ $opt == *"$need"* ]] || { obs+="fw option '$need' missing; "; ok=0; }
+  done
+  FW_OBS=$obs
+  [ "$ok" = 1 ]
+}
+if fw_host_check; then
+  chk firewall pass "datacenter firewall running; VM firewall enabled, policy_in/out DROP, ipfilter+macfilter, one NIC with firewall=1; only DNS(${DNS_ALLOW[*]}) and tcp/443 to the RMM hosts allowed" \
+    "$FW_OBS" "rmmv-rmm=${RMM_IPS[*]}"
+else
+  chk firewall fail "firewall enabled and enforced" "$FW_OBS"; die "host-side firewall check failed; no data was attached"
+fi
+
+# ---- guest helpers (qemu guest agent)
+gx() { # timeout_s cmd args... ; guest stdout on stdout, guest stderr (first 300 chars) logged; rc = guest exit code
+  local t=$1 out; shift
+  out=$(timeout $((t + 30)) qm guest exec "$VMID" --timeout "$t" -- "$@" 2>>"$LOG") || return 125
+  printf '%s' "$out" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.stdout.write(d.get("out-data", ""))
+e = d.get("err-data", "")
+if e:
+    sys.stderr.write(e[:300] + "\n")
+sys.exit((d["exitcode"] & 255) if d.get("exited", 1) and "exitcode" in d else 97)' 2>>"$LOG"
+}
+agent_wait() { # seconds
+  local i
+  for ((i=0; i<$1; i+=3)); do
+    need_go
+    qm agent "$VMID" ping >/dev/null 2>&1 && return 0
+    sleep 3
+  done
+  return 1
+}
+fw_loaded() { local s; s=$(iptables-save 2>/dev/null); grep -qE "tap${VMID}i0|fwbr${VMID}i0|fwln${VMID}i0" <<<"$s"; }
+# one TCP connect from inside the guest: rc 0 connected, 1 blocked/refused/timeout, 2 probe tool unusable
+gprobe() { # host port
+  local rc
+  if [ "$J_OS" = windows ]; then
+    gx 25 powershell.exe -NoProfile -NonInteractive -Command '& { param($h,$p) $c=New-Object Net.Sockets.TcpClient; $a=$c.BeginConnect($h,[int]$p,$null,$null); if($a.AsyncWaitHandle.WaitOne(6000) -and $c.Connected){exit 0}else{exit 1} }' "$1" "$2" >/dev/null; rc=$?
+  else
+    gx 25 timeout 6 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$1" "$2" >/dev/null; rc=$?
+  fi
+  case $rc in 0) return 0 ;; 1|124) return 1 ;; *) return 2 ;; esac   # 124 = the guest's own timeout(1); 97/125 = the guest exec itself failed
+}
+# UDP DNS query from the guest if a DNS tool exists; rc 0 answered, 1 no answer, 3 no tool
+gdns_udp() { # server
+  [ "$J_OS" = windows ] && return 3
+  gx 20 sh -c 'if command -v dig >/dev/null; then dig +time=3 +tries=1 +short @"$0" example.com A | grep -q .; elif command -v nslookup >/dev/null; then nslookup -timeout=3 -retry=1 example.com "$0" >/dev/null 2>&1; else exit 99; fi' "$1" >/dev/null
+  case $? in 0) return 0 ;; 99) return 3 ;; *) return 1 ;; esac
+}
+
+selftest() { # label ; sets ST_OBS ; rc 0 = every allowed path works and every forbidden path is blocked
+  local label=$1 ok=1 obs="" h ip rc
+  # allowed: HTTPS to every RMM host (the positive controls: they also prove the probe tool works)
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    if gprobe "$h" 443; then
+      if [ "$J_OS" = windows ]; then obs+="allow https://$h OK (tcp); "
+      else
+        gx 30 sh -c 'command -v curl >/dev/null || exit 99; curl -sS -o /dev/null --max-time 15 "https://$0/"' "$h" >/dev/null; rc=$?
+        case $rc in 0) obs+="allow https://$h OK; " ;; 99) obs+="allow https://$h OK (tcp; no curl in guest); " ;; *) obs+="allow https://$h FAILED (curl exit $rc); "; ok=0 ;; esac
+      fi
+    else obs+="allow https://$h FAILED; "; ok=0; fi
+  done <<< "$J_RMM_HOSTS"
+  for ip in "${DNS_ALLOW[@]}"; do
+    if gprobe "$ip" 53; then obs+="allow dns-tcp $ip OK; "; else obs+="allow dns-tcp $ip FAILED; "; ok=0; fi
+    gdns_udp "$ip"; rc=$?
+    case $rc in 0) obs+="allow dns-udp $ip OK; " ;; 3) obs+="dns-udp $ip not tested (no tool in guest); " ;; *) obs+="allow dns-udp $ip FAILED; "; ok=0 ;; esac
+  done
+  # forbidden: must all be blocked (rc 1). rc 2 (tool unusable) or 0 (reachable) is a failure.
+  local t
+  for t in "1.1.1.1 443" "1.1.1.1 53" "10.0.0.1 443" "192.168.1.1 443" "$MGMT_IP 8006" "$MGMT_IP 22"; do
+    # shellcheck disable=SC2086
+    gprobe $t; rc=$?
+    case $rc in 1) obs+="block ${t// /:} OK; " ;; 0) obs+="block ${t// /:} REACHABLE; "; ok=0 ;; *) obs+="block ${t// /:} NOT TESTABLE; "; ok=0 ;; esac
+  done
+  gdns_udp 1.1.1.1; rc=$?
+  case $rc in 1) obs+="block dns-udp 1.1.1.1 OK; " ;; 0) obs+="block dns-udp 1.1.1.1 REACHABLE; "; ok=0 ;; *) obs+="dns-udp 1.1.1.1 not tested (no tool in guest); " ;; esac
+  ST_OBS="[$label] $obs"
+  [ "$ok" = 1 ]
+}
+
+# ---- boot without data, then prove the firewall
+need_go
+log "starting VM $VMID (no data attached)"
+bg qm start "$VMID" >>"$LOG" 2>&1 || die "qm start failed"
+agent_wait 300 || { chk boot_guest_agent fail "qm agent ping answers within 300 s" "no answer from the guest agent (before data)"; die "guest agent never answered"; }
+# the firewall daemon applies a new VM's rules within ~10 s of its tap device appearing
+for i in $(seq 1 24); do fw_loaded && break; sleep 5; done
+fw_loaded || { ST_OBS="no iptables chains for VM $VMID: the firewall rules are not loaded"; chk firewall_selftest fail "rules loaded and enforced" "$ST_OBS"; die "firewall rules were not loaded; no data was attached"; }
+sleep 15
+if selftest "before data"; then ST1="$ST_OBS"; else
+  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"
+  die "firewall self-test failed; no data was attached"
+fi
+log "firewall self-test passed (before data)"
+
+# ---- the data volume: restic restore on THIS host into a fresh zvol
+need_go
+log "stopping VM $VMID to attach the data volume"
+bg qm shutdown "$VMID" --timeout 90 --forceStop 1 >>"$LOG" 2>&1 || true
+DATA_NAME="vm-$VMID-disk-9"
+pvesm alloc "$J_STORAGE" "$VMID" "$DATA_NAME" "${NEED_GB}G" >>"$LOG" 2>&1 || die "could not allocate ${NEED_GB} GB on $J_STORAGE"
+DATA_VOL="$J_STORAGE:$DATA_NAME"
+DEV=$(pvesm path "$DATA_VOL" 2>/dev/null)
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -b "$DEV" ] && break; sleep 1; done
+[ -b "$DEV" ] || die "the data volume has no block device ($DEV)"
+if [ "$FS" = ntfs ]; then mkfs.ntfs -f -q -L rmmvdata "$DEV" >>"$LOG" 2>&1 || die "mkfs.ntfs failed"
+else mkfs.ext4 -q -F -L rmmvdata "$DEV" >>"$LOG" 2>&1 || die "mkfs.ext4 failed"; fi
+MNT="$BASE/mnt/$J_RUN_ID"; mkdir -p "$MNT"
+if [ "$FS" = ntfs ]; then ntfs-3g "$DEV" "$MNT" >>"$LOG" 2>&1 || die "ntfs-3g mount failed"; else mount "$DEV" "$MNT" >>"$LOG" 2>&1 || die "mount failed"; fi
+MNT_ACTIVE=1
+INC=(); for p in "${PATHS[@]}"; do INC+=(--include "$p"); done
+log "restoring snapshot ${J_SNAPSHOT_ID:0:8} into $MNT (restic --verify, on the Proxmox host)"
+if bg r restore "$J_SNAPSHOT_ID" "${INC[@]}" --target "$MNT" --verify >>"$LOG" 2>&1; then
+  HOST_FILES=$(find "$MNT" -type f 2>/dev/null | wc -l)
+  RBYTES=$(du -sb "$MNT" 2>/dev/null | cut -f1)
+  chk restore_ok pass "restic restore --verify exits 0" "exit 0; $HOST_FILES file(s), ${RBYTES:-0} bytes on the data volume" "snapshot=${J_SNAPSHOT_ID:0:12}"
+else
+  chk restore_ok fail "restic restore --verify exits 0" "restic restore failed (see log)"; die "restore failed"
+fi
+unmount_data
+need_go
+bg qm set "$VMID" --scsi1 "$DATA_VOL,backup=0,discard=on" >>"$LOG" 2>&1 || die "could not attach the data volume"
+# boot with the NIC link DOWN until the firewall rules of this boot are loaded and re-tested
+qm set "$VMID" --net0 "$NET0_SPEC,link_down=1" >>"$LOG" 2>&1 || die "could not cut the NIC link before boot"
+bg qm start "$VMID" >>"$LOG" 2>&1 || die "qm start failed (with data)"
+if agent_wait 300; then BOOT_OBS="guest agent answered after boot with data (and before it)"; else
+  chk boot_guest_agent fail "qm agent ping answers within 300 s" "no answer from the guest agent after attaching the data"; die "guest agent never answered (with data)"
+fi
+for i in $(seq 1 24); do fw_loaded && break; sleep 5; done
+sleep 15
+qm set "$VMID" --net0 "$NET0_SPEC" >>"$LOG" 2>&1 || die "could not restore the NIC link"
+sleep 5
+if selftest "after data"; then
+  chk firewall_selftest pass "allowed paths work, every other path is blocked, before and after the data was attached" "$ST1 || $ST_OBS"
+else
+  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"
+  die "firewall self-test failed after the data was attached; the VM is destroyed"
+fi
+chk boot_guest_agent pass "qm agent ping answers within 300 s" "$BOOT_OBS"
+
+# ---- inside the guest: mount the data read-only
+if [ "$J_OS" = windows ]; then
+  GROOT=$(gx 120 powershell.exe -NoProfile -NonInteractive -Command 'Get-Disk | Where-Object IsOffline | Set-Disk -IsOffline $false; Get-Disk | Where-Object IsReadOnly | Set-Disk -IsReadOnly $false; Start-Sleep 3; $v=Get-Volume -FileSystemLabel rmmvdata; if($v.DriveLetter){ Write-Output ($v.DriveLetter + ":") } else { exit 1 }' | tr -d '\r\n ')
+else
+  gx 90 sh -c 'mkdir -p /mnt/rmmv && for i in 1 2 3 4 5 6 7 8 9 10; do mount -o ro LABEL=rmmvdata /mnt/rmmv 2>/dev/null && exit 0; sleep 3; done; exit 1' >/dev/null && GROOT=/mnt/rmmv
+fi
+[ -n "$GROOT" ] || { chk file_count fail "data volume mounted in the guest" "could not mount the data volume in the guest"; die "guest could not mount the data"; }
+gpath() { # snapshot path -> guest path
+  if [ "$J_OS" = windows ]; then printf '%s%s' "$GROOT" "${1//\//\\}"; else printf '%s%s' "$GROOT" "$1"; fi
+}
+
+# ---- file count: restic listing vs the guest's own count
+need_go
+GP=(); for p in "${PATHS[@]}"; do GP+=("$(gpath "$p")"); done
+if [ "$J_OS" = windows ]; then
+  GCOUNT=$(gx 300 powershell.exe -NoProfile -NonInteractive -Command '& { param($l) $n=0; foreach($p in ($l -split "\|")){ if(Test-Path -LiteralPath $p -PathType Container){ $n += (Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object).Count } elseif(Test-Path -LiteralPath $p){ $n++ } }; Write-Output $n }' "$(IFS='|'; echo "${GP[*]}")" | tr -d '\r\n ')
+else
+  GCOUNT=$(gx 300 sh -c 'for p in "$@"; do find "$p" -type f; done | sort -u | wc -l' sh "${GP[@]}" | tr -d ' \n')
+fi
+if [[ $GCOUNT =~ ^[0-9]+$ ]] && [ "$GCOUNT" = "$EXPECT_COUNT" ]; then
+  chk file_count pass "$EXPECT_COUNT files (restic ls)" "$GCOUNT files in the guest"
+else
+  chk file_count fail "$EXPECT_COUNT files (restic ls)" "${GCOUNT:-no answer} files in the guest"
+fi
+
+# ---- sha256 sample: restic dump hashed on the host vs the file hashed in the guest
+need_go
+: > "$W/hostsum.tsv"
+for p in "${SAMPLE[@]}"; do
+  [ -n "$p" ] || continue
+  need_go
+  if h=$(r dump "$J_SNAPSHOT_ID" "$p" 2>>"$LOG" | sha256sum | cut -d' ' -f1); then :; else h=""; fi
+  if [ "$J_OS" = windows ]; then key=$(gpath "$p"); else key=${p#/}; fi
+  printf '%s\t%s\t%s\n' "$h" "$key" "$p" >> "$W/hostsum.tsv"
+done
+if [ -n "${SAMPLE[0]:-}" ]; then
+  GUESTSUM="$W/guestsum.txt"; : > "$GUESTSUM"
+  if [ "$J_OS" = windows ]; then
+    RELS=(); for p in "${SAMPLE[@]}"; do RELS+=("$(gpath "$p")"); done
+    gx 900 powershell.exe -NoProfile -NonInteractive -Command '& { param($l) foreach($p in ($l -split "\|")){ $h=(Get-FileHash -LiteralPath $p -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash; if($h){ Write-Output ($h.ToLower() + "  " + $p) } } }' "$(IFS='|'; echo "${RELS[*]}")" | tr -d '\r' > "$GUESTSUM"
+  else
+    gx 900 sh -c 'cd "$0" && sha256sum -- "$@"' "$GROOT" "${SAMPLE[@]/#\//}" > "$GUESTSUM"
+  fi
+  read -r nok nbad BADLIST < <(python3 - "$W/hostsum.tsv" "$GUESTSUM" <<'PY'
+import sys
+guest = {}
+for line in open(sys.argv[2], errors="replace"):
+    line = line.rstrip("\n")
+    if len(line) > 66 and line[64:66] == "  ":
+        guest[line[66:]] = line[:64]
+ok = bad = 0
+badl = []
+for line in open(sys.argv[1], errors="replace"):
+    h, key, path = line.rstrip("\n").split("\t", 2)
+    if h and len(h) == 64 and guest.get(key) == h:
+        ok += 1
+    else:
+        bad += 1
+        badl.append(path)
+print(ok, bad, ",".join(badl)[:1500] or "-")
+PY
+)
+  if [ "${nbad:-1}" = 0 ] && [ "${nok:-0}" = "${#SAMPLE[@]}" ]; then
+    chk sha256_sample pass "all ${#SAMPLE[@]} sampled files hash the same in the repository and in the guest" "$nok of ${#SAMPLE[@]} identical" "seed=rmmv-$J_RUN_ID"
+  else
+    chk sha256_sample fail "all ${#SAMPLE[@]} sampled files hash the same in the repository and in the guest" "${nbad:-?} of ${#SAMPLE[@]} differ or are missing" "${BADLIST:-}"
+  fi
+else
+  chk sha256_sample fail "at least one sampled file" "the selected paths hold no file of 1 byte to ${SAMPLE_MB} MB to sample"
+fi
+
+# ---- database restore (only when configured)
+if [ -n "${J_DB_CHECKS:-}" ] && [ "$J_DB_CHECKS" != "[]" ]; then
+  need_go
+  python3 - "$J_DB_CHECKS" > "$W/dbchecks.tsv" <<'PY' || die "bad db_checks in the job"
+import json, sys
+for c in json.loads(sys.argv[1]):
+    q = c["query"].replace("\t", " ").replace("\n", " ")
+    print("\t".join([c["type"], c["dump_path"], str(int(c["min"])), q]))
+PY
+  dbok=1; dbobs=""
+  while IFS=$'\t' read -r typ dump minv query; do
+    [ -n "$typ" ] || continue
+    gd=$(gpath "$dump")
+    if [ "$J_OS" = windows ]; then dbobs+="$typ: not supported on a Windows guest; "; dbok=0; continue; fi
+    if [ "$typ" = postgres ]; then
+      val=$(gx 1800 sh -c 'set -eu; f=$1; q=$2; n=rmmv_load
+runuser -u postgres -- dropdb --if-exists "$n"; runuser -u postgres -- createdb "$n"
+case "$f" in
+  *.dump|*.backup) cat "$f" | runuser -u postgres -- pg_restore --exit-on-error -d "$n" ;;
+  *.gz) zcat "$f" | runuser -u postgres -- psql -v ON_ERROR_STOP=1 -q -X -d "$n" -f - >/dev/null ;;
+  *) cat "$f" | runuser -u postgres -- psql -v ON_ERROR_STOP=1 -q -X -d "$n" -f - >/dev/null ;;
+esac
+runuser -u postgres -- psql -X -tA -d "$n" -c "$q"' sh "$gd" "$query"); rc=$?
+    else
+      val=$(gx 1800 sh -c 'set -eu; f=$1; q=$2; n=rmmv_load
+mysql -e "DROP DATABASE IF EXISTS $n; CREATE DATABASE $n"
+case "$f" in *.gz) zcat "$f" ;; *) cat "$f" ;; esac | mysql "$n"
+mysql -N -B "$n" -e "$q"' sh "$gd" "$query"); rc=$?
+    fi
+    val=$(printf '%s' "$val" | tail -n 1 | tr -d ' \r')
+    if [ "$rc" = 0 ] && [[ $val =~ ^[0-9]+$ ]] && [ "$val" -ge "$minv" ]; then dbobs+="$typ ${dump##*/}: loaded, query=$val >= $minv; "
+    else dbobs+="$typ ${dump##*/}: FAILED (exit $rc, result '${val:0:40}', minimum $minv); "; dbok=0; fi
+  done < "$W/dbchecks.tsv"
+  if [ "$dbok" = 1 ]; then chk db_restore pass "every configured dump loads with ON_ERROR_STOP and its query meets its minimum" "$dbobs"
+  else chk db_restore fail "every configured dump loads with ON_ERROR_STOP and its query meets its minimum" "$dbobs"; fi
+fi
+
+# ---- done; the EXIT trap destroys the VM and zvol, confirms, reports 'cleanup' and posts the result
+RESULT_STATUS=ok
+RESULT_MSG="checks reported; the server decides the verdict"
+exit 0

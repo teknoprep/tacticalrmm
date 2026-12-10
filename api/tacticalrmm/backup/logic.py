@@ -37,6 +37,8 @@ RUNNER_DIR = Path(__file__).resolve().parent / "runners"
 RUNNERS = {
     "linux": ("RMM Backup runner (Linux)", "shell", "linux.sh"),
     "windows": ("RMM Backup runner (Windows)", "powershell", "windows.ps1"),
+    # restore validation: runs as root on a Proxmox host (a Linux agent), see validation.py
+    "proxmox": ("RMM Validation runner (Proxmox)", "shell", "proxmox-validate.sh"),
 }
 TOKEN_TTL_HOURS = 30
 PENDING_GIVE_UP_HOURS = 20  # an agent offline this long after its slot = the night is missed
@@ -267,7 +269,7 @@ def runner_script(os_: str):
         script = Script.objects.create(
             name=name, shell=shell, script_body=body, hidden=True,
             category="Backup", description="Dispatched by the backup module. Do not edit here.",
-            supported_platforms=[os_], default_timeout=21600,
+            supported_platforms=["linux" if os_ == "proxmox" else os_], default_timeout=21600,
         )
     elif script.script_body != body or script.shell != shell:
         script.script_body, script.shell = body, shell

@@ -15,8 +15,8 @@ from html import escape
 from django.db.models import Q
 from django.utils import timezone
 
-from . import logic
-from .models import BackupRun
+from . import logic, validation
+from .models import BackupRun, ValidationRun
 
 STALE_HOURS = 50  # two missed nights is a ticket; one is noise (docs/04 §4.3)
 OPEN = ("pending", "dispatched", "running")
@@ -121,6 +121,41 @@ def empty_counts() -> dict:
 
 # --------------------------------------------------------------------------- report
 
+VALIDATION_DAYS = 180
+
+
+def validation_rows(agent_ids, days: int = VALIDATION_DAYS) -> list[dict]:
+    """Restore-validation pass rate and last pass per source host.
+
+    Deterministic and independent of the stored verdict: every run is re-evaluated from its checks
+    (validation.evaluate_checks). Only runs that actually started count; sweeps never do.
+    """
+    since = timezone.now() - timedelta(days=days)
+    rows = {}
+    for run in (
+        ValidationRun.objects.select_related("client")
+        .filter(mode="validate", source_agent_id__in=list(agent_ids), started_at__isnull=False,
+                status__in=["ok", "warn", "error"], started_at__gte=since)
+        .order_by("started_at")
+    ):
+        r = rows.setdefault(run.source_agent_id, {
+            "agent_id": run.source_agent_id,
+            "host": (run.evidence or {}).get("plan", {}).get("source_host", ""),
+            "client_name": run.client.name if run.client else "",
+            "runs": 0, "passes": 0, "pass_rate": None, "last_pass": None, "last_run": None, "last_verdict": "",
+        })
+        verdict = validation.evaluate_checks(run.checks, validation.required_checks(run))
+        r["runs"] += 1
+        r["passes"] += verdict == "pass"
+        r["last_run"] = run.finished_at or run.started_at
+        r["last_verdict"] = verdict
+        if verdict == "pass":
+            r["last_pass"] = run.finished_at or run.started_at
+    for r in rows.values():
+        r["pass_rate"] = round(100 * r["passes"] / r["runs"], 1) if r["runs"] else None
+    return sorted(rows.values(), key=lambda r: (r["client_name"].lower(), r["host"].lower()))
+
+
 def build(agents, jobs, days: int = 7) -> dict:
     """Per-client rollup, a problem list and per host+job rows for `agents` (already scoped)."""
     now = timezone.now()
@@ -201,7 +236,8 @@ def build(agents, jobs, days: int = 7) -> dict:
     runs = sum(c["runs"] for c in client_rows)
     totals["success_rate"] = round(100 * sum(c["runs_ok"] for c in client_rows) / runs, 1) if runs else None
     return {"generated": now, "days": days, "stale_after_hours": STALE_HOURS,
-            "totals": totals, "clients": client_rows, "problems": problems, "rows": rows}
+            "totals": totals, "clients": client_rows, "problems": problems, "rows": rows,
+            "validation": validation_rows(ids)}
 
 
 def _problem(agent, job_row, state, run, last_good) -> dict:

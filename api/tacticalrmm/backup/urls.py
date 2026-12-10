@@ -25,8 +25,23 @@ urlpatterns = [
     path("notify/<int:pk>/", views.GetUpdateDeleteNotify.as_view()),
     path("notify/<int:pk>/send/", views.SendNotify.as_view()),
     path("hosts/<str:agent_id>/", views.UpdateBackupHost.as_view()),
+    # restore validation on temporary Proxmox VMs
+    path("validation/hosts/", views.GetAddValidationHosts.as_view()),
+    path("validation/hosts/<int:pk>/", views.GetUpdateDeleteValidationHost.as_view()),
+    path("validation/templates/", views.GetAddValidationTemplates.as_view()),
+    path("validation/templates/<int:pk>/", views.GetUpdateDeleteValidationTemplate.as_view()),
+    path("validation/schedules/", views.GetAddValidationSchedules.as_view()),
+    path("validation/schedules/<int:pk>/", views.GetUpdateDeleteValidationSchedule.as_view()),
+    path("validation/schedules/<int:pk>/run/", views.RunValidationNow.as_view()),
+    path("validation/runs/", views.GetValidationRuns.as_view()),
+    path("validation/runs/<int:pk>/", views.GetValidationRun.as_view()),
+    path("validation/runs/<int:pk>/log/", views.GetValidationRunLog.as_view()),
+    path("validation/runs/<int:pk>/cancel/", views.CancelValidationRun.as_view()),
     # called by the runner on the agent, authenticated by the run's one-time token
     path("agent/job/", views.AgentJob.as_view()),
     path("agent/report/", views.AgentReport.as_view()),
     path("agent/cancel/", views.AgentCancel.as_view()),
+    path("agent/validate/job/", views.AgentValidateJob.as_view()),
+    path("agent/validate/report/", views.AgentValidateReport.as_view()),
+    path("agent/validate/cancel/", views.AgentValidateCancel.as_view()),
 ]

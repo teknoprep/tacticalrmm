@@ -1,4 +1,5 @@
 import base64
+import json
 import re
 from datetime import timedelta
 
@@ -16,7 +17,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import logic, notify, report
+from . import logic, notify, report, validation
 from .models import (
     BackupNotify,
     BackupPolicy,
@@ -25,14 +26,22 @@ from .models import (
     BrowseRequest,
     RestoreJob,
     StorageBackend,
+    ValidationHost,
+    ValidationRun,
+    ValidationSchedule,
+    ValidationTemplate,
 )
-from .permissions import BackupBrowsePerms, BackupPerms
+from .permissions import BackupBrowsePerms, BackupPerms, ValidationHostPerms
 from .serializers import (
     BackupNotifySerializer,
     BackupPolicySerializer,
     BackupRunSerializer,
     RestoreJobSerializer,
     StorageBackendSerializer,
+    ValidationHostSerializer,
+    ValidationRunSerializer,
+    ValidationScheduleSerializer,
+    ValidationTemplateSerializer,
     _is_superuser,
 )
 
@@ -966,3 +975,402 @@ class CancelRestore(APIView):
             code = 202
         job.refresh_from_db()
         return Response(RestoreJobSerializer(job).data, status=code)
+
+
+# --------------------------------------------------------------------------- restore validation (Proxmox VMs)
+
+def _audit_validation(username: str, message: str, *, agent_id: str = "", host: str = "", debug=None) -> None:
+    """One AuditLog row per validation schedule created / run started (same pattern as audit_restore)."""
+    from logs.models import AuditLog
+    from tacticalrmm.constants import AuditActionType, AuditObjType
+
+    AuditLog.objects.create(
+        username=username,
+        agent=host,
+        agent_id=agent_id,
+        object_type=AuditObjType.AGENT,
+        action=AuditActionType.ADD,
+        message=message[:1000],
+        after_value=debug or {},
+        debug_info={"feature": "backup_validation", **(debug or {})},
+    )
+
+
+def _scoped_validation_schedules(request):
+    qs = ValidationSchedule.objects.select_related("client", "template", "template__host", "backend")
+    if not _is_superuser(request.user):
+        qs = qs.filter(Q(client__in=_allowed_clients(request)) | Q(client__isnull=True))
+    client = _qint(request, "client")
+    if client:
+        qs = qs.filter(Q(client_id=client) | Q(client__isnull=True))
+    return qs
+
+
+def _scoped_validation_runs(request):
+    qs = ValidationRun.objects.select_related("client", "schedule")
+    if not _is_superuser(request.user):
+        # sweeps and global schedules (no client) are infrastructure: superusers only
+        qs = qs.filter(client__in=_allowed_clients(request))
+    client = _qint(request, "client")
+    if client:
+        qs = qs.filter(client_id=client)
+    if request.query_params.get("agent_id"):
+        qs = qs.filter(source_agent_id=request.query_params["agent_id"])
+    sched = _qint(request, "schedule")
+    if sched:
+        qs = qs.filter(schedule_id=sched)
+    status = request.query_params.get("status")
+    if status == "running":
+        qs = qs.filter(status__in=["dispatched", "running"])
+    elif status:
+        qs = qs.filter(status=status)
+    if request.query_params.get("mode") in ("validate", "sweep"):
+        qs = qs.filter(mode=request.query_params["mode"])
+    return qs
+
+
+def _can_write_validation(request, client) -> bool:
+    """Write access to a schedule: its client (needs can_manage_sites, checked by BackupPerms), or a superuser for a global one."""
+    from tacticalrmm.permissions import _has_perm_on_client
+
+    if client is None:
+        return _is_superuser(request.user)
+    return _has_perm_on_client(request.user, client.pk)
+
+
+def _check_validation_sources(request, data: dict, instance=None):
+    """The source agent and location named in a schedule must be ones this user may use."""
+    agent_id = data.get("source_agent_id", getattr(instance, "source_agent_id", None))
+    backend_id = data.get("backend", getattr(instance, "backend_id", None))
+    template_id = data.get("template", getattr(instance, "template_id", None))
+    client_id = data.get("client", getattr(instance, "client_id", None))
+    if not isinstance(agent_id, str) or not agent_id:
+        raise ValidationError({"source_agent_id": "is required"})
+    agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
+    if not _has_perm_on_agent(request.user, agent.agent_id):
+        raise ValidationError({"source_agent_id": "No access to this agent."})
+    if client_id not in (None, "") and agent.site.client_id != int(client_id):
+        raise ValidationError({"source_agent_id": "This host belongs to another client."})
+    if client_id in (None, "") and not _is_superuser(request.user):
+        raise ValidationError({"client": "Only a superuser can create a global item."})
+    try:
+        backend = get_object_or_404(_scoped_backends(request), pk=int(backend_id))
+    except (TypeError, ValueError):
+        raise ValidationError({"backend": "must be a location id"})
+    if backend.client_id and backend.client_id != agent.site.client_id:
+        raise ValidationError({"backend": "This location belongs to another client."})
+    if logic.existing_repo_key(backend, agent.agent_id) is None:
+        raise ValidationError({"backend": "This host has no repository on this location."})
+    try:
+        template = ValidationTemplate.objects.select_related("host").get(pk=int(template_id))
+    except (TypeError, ValueError, ValidationTemplate.DoesNotExist):
+        raise ValidationError({"template": "unknown template"})
+    if template.os != logic.agent_os(agent):
+        raise ValidationError({"template": f"The template is {template.os}, the source host is {logic.agent_os(agent) or 'unknown'}."})
+    return agent
+
+
+class GetAddValidationHosts(APIView):
+    """GET (read) / POST (superuser only) /backup/validation/hosts/"""
+
+    permission_classes = [IsAuthenticated, ValidationHostPerms]
+
+    def get(self, request):
+        return Response(ValidationHostSerializer(ValidationHost.objects.all(), many=True).data)
+
+    def post(self, request):
+        s = ValidationHostSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        return Response(ValidationHostSerializer(s.save()).data, status=201)
+
+
+class GetUpdateDeleteValidationHost(APIView):
+    permission_classes = [IsAuthenticated, ValidationHostPerms]
+
+    def get(self, request, pk):
+        return Response(ValidationHostSerializer(get_object_or_404(ValidationHost, pk=pk)).data)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(ValidationHost, pk=pk)
+        s = ValidationHostSerializer(obj, data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        return Response(ValidationHostSerializer(s.save()).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(ValidationHost, pk=pk)
+        if ValidationRun.objects.filter(pve_agent_id=obj.agent_id, status__in=validation.ACTIVE).exists():
+            return Response({"detail": "A validation is still active on this host."}, status=409)
+        obj.delete()
+        return Response("ok")
+
+
+class GetAddValidationTemplates(APIView):
+    """Templates are part of the host's infrastructure config: read for all, write for superusers."""
+
+    permission_classes = [IsAuthenticated, ValidationHostPerms]
+
+    def get(self, request):
+        qs = ValidationTemplate.objects.select_related("host")
+        if _qint(request, "host"):
+            qs = qs.filter(host_id=_qint(request, "host"))
+        return Response(ValidationTemplateSerializer(qs, many=True).data)
+
+    def post(self, request):
+        s = ValidationTemplateSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        return Response(ValidationTemplateSerializer(s.save()).data, status=201)
+
+
+class GetUpdateDeleteValidationTemplate(APIView):
+    permission_classes = [IsAuthenticated, ValidationHostPerms]
+
+    def get(self, request, pk):
+        return Response(ValidationTemplateSerializer(get_object_or_404(ValidationTemplate, pk=pk)).data)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(ValidationTemplate, pk=pk)
+        s = ValidationTemplateSerializer(obj, data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        return Response(ValidationTemplateSerializer(s.save()).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(ValidationTemplate, pk=pk)
+        if ValidationRun.objects.filter(
+            schedule__template=obj, status__in=validation.ACTIVE
+        ).exists():
+            return Response({"detail": "A validation using this template is still active."}, status=409)
+        obj.delete()
+        return Response("ok")
+
+
+class GetAddValidationSchedules(APIView):
+    """GET (read) / POST (can_manage_sites) /backup/validation/schedules/"""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request):
+        return Response(ValidationScheduleSerializer(_scoped_validation_schedules(request), many=True).data)
+
+    def post(self, request):
+        s = ValidationScheduleSerializer(data=request.data, context={"request": request})
+        s.is_valid(raise_exception=True)
+        agent = _check_validation_sources(request, request.data)
+        with transaction.atomic():
+            obj = s.save(source_host=agent.hostname)
+            _audit_validation(
+                request.user.username,
+                f"{request.user.username} created restore validation schedule #{obj.id} '{obj.name}' for "
+                f"{agent.hostname} every {obj.frequency} day(s) on template {obj.template.name}",
+                agent_id=agent.agent_id, host=agent.hostname,
+                debug={"schedule_id": obj.id, "paths": obj.paths, "template": obj.template.name, "frequency": obj.frequency},
+            )
+        return Response(ValidationScheduleSerializer(obj).data, status=201)
+
+
+class GetUpdateDeleteValidationSchedule(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        return Response(ValidationScheduleSerializer(get_object_or_404(_scoped_validation_schedules(request), pk=pk)).data)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(_scoped_validation_schedules(request), pk=pk)
+        if not _can_write_validation(request, obj.client):
+            return Response({"detail": "No access to this schedule."}, status=403)
+        s = ValidationScheduleSerializer(obj, data=request.data, partial=True, context={"request": request})
+        s.is_valid(raise_exception=True)
+        agent = _check_validation_sources(request, request.data, instance=obj)
+        return Response(ValidationScheduleSerializer(s.save(source_host=agent.hostname)).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(_scoped_validation_schedules(request), pk=pk)
+        if not _can_write_validation(request, obj.client):
+            return Response({"detail": "No access to this schedule."}, status=403)
+        if obj.runs.filter(status__in=validation.ACTIVE).exists():
+            return Response({"detail": "A validation of this schedule is still active."}, status=409)
+        obj.delete()
+        return Response("ok")
+
+
+class RunValidationNow(APIView):
+    """POST /backup/validation/schedules/<pk>/run/ — queue one run now (also for a disabled schedule)."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        sched = get_object_or_404(_scoped_validation_schedules(request), pk=pk)
+        if not _can_write_validation(request, sched.client):
+            return Response({"detail": "No access to this schedule."}, status=403)
+        if sched.runs.filter(status__in=validation.ACTIVE).exists():
+            return Response({"detail": "A validation of this schedule is already queued or running."}, status=409)
+        with transaction.atomic():
+            run = validation.new_run(sched)
+            run.evidence = {**run.evidence, "forced": True, "requested_by": request.user.username}
+            run.save(update_fields=["evidence"])
+            _audit_validation(
+                request.user.username,
+                f"{request.user.username} started restore validation run #{run.id} of schedule "
+                f"#{sched.id} '{sched.name}' for {sched.source_host}, snapshot {run.snapshot_id[:8] or 'none'}",
+                agent_id=sched.source_agent_id, host=sched.source_host,
+                debug={"run_id": run.id, "schedule_id": sched.id, "snapshot_id": run.snapshot_id},
+            )
+        if run.status == "pending":
+            validation.dispatch_validation(run)
+        run.refresh_from_db()
+        return Response(ValidationRunSerializer(run).data, status=201)
+
+
+class GetValidationRuns(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request):
+        limit = max(1, min(_qint(request, "limit", 200), 1000))
+        return Response(ValidationRunSerializer(_scoped_validation_runs(request)[:limit], many=True).data)
+
+
+class GetValidationRun(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        return Response(ValidationRunSerializer(get_object_or_404(_scoped_validation_runs(request), pk=pk)).data)
+
+
+class GetValidationRunLog(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        run = get_object_or_404(_scoped_validation_runs(request), pk=pk)
+        return Response({"id": run.id, "log": run.log, "message": run.message})
+
+
+class CancelValidationRun(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        run = get_object_or_404(_scoped_validation_runs(request), pk=pk)
+        if run.client_id is None and not _is_superuser(request.user):
+            return Response({"detail": "No access to this run."}, status=403)
+        if run.status in validation.FINISHED:
+            return Response({"detail": f"This run is already {run.status}."}, status=409)
+        if run.status == "pending":
+            validation.finish(run, "cancelled", "cancelled by an operator before it started")
+            code = 200
+        else:
+            run.cancel_requested = True
+            run.message = "stop requested; the runner will clean up the VM"
+            run.save(update_fields=["cancel_requested", "message"])
+            code = 202
+        run.refresh_from_db()
+        return Response(ValidationRunSerializer(run).data, status=code)
+
+
+# agent side: the runner on the Proxmox host, authenticated by the run's one-time token
+
+def _validation_run_for_token(request):
+    token = _token(request)
+    if not token:
+        return None
+    return (
+        ValidationRun.objects.select_related("backend", "schedule")
+        .filter(token=token, token_expires__gt=timezone.now(), status__in=["dispatched", "running"])
+        .first()
+    )
+
+
+class AgentValidateJob(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        run = _validation_run_for_token(request)
+        if run is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        doc = validation.job_doc(run)
+        if doc is None:
+            validation.finish(run, "error", "validation host, location or repository no longer exists")
+            return Response({"detail": "gone"}, status=410)
+        if request.query_params.get("as") == "env":
+            return HttpResponse(_env_doc(doc), content_type="text/plain")
+        return Response(doc)
+
+
+class AgentValidateCancel(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        run = _validation_run_for_token(request)
+        if run is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        return Response({"cancel": bool(run.cancel_requested)})
+
+
+class AgentValidateReport(APIView):
+    """phase: start | vm | check | done. The runner reports observations; the verdict is computed here."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        run = _validation_run_for_token(request)
+        if run is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        d = request.data if isinstance(request.data, dict) else {}
+        phase = d.get("phase")
+        with transaction.atomic():
+            run = ValidationRun.objects.select_for_update().select_related("backend", "schedule").get(pk=run.pk)
+            if run.status not in ("dispatched", "running"):
+                return Response({"detail": "this run is closed"}, status=403)
+            if phase == "start":
+                run.status = "running"
+                run.started_at = run.started_at or timezone.now()
+                run.message = validation.scrub(str(d.get("message", "running"))[:2000], run)
+                run.save(update_fields=["status", "started_at", "message"])
+                return Response("ok")
+            if phase == "vm":
+                host = ValidationHost.objects.filter(agent_id=run.pve_agent_id).first()
+                vmid = d.get("vmid")
+                if host is None:
+                    return Response({"detail": "unknown host"}, status=400)
+                ok, why = validation.record_vm(run, vmid, str(d.get("vm_name", "")), host)
+                return Response("ok") if ok else Response({"detail": why}, status=409)
+            if phase == "check":
+                if not validation.record_check(run, d.get("check")):
+                    return Response({"detail": "unknown or malformed check"}, status=400)
+                if d["check"].get("id") == "cleanup" and d["check"].get("status") == "pass":
+                    run.cleaned_at = timezone.now()
+                    run.save(update_fields=["cleaned_at"])
+                return Response("ok")
+            if phase != "done":
+                return Response({"detail": "phase must be start, vm, check or done"}, status=400)
+            return self._done(run, d)
+
+    @staticmethod
+    def _done(run, d):
+        run.log = validation.scrub(str(d.get("log", ""))[-65536:], run)
+        ev = d.get("evidence")
+        evidence = dict(run.evidence or {})
+        if isinstance(ev, dict):
+            text = validation.scrub(json.dumps(ev, separators=(",", ":"))[:20000], run)
+            try:
+                evidence["runner"] = json.loads(text)
+            except ValueError:
+                evidence["runner"] = {"truncated": text[:2000]}
+        run.evidence = evidence
+        run.save(update_fields=["log", "evidence"])
+        reported = d.get("status")
+        message = validation.scrub(str(d.get("message", "")), run)
+        if reported == "cancelled" and run.cancel_requested:
+            validation.finish(run, "cancelled", message or "cancelled by an operator")
+            return Response("ok")
+        if run.mode == "sweep":
+            validation.finish(run, "ok" if reported == "ok" else "error", message)
+            return Response("ok")
+        verdict = validation.evaluate_validation(run)
+        if verdict == "pass":
+            validation.finish(run, "ok", message or "all required checks passed")
+        else:
+            seen = {c.get("id"): c.get("status") for c in run.checks}
+            bad = [c for c in validation.required_checks(run) if seen.get(c) != "pass"]
+            validation.finish(run, "error", f"restore NOT proven; not passed: {', '.join(bad)}. {message}")
+        return Response("ok")

@@ -5,6 +5,8 @@ about: every TICK seconds it
   1. expands due jobs into pending runs (one per covered host, spread over the job's jitter),
   2. dispatches pending runs whose time has come to agents that are online,
   3. gives up on runs that never started or never reported,
+  3b. restore validation: dispatches due ValidationSchedules (Proxmox VMs), expires stale validation runs
+      and queues a daily orphan sweep per validation host,
   4. sends failure alerts and the scheduled digest email (backup/notify.py).
 
     python manage.py backup_scheduler            # loop
@@ -23,8 +25,16 @@ from django.utils import timezone
 
 from agents.models import Agent
 from tacticalrmm.constants import AGENT_STATUS_ONLINE
-from backup import logic, notify
-from backup.models import BackupPolicy, BackupRun, BrowseRequest, RestoreJob
+from backup import logic, notify, validation
+from backup.models import (
+    BackupPolicy,
+    BackupRun,
+    BrowseRequest,
+    RestoreJob,
+    ValidationHost,
+    ValidationRun,
+    ValidationSchedule,
+)
 
 TICK = 60
 NO_REPORT_GRACE = timedelta(minutes=30)
@@ -65,6 +75,10 @@ class Command(BaseCommand):
         self.dispatch_reads(now)
         self.expire(now)
         self.expire_reads(now)
+        try:
+            self.validation_tick(now)
+        except Exception as e:  # validation must never stop backups
+            self.stderr.write(f"validation failed: {e!r}")
         try:
             notify.tick(now, log=self.log, dry=self.dry)
         except Exception as e:  # mail trouble must never stop backups
@@ -190,3 +204,80 @@ class Command(BaseCommand):
             limit = timedelta(minutes=minutes) + NO_REPORT_GRACE
             if run.started_at and now - run.started_at > limit:
                 logic.finish(run, "error", "no result reported before the job timeout")
+
+    # 3b -----------------------------------------------------------------
+    def validation_tick(self, now):
+        self.expand_validations(now)
+        self.queue_sweeps(now)
+        self.dispatch_validations(now)
+        self.expire_validations(now)
+
+    def expand_validations(self, now):
+        """A schedule is due once every `frequency` days, within 6 h after its run_time."""
+        for sch in ValidationSchedule.objects.select_related("template", "template__host", "backend").filter(
+            enabled=True, template__enabled=True, template__host__enabled=True, backend__enabled=True
+        ):
+            local = now.astimezone(ZoneInfo(sch.timezone or "UTC"))
+            if sch.last_dispatch_date and (local.date() - sch.last_dispatch_date).days < max(1, sch.frequency):
+                continue
+            hh, mm = (int(x) for x in sch.run_time.split(":"))
+            slot = datetime(local.year, local.month, local.day, hh, mm, tzinfo=local.tzinfo)
+            if local < slot or local - slot > timedelta(hours=6):
+                continue
+            if not logic.dispatch_allowed(sch.template.host.agent_id):
+                continue
+            self.log(f"validation schedule {sch.id} '{sch.name}': due")
+            if self.dry:
+                continue
+            with transaction.atomic():
+                locked = ValidationSchedule.objects.select_for_update().get(pk=sch.pk)
+                if locked.last_dispatch_date and (local.date() - locked.last_dispatch_date).days < max(1, locked.frequency):
+                    continue
+                locked.last_dispatch_date = local.date()
+                locked.save(update_fields=["last_dispatch_date"])
+                if ValidationRun.objects.filter(schedule=locked, status__in=validation.ACTIVE).exists():
+                    continue
+                validation.new_run(locked)
+
+    def queue_sweeps(self, now):
+        """One orphan sweep per validation host per day (VMs named rmmv-* that outlived their run)."""
+        since = now - timedelta(hours=validation.SWEEP_EVERY_HOURS)
+        for host in ValidationHost.objects.filter(enabled=True):
+            if not logic.dispatch_allowed(host.agent_id):
+                continue
+            if ValidationRun.objects.filter(mode="sweep", pve_agent_id=host.agent_id, created_time__gt=since).exists():
+                continue
+            self.log(f"validation host {host.name}: daily sweep queued")
+            if not self.dry:
+                validation.new_sweep(host)
+
+    def dispatch_validations(self, now):
+        """Oldest first, so the per-host limit (max_concurrent, disk quota) is first come first served."""
+        for run in ValidationRun.objects.select_related("backend", "schedule").filter(status="pending").order_by("created_time"):
+            if self.dry:
+                self.log(f"would dispatch validation run {run.id} ({run.mode})")
+                continue
+            if validation.dispatch_validation(run):
+                self.log(f"dispatched validation run {run.id} ({run.mode})")
+
+    def expire_validations(self, now):
+        if self.dry:
+            return
+        for run in ValidationRun.objects.filter(
+            status="pending", created_time__lt=now - timedelta(hours=validation.PENDING_EXPIRE_HOURS)
+        ):
+            validation.finish(run, "error", f"not started within {validation.PENDING_EXPIRE_HOURS} h (host offline or busy)")
+        for run in ValidationRun.objects.filter(status__in=validation.RUNNING, cancel_requested=True):
+            agent = Agent.objects.filter(agent_id=run.pve_agent_id).first()
+            if agent is None or agent.status != AGENT_STATUS_ONLINE:
+                validation.finish(run, "cancelled", "cancelled by an operator; the Proxmox host is offline")
+        for run in ValidationRun.objects.filter(
+            status="dispatched", dispatched_at__lt=now - timedelta(minutes=validation.NOT_STARTED_MINUTES)
+        ):
+            validation.finish(run, "error", "runner never started (agent did not run the script, or cannot reach the API)")
+        for run in ValidationRun.objects.filter(status="running"):
+            if run.started_at and now - run.started_at > timedelta(minutes=validation.RUN_MAX_MINUTES):
+                validation.finish(
+                    run, "error",
+                    f"no result within {validation.RUN_MAX_MINUTES} min; the VM, if any, is removed by the next sweep",
+                )
