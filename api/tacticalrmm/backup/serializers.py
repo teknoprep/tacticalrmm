@@ -353,6 +353,13 @@ class BackupRunSerializer(serializers.ModelSerializer):
     def get_snapshot_short(self, obj):
         return (obj.snapshot_id or "")[:8]
 
+    def get_timeout_minutes(self, obj):
+        from .logic import run_timeout_minutes
+
+        if obj.policy_id is None:
+            return None
+        return run_timeout_minutes(obj.policy)
+
     def get_summary(self, obj):
         from . import report
 
