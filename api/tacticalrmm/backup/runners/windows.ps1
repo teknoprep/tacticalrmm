@@ -29,6 +29,15 @@
 #   RMM_BACKUP_FREEZE_MAX, RMM_BACKUP_COW_PERCENT  Linux only, read and ignored here
 # The report adds consistency_achieved, snapshot_backend, freeze_ms and hook_results.
 #
+#   RMM_BACKUP_INCLUDE_MEDIA  none (default) | all | selected. Removable (DriveType 2) and network (DriveType 4 / SMB mapping)
+#                           volumes are EXCLUDED unless this is on. all = every one connected at run time, re-detected on
+#                           every run; selected = the entries of RMM_BACKUP_MEDIA_PATHS that are connected now (the rest are
+#                           skipped with one log line, never an error). They cannot be VSS-snapshotted (FAT/exFAT sticks,
+#                           shares), so they are NOT in the --use-fs-snapshot pass: a SECOND restic run without it backs them
+#                           up (tags rmm-backup, run-<id>, job-<id>, media). If that run fails the result is warn, never ok.
+#   RMM_BACKUP_MEDIA_PATHS  JSON [{"kind":"removable|network|fixed","path":"E:\\" or "\\\\srv\\share","label":"..."}]
+#                           (fixed volumes that are listed stay in the ordinary VSS pass)
+#   RMM_BACKUP_MODE=media   no repository: lists the connected volumes and posts them (the web form's "Scan now")
 # Browse + restore (env RMM_BACKUP_MODE, default backup):
 #   list     read-only `restic snapshots --json` (+ up to 20 `restic stats` when there is no summary) / `restic ls --json <snap> <dir>` (one level). No init, no
 #            host mutex, no restic lock; fails when the repository is missing. At most 5000 entries.
@@ -48,7 +57,8 @@ if (-not $Api -or -not $Token) { Write-Output 'RMM_BACKUP_API / RMM_BACKUP_TOKEN
 
 $Mode = ([string]$env:RMM_BACKUP_MODE).Trim().ToLower()
 if (-not $Mode) { $Mode = 'backup' }
-if ($Mode -cnotmatch '^(backup|list|restore)$') { Write-Output 'RMM_BACKUP_MODE must be backup, list or restore'; exit 2 }
+if ($Mode -cnotmatch '^(backup|list|restore|media)$') { Write-Output 'RMM_BACKUP_MODE must be backup, list, restore or media'; exit 2 }
+$script:MediaVolumes = @()
 $ListMax = 5000
 $script:ListNodes = @(); $script:ListSnaps = ''; $script:ListTrunc = $false
 $script:ListSizes = ''
@@ -119,7 +129,9 @@ function Report-Read([string]$status, [string]$message) {
     $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
     $b = New-Object Text.StringBuilder
     [void]$b.Append('{"phase":"done","status":' + (Json-Str $status) + ',"message":' + (Json-Str $message) + ',')
-    if ($Mode -ceq 'list') {
+    if ($Mode -ceq 'media') {
+        if ($status -ceq 'ok') { [void]$b.Append('"media":' + (ConvertTo-MediaJson @($script:MediaVolumes)) + ',') }
+    } elseif ($Mode -ceq 'list') {
         [void]$b.Append('"op":' + (Json-Str $script:ListOp) + ',"truncated":' + $(if ($script:ListTrunc) { 'true' } else { 'false' }) + ',')
         if ($status -ceq 'ok' -and $script:ListOp -ceq 'ls') {
             [void]$b.Append('"entries":[' + (@($script:ListNodes) -join ',') + '],')
@@ -186,7 +198,7 @@ $script:LiveSb = {
     } while ($loop)
 }
 function Start-LiveFlusher {
-    if ($Mode -ceq 'list') { return }   # a browse listing has no log to stream
+    if ($Mode -ceq 'list' -or $Mode -ceq 'media') { return }   # a browse listing or a media scan has no log to stream
     # best effort: capture ONLY the job object, never an array; any failure just means no live log
     try {
         $job = @(Start-Job -ScriptBlock $script:LiveSb -ArgumentList $Api, $Token, $LogFile, $LiveOffFile, $true) |
@@ -204,7 +216,7 @@ function Stop-BgJob($j) {
 }
 function Stop-LiveFlusher {   # stop the job, then send the rest inline; call before the final report
     Stop-BgJob $script:LiveJob; $script:LiveJob = $null
-    if ($Mode -cne 'list') { try { & $script:LiveSb $Api $Token $LogFile $LiveOffFile $false } catch { } }
+    if ($Mode -cne 'list' -and $Mode -cne 'media') { try { & $script:LiveSb $Api $Token $LogFile $LiveOffFile $false } catch { } }
 }
 
 function Report-Done([string]$status, [string]$message) {
@@ -359,6 +371,123 @@ function Resolve-Settings {
         } catch { $script:SqlHooks = @(); Log "RMM_BACKUP_DB_HOOKS is not valid JSON, ignored: $($_.Exception.Message)" }
     }
 }
+
+# ---------------------------------------------------------------- removable / network media
+# >>> media-enum
+# ONE enumeration for the scan ("Scan now" in the web form) and for the backup run. Each volume is
+# @{ kind = removable|network|fixed; path = 'E:\' or '\\srv\share'; device = remote path of a mapped drive; label; fs; size; free }
+#   Win32_LogicalDisk DriveType 2 = removable, 3 = fixed, 4 = network; Get-SmbMapping adds the UNC of mapped drives and
+#   connections that have no drive letter. Optical / RAM drives are not volumes here; an empty A: / B: floppy is skipped.
+function ConvertTo-MediaVolumes($disks, $smb) {
+    $out = @(); $byLetter = @{}
+    foreach ($d in @($disks)) {
+        $id = [string]$d.DeviceID
+        if ($id -cnotmatch '^[A-Za-z]:$') { continue }
+        $t = 0; try { $t = [int]$d.DriveType } catch { }
+        if ($t -ne 2 -and $t -ne 3 -and $t -ne 4) { continue }
+        $size = $null; if ($null -ne $d.Size) { $size = [int64]$d.Size }
+        $free = $null; if ($null -ne $d.FreeSpace) { $free = [int64]$d.FreeSpace }
+        if ($id -match '^[AaBb]:$' -and $t -eq 2 -and (-not $size)) { continue }   # an empty floppy drive
+        $kind = 'fixed'; if ($t -eq 2) { $kind = 'removable' } elseif ($t -eq 4) { $kind = 'network' }
+        $v = @{ kind = $kind; path = ($id.ToUpper() + '\'); device = [string]$d.ProviderName; label = [string]$d.VolumeName; fs = [string]$d.FileSystem; size = $size; free = $free }
+        $byLetter[$id.ToUpper()] = $v
+        $out += $v
+    }
+    foreach ($m in @($smb)) {
+        $remote = [string]$m.RemotePath
+        if (-not $remote) { continue }
+        $st = [string]$m.Status; if ($st -and $st -cne 'OK') { continue }   # Unavailable / Disconnected connections are not connected
+        $local = ([string]$m.LocalPath).ToUpper()
+        if ($local -and $byLetter.ContainsKey($local)) {
+            $e = $byLetter[$local]; if (-not $e.device) { $e.device = $remote }
+            if ($e.kind -ceq 'fixed') { $e.kind = 'network' }
+            continue
+        }
+        if ($local -cmatch '^[A-Z]:$') { $out += @{ kind = 'network'; path = ($local + '\'); device = $remote; label = ''; fs = 'SMB'; size = $null; free = $null }; continue }
+        $dup = $false; foreach ($o in $out) { if ([string]$o.path -ieq $remote -or [string]$o.device -ieq $remote) { $dup = $true } }
+        if (-not $dup) { $out += @{ kind = 'network'; path = $remote; device = $remote; label = ''; fs = 'SMB'; size = $null; free = $null } }
+    }
+    return $out
+}
+function Get-MediaVolumes {
+    $disks = @(); try { $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop) } catch { Log ('media: Win32_LogicalDisk failed: ' + $_.Exception.Message) }
+    $smb = @(); try { $smb = @(Get-SmbMapping -ErrorAction Stop) } catch { }
+    return @(ConvertTo-MediaVolumes $disks $smb)
+}
+function ConvertTo-MediaJson($vols) {
+    $parts = @()
+    foreach ($v in @($vols)) {
+        $sz = 'null'; if ($null -ne $v.size) { $sz = [string][int64]$v.size }
+        $fr = 'null'; if ($null -ne $v.free) { $fr = [string][int64]$v.free }
+        $parts += ('{"kind":' + (Json-Str $v.kind) + ',"path":' + (Json-Str $v.path) + ',"device":' + (Json-Str $v.device) + ',"fs":' + (Json-Str $v.fs) +
+            ',"size":' + $sz + ',"free":' + $fr + ',"label":' + (Json-Str $v.label) + '}')
+    }
+    return '[' + ($parts -join ',') + ']'
+}
+function Format-Bytes($n) {
+    $b = [double]0; if ($null -ne $n) { $b = [double]$n }
+    $u = @('B', 'KiB', 'MiB', 'GiB', 'TiB'); $i = 0
+    while ($b -ge 1024 -and $i -lt 4) { $b = $b / 1024; $i++ }
+    if ($i -eq 0) { return ('{0:N0} {1}' -f $b, $u[$i]) }
+    return ('{0:N1} {1}' -f $b, $u[$i])
+}
+function Format-MediaRoot([string]$p) { return ([string]$p).TrimEnd('\').ToLower() }
+# Select-Media <all|selected> <entries> <live volumes> [<repository path>]: which volumes this run reads. Returns
+# @{ Incl = live removable/network volumes for the media pass; Fixed = selected fixed paths (they stay in the VSS pass);
+#    Missing = entries not connected now (logged and skipped, never an error); Notes = log lines }.
+# Match: drive root or UNC, case-insensitive; if only the label matches and exactly one live volume has it, that one.
+function Select-Media([string]$mode, $entries, $live, [string]$repo) {
+    $r = @{ Incl = @(); Fixed = @(); Missing = @(); Notes = @() }
+    $cand = @()
+    foreach ($v in @($live)) {
+        if ($v.kind -cne 'removable' -and $v.kind -cne 'network') { continue }
+        if ($repo -and (Format-MediaRoot $repo) -ceq (Format-MediaRoot $v.path)) { $r.Notes += ('media: ' + $v.path + ' not read: it is the backup repository'); continue }
+        $cand += $v
+    }
+    if ($mode -ceq 'all') { $r.Incl = @($cand); return $r }
+    foreach ($e in @($entries)) {
+        $ep = [string]$e.path; if (-not $ep) { continue }
+        if ([string]$e.kind -ceq 'fixed') { $r.Fixed += $ep; continue }
+        $key = Format-MediaRoot $ep
+        $hit = $null
+        foreach ($v in $cand) { if ((Format-MediaRoot $v.path) -ceq $key) { $hit = $v; break } }
+        if (-not $hit) { foreach ($v in $cand) { if ($v.device -and (Format-MediaRoot $v.device) -ceq $key) { $hit = $v; break } } }
+        if (-not $hit -and [string]$e.label) {
+            $same = @($cand | Where-Object { [string]$_.label -ieq [string]$e.label })
+            if ($same.Count -eq 1) { $hit = $same[0]; $r.Notes += ('media: ' + $ep + ' is now ' + $hit.path + ' (matched by label ' + [string]$e.label + ')') }
+        }
+        if (-not $hit) { $r.Missing += $ep; $r.Notes += ('media: ' + $ep + $(if ([string]$e.label) { ' [' + [string]$e.label + ']' } else { '' }) + ' is not connected right now: skipped'); continue }
+        $dup = $false; foreach ($i in $r.Incl) { if ((Format-MediaRoot $i.path) -ceq (Format-MediaRoot $hit.path)) { $dup = $true } }
+        if (-not $dup) { $r.Incl += $hit }
+    }
+    return $r
+}
+# Get-MediaExcludes <roots> <never dirs> <job excludes>: the exclude list of the media pass. Names that are never backed up
+# always; the runner folders / repository (which may sit on a medium) unless they are, or sit above, a root; the job's own
+# excludes EXCEPT those that are, or sit above, a selected root (an exclude of E:\ or * must not swallow the chosen medium).
+function Get-MediaExcludes([string[]]$roots, [string[]]$never, [string[]]$jobExcludes) {
+    $out = @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'System Volume Information')
+    foreach ($e in (@($never) + @($jobExcludes))) {
+        $es = [string]$e; if (-not $es) { continue }
+        $en = $es.TrimEnd('\').ToLower(); $drop = $false
+        foreach ($rt in @($roots)) {
+            $rn = ([string]$rt).TrimEnd('\').ToLower()
+            if ($en -and ($rn -ceq $en -or $rn.StartsWith($en + '\'))) { $drop = $true }
+            if ($rn -like $es.ToLower()) { $drop = $true }
+        }
+        if (-not $drop) { $out += $es }
+    }
+    return $out
+}
+# Get-MediaOutcome <status> <msg> <restic exit> [<detail>]: fold the media pass into the run result. Never silently ok, never an error.
+function Get-MediaOutcome([string]$status, [string]$msg, [int]$rc, [string]$detail) {
+    $w = ''
+    if ($rc -eq 3) { $w = 'media backup: some files could not be read (restic exit 3)' }
+    elseif ($rc -ne 0) { if (-not $detail) { $detail = "restic exit $rc" }; $w = "media backup failed: $detail" }
+    if ($w) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; ' + $w }
+    return @{ status = $status; msg = $msg; warn = $w }
+}
+# <<< media-enum
 
 # Run an external tool with stderr merged, under 'Continue' (PS 5.1 raises errors on native stderr).
 function Invoke-Merged([string]$exe, [string[]]$arguments) {
@@ -1050,7 +1179,7 @@ try {
     # one runner at a time per host: a second job waits (up to 2h) instead of failing.
     # An abandoned mutex (previous runner killed) is ours: WaitOne throws but we hold it.
     $got = $false
-    if ($Mode -ceq 'list') { $got = $true }   # list only reads: it answers while a backup runs
+    if ($Mode -ceq 'list' -or $Mode -ceq 'media') { $got = $true }   # list and scan only read: they answer while a backup runs
     else { try { $got = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true } }
     if (-not $got) {
         Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers -ContentType 'application/json' `
@@ -1070,6 +1199,12 @@ try {
         -Body '{"phase":"start","message":"running"}' | Out-Null
     $jobMode = [string]$J.mode; if (-not $jobMode) { $jobMode = 'backup' }
     if ($jobMode -cne $Mode) { Fail "the job document is for mode '$jobMode' but this runner was started in mode '$Mode'" }
+    if ($Mode -ceq 'media') {   # the scan: the same enumeration a backup run uses, no repository, no lock
+        Log 'scanning for connected removable and network volumes'
+        $script:MediaVolumes = @(Get-MediaVolumes)
+        Report-Done 'ok' ("scan finished: $(@($script:MediaVolumes).Count) volume(s)")
+        exit 0
+    }
     Start-CancelPoller
     Start-LiveFlusher
     $D = $J.dest
@@ -1490,6 +1625,30 @@ try {
     }
     $paths = @(); $missing = @(); $srcDrives = @()
     $status = 'ok'; $msg = ''
+    # optional removable / network media (off by default): the same enumeration as the scan, run NOW
+    $MediaMode = (Get-Setting 'include_media' 'none').ToLower()
+    $MediaPlan = @{ Incl = @(); Fixed = @(); Missing = @(); Notes = @() }
+    $mediaFailed = ''
+    if ($MediaMode -cin @('all', 'selected')) {
+        Log "removable and network media: $MediaMode"
+        $entries = @()
+        if ($MediaMode -ceq 'selected') {
+            try { $entries = @((Get-Setting 'media_paths' '[]') | ConvertFrom-Json) } catch { $mediaFailed = 'cannot read the media selection (RMM_BACKUP_MEDIA_PATHS is not valid JSON)'; Log "media: $mediaFailed" }
+        }
+        if (-not $mediaFailed) {
+            $repoRoot = ''; if ($D.provider -ceq 'local') { $repoRoot = [string]$env:RESTIC_REPOSITORY }
+            $MediaPlan = Select-Media $MediaMode $entries @(Get-MediaVolumes) $repoRoot
+            foreach ($n in @($MediaPlan.Notes)) { Log $n }
+            foreach ($mp in @($MediaPlan.Missing)) { Add-Skip $mp 'removable or network medium not connected' }
+            $mediaBytes = [int64]0
+            foreach ($mv in @($MediaPlan.Incl)) {
+                $used = [int64]0; if ($null -ne $mv.size -and $null -ne $mv.free) { $used = [Math]::Max([int64]0, [int64]$mv.size - [int64]$mv.free) } elseif ($null -ne $mv.size) { $used = [int64]$mv.size }
+                $mediaBytes += $used
+                Log ('media: ' + $mv.kind + ' ' + $mv.path + $(if ($mv.label) { ' [' + $mv.label + ']' } else { '' }) + ' (' + $mv.fs + ', size ' + (Format-Bytes $mv.size) + ', used ' + (Format-Bytes $used) + ')')
+            }
+            Log ('media to read: ' + (Format-Bytes $mediaBytes) + ' in ' + @($MediaPlan.Incl).Count + ' volume(s)')
+        }
+    } elseif ($MediaMode -cne 'none') { Log "RMM_BACKUP_INCLUDE_MEDIA '$MediaMode' is not none, all or selected: media stay excluded"; $MediaMode = 'none' }
     if ($DoFiles) {
         if ($AllDrives -or @($J.paths | Where-Object { $_ }).Count -eq 0) {
             # one volume at a time, never the staging or repository volume
@@ -1518,6 +1677,11 @@ try {
             }
             if ($paths.Count -eq 0) { Fail ("none of the job's paths exist on this host (or all are excluded system paths): " + (@($J.paths) -join ', ')) }
             if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
+        }
+        foreach ($fp in @($MediaPlan.Fixed)) {   # selected FIXED volumes stay in the ordinary (VSS) pass
+            if (Test-NeverPath $fp) { Log "media: fixed volume $fp is a runner / repository / temp path: skipped"; Add-Skip $fp 'excluded: runner, repository, temp or paging path' }
+            elseif (Test-Path -LiteralPath $fp) { if ($paths -notcontains $fp) { $paths += $fp; Log "media: fixed volume $fp joins the ordinary backup" } }
+            else { Log "media: fixed volume $fp is not present: skipped"; Add-Skip $fp 'path does not exist' }
         }
         $srcDrives = Get-SourceDrives $paths
         Log ('effective paths (' + $paths.Count + '): ' + ($paths -join ' | '))
@@ -1658,6 +1822,40 @@ try {
         $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
         if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', '); Add-Warn ('hooks failed: ' + ($failedHooks -join ', ')) }
         if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state'; Add-Warn 'a VSS writer was in a failed state: backup marked inconsistent' }
+    }
+
+    # ------------------------------------------------------------ media pass (a second restic run, NO --use-fs-snapshot)
+    # Removable FAT/exFAT sticks and network shares cannot be VSS-snapshotted, so they are never in the pass above. This is a
+    # plain live backup of the media roots into the same repository, tagged `media`; its own size / added are logged. A failure
+    # here is reported as `warn` (the main snapshot, if any, stands), never silently ok and never error.
+    if ($mediaFailed) {
+        $mo = Get-MediaOutcome $status $msg 99 $mediaFailed; $status = $mo.status; $msg = $mo.msg; Add-Warn $mo.warn
+    } elseif (@($MediaPlan.Incl).Count -gt 0) {
+        $mRoots = @($MediaPlan.Incl | ForEach-Object { [string]$_.path })
+        $mrc = 0; $mDetail = ''
+        try {
+            $mPaths = Join-Path $Work 'media-paths.txt'; $mExcl = Join-Path $Work 'media-excludes.txt'
+            [IO.File]::WriteAllLines($mPaths, [string[]]$mRoots)
+            [IO.File]::WriteAllLines($mExcl, [string[]](Get-MediaExcludes $mRoots @($script:NeverDirs) @($J.excludes | Where-Object { $_ })))
+            $margs = @('backup', '--json', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)") + @(Get-JobTag) + @('--tag', 'media')
+            if ([int]$J.limit_upload_kib -gt 0) { $margs += @('--limit-upload', [string]$J.limit_upload_kib) }
+            $margs += @('--files-from', $mPaths, '--exclude-file', $mExcl)
+            Log ('media backup starting (live, no VSS): ' + ($mRoots -join ' | '))
+            $mout = Invoke-Restic $margs
+            $mrc = [int]$script:LastExit
+            $mout | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+            $msum = $mout | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
+            if ($msum -and ($mrc -eq 0 -or $mrc -eq 3)) {
+                $ms = $msum | ConvertFrom-Json
+                $mAdded = if ($null -ne $ms.data_added_packed) { $ms.data_added_packed } else { $ms.data_added }
+                $mSnap = [string]$ms.snapshot_id
+                Log ('media backup: snapshot ' + $mSnap.Substring(0, [Math]::Min(8, $mSnap.Length)) + ', read ' + (Format-Bytes $ms.total_bytes_processed) + ', added ' + (Format-Bytes $mAdded) + ' to the repository')
+                $msg += '; media snapshot ' + $mSnap.Substring(0, [Math]::Min(8, $mSnap.Length)) + ' (' + $mRoots.Count + ' volume(s), read ' + (Format-Bytes $ms.total_bytes_processed) + ', added ' + (Format-Bytes $mAdded) + ')'
+            } elseif ($mrc -eq 0) { $mrc = 1; $mDetail = 'restic reported no summary' }
+        } catch { $mrc = 1; $mDetail = $_.Exception.Message }
+        Remove-Item -LiteralPath (Join-Path $Work 'media-paths.txt'), (Join-Path $Work 'media-excludes.txt') -Force -ErrorAction SilentlyContinue
+        $mo = Get-MediaOutcome $status $msg $mrc $mDetail; $status = $mo.status; $msg = $mo.msg
+        if ($mo.warn) { Add-Warn $mo.warn; Log $mo.warn }
     }
 
     # ------------------------------------------------------------ system state + bare-metal image

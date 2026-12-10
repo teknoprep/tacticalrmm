@@ -105,6 +105,48 @@ def _clean_db_hooks(value):
     return out
 
 
+MEDIA_MODES = ("none", "all", "selected")
+MEDIA_KINDS = ("removable", "network", "fixed")
+_MEDIA_BAD = re.compile(r"[\x00-\x1f\x7f]|\{\{")
+
+
+def _clean_media(mode, paths):
+    """(include_media, media_paths) as they are stored. 'selected' needs at least one entry with a path;
+    'all' and 'none' never keep a list (nothing to select). Raises a ValidationError keyed by field."""
+    if mode is not None and mode not in MEDIA_MODES:
+        raise serializers.ValidationError({"include_media": "Use none, all or selected."})
+    if mode != "selected":
+        return mode, []
+    if not isinstance(paths, list) or not paths:
+        raise serializers.ValidationError({"media_paths": "Select at least one volume, or choose all connected media."})
+    if len(paths) > 50:
+        raise serializers.ValidationError({"media_paths": "At most 50 volumes."})
+    out, seen = [], set()
+    for e in paths:
+        if not isinstance(e, dict):
+            raise serializers.ValidationError({"media_paths": "Each volume must be an object with a path."})
+        path = e.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise serializers.ValidationError({"media_paths": "A selected volume has an empty path."})
+        path = path.strip()
+        if len(path) > 500 or _MEDIA_BAD.search(path):
+            raise serializers.ValidationError({"media_paths": "A volume path is too long or holds control characters."})
+        kind = e.get("kind", "removable")
+        if kind not in MEDIA_KINDS:
+            raise serializers.ValidationError({"media_paths": "Volume kind must be removable, network or fixed."})
+        if path.lower() in seen:
+            continue
+        seen.add(path.lower())
+        row = {"kind": kind, "path": path}
+        for k in ("label", "fs"):
+            v = e.get(k)
+            row[k] = _MEDIA_BAD.sub("", v)[:100] if isinstance(v, str) else ""
+        size = e.get("size")
+        row["size"] = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
+        out.append(row)
+    return mode, out
+
+
 class StorageBackendSerializer(serializers.ModelSerializer):
     provider_display = serializers.CharField(source="get_provider_display", read_only=True)
     client_name = serializers.SerializerMethodField()
@@ -201,7 +243,7 @@ class BackupPolicySerializer(serializers.ModelSerializer):
             "schedule_time", "schedule_days", "timezone", "jitter_seconds", "timeout_minutes",
             "consistency", "backuptype", "include_systemstate", "all_drives",
             "db_hooks", "freeze_max_seconds", "cow_percent",
-            "include_docker_config", "notify_mode", "notify_recipients",
+            "include_docker_config", "include_media", "media_paths", "notify_mode", "notify_recipients",
             "keep_daily", "keep_weekly", "keep_monthly", "enabled", "modified_time",
         ]
         read_only_fields = ["modified_time"]
@@ -260,6 +302,11 @@ class BackupPolicySerializer(serializers.ModelSerializer):
             data["notify_recipients"] = _clean_recipients(data["notify_recipients"])
         if "db_hooks" in data:
             data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
+        if "include_media" in data or "media_paths" in data:
+            data["include_media"], data["media_paths"] = _clean_media(
+                data.get("include_media", getattr(inst, "include_media", "none")) or "none",
+                data.get("media_paths", getattr(inst, "media_paths", [])),
+            )
         if "freeze_max_seconds" in data and not 1 <= data["freeze_max_seconds"] <= 60:
             raise serializers.ValidationError({"freeze_max_seconds": "Between 1 and 60 seconds."})
         if "cow_percent" in data and not 5 <= data["cow_percent"] <= 50:
@@ -306,7 +353,7 @@ class BackupPolicyHostOverrideSerializer(serializers.ModelSerializer):
         model = BackupPolicyHostOverride
         fields = [
             "scheduled", "backuptype", "include_systemstate", "all_drives", "paths", "excludes",
-            "consistency", "db_hooks", "include_docker_config", "notify_mode",
+            "consistency", "db_hooks", "include_docker_config", "include_media", "media_paths", "notify_mode",
             "modified_by", "modified_time",
         ]
         read_only_fields = ["modified_by", "modified_time"]
@@ -317,6 +364,9 @@ class BackupPolicyHostOverrideSerializer(serializers.ModelSerializer):
                 data[f] = _str_list(data[f], f)
         if data.get("db_hooks") is not None:
             data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
+        if "include_media" in data or "media_paths" in data:
+            # null include_media = inherit the job's media settings (and its list): nothing of our own to keep
+            data["include_media"], data["media_paths"] = _clean_media(data.get("include_media"), data.get("media_paths"))
         if data.get("backuptype") is not None and data["backuptype"] not in ("files", "image", "both"):
             raise serializers.ValidationError(
                 {"backuptype": "Use files, image or both. System state is the separate Include system state option."}

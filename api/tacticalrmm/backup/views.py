@@ -30,6 +30,7 @@ from .models import (
     CloudAccount,
     ImageSession,
     IsolationRule,
+    MediaScan,
     RestoreJob,
     RestoreTarget,
     StorageBackend,
@@ -390,6 +391,9 @@ class HostJobOverride(APIView):
         fields = {f: s.validated_data.get(f) for f in logic.OVERRIDE_FIELDS if f in s.validated_data}
         # PUT replaces the whole override: a field that is not sent goes back to inherit
         values = {f: fields.get(f) for f in logic.OVERRIDE_FIELDS}
+        # media_paths belongs to include_media: no include_media of its own (inherit) means no list of its own either
+        if values.get("include_media") is None or not values.get("media_paths"):
+            values["media_paths"] = None
         probe = BackupPolicyHostOverride(policy=job, agent_id=agent.agent_id, **values)
         eff = logic.effective_settings(job, agent.agent_id, os_=logic.agent_os(agent), override=probe, validate=False)
         try:
@@ -399,6 +403,7 @@ class HostJobOverride(APIView):
         if all(v is None for v in values.values()):
             BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).delete()
             return Response(self._payload(job, agent, None))
+        values["media_paths"] = values["media_paths"] or []   # the column is not nullable; [] with a null include_media = inherit
         ov, _ = BackupPolicyHostOverride.objects.update_or_create(
             policy=job, agent_id=agent.agent_id,
             defaults={**values, "modified_by": request.user.username},
@@ -610,6 +615,7 @@ def _obj_for_token(request):
     return (
         RestoreJob.objects.select_related("backend").filter(token=token, token_expires__gt=now).first()
         or BrowseRequest.objects.select_related("backend").filter(token=token, token_expires__gt=now).first()
+        or MediaScan.objects.select_related("host", "host__site").filter(token=token, token_expires__gt=now).first()
     )
 
 
@@ -648,6 +654,11 @@ class AgentJob(APIView):
         run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
+        if isinstance(run, MediaScan):   # nothing but "who and what OS": no repository, no password
+            doc = logic.media_scan_document(run, run.host)
+            if request.query_params.get("as") == "env":
+                return HttpResponse(_env_doc(doc), content_type="text/plain")
+            return Response(doc)
         exec_id = serverrestore.exec_agent_id(run) if isinstance(run, RestoreJob) else run.agent_id
         agent = Agent.objects.select_related("site", "site__client").filter(agent_id=exec_id).first()
         if not isinstance(run, BackupRun):
@@ -820,12 +831,28 @@ class AgentReport(APIView):
         logic.finish_restore(job, status, str(d.get("message", "")))
         return Response("ok")
 
+    def _post_media(self, scan, d):
+        """The runner's answer to a media scan: {phase: start} or {phase: done, status, message, media: [...]}."""
+        if scan.status not in ("dispatched", "running"):
+            return Response({"detail": "this scan is already finished"}, status=409)
+        if d.get("phase") == "start":
+            return Response("ok")
+        if d.get("phase") != "done":
+            return Response({"detail": "phase must be start or done"}, status=400)
+        if d.get("status") == "ok" and isinstance(d.get("media"), list):
+            logic.finish_media_scan(scan, "done", results=d["media"])
+        else:
+            logic.finish_media_scan(scan, "error", str(d.get("message") or "the scan failed")[:2000])
+        return Response("ok")
+
     def post(self, request):
         run = _obj_for_token(request)
         if run is None:
             return Response({"detail": "invalid or expired token"}, status=403)
         if isinstance(run, BrowseRequest):
             return self._post_browse(run, request.data)
+        if isinstance(run, MediaScan):
+            return self._post_media(run, request.data)
         if isinstance(run, RestoreJob):
             return self._post_restore(run, request.data)
         d = request.data
@@ -894,7 +921,7 @@ class AgentLog(APIView):
         obj = _obj_for_token(request) or _validation_run_for_token(request)
         if obj is None:
             return Response({"detail": "invalid or expired token"}, status=403)
-        if isinstance(obj, BrowseRequest):
+        if isinstance(obj, (BrowseRequest, MediaScan)):
             return Response({"offset": 0, "closed": True})   # a listing has no log
         chunk = d.get("chunk", "")
         try:
@@ -1190,6 +1217,92 @@ class GetBrowse(APIView):
 
     def get(self, request, pk):
         return Response(_browse_payload(_scoped_browse(request, pk), request))
+
+
+# --------------------------------------------------------------------------- removable / network media scan
+
+def _media_payload(scan: MediaScan) -> dict:
+    return {
+        "id": scan.id,
+        "host": scan.host_id,
+        "agent_id": scan.host.agent_id,
+        "status": scan.status,
+        "results": scan.results or [],
+        "error": scan.error,
+        "requested_by": scan.requested_by,
+        "created": scan.created,
+        "scanned_at": scan.updated if scan.status == "done" else None,
+    }
+
+
+def _media_agent(request, host):
+    """The host of a scan request: the agent_id text or the numeric id; only agents this user may see."""
+    qs = _scoped_agents(request).select_related("site")
+    if isinstance(host, int) and not isinstance(host, bool) or (isinstance(host, str) and host.isdigit()):
+        agent = qs.filter(pk=int(host)).first()
+    elif isinstance(host, str) and host:
+        agent = qs.filter(agent_id=host).first()
+    else:
+        raise ValidationError({"host": "is required"})
+    if agent is None:
+        raise Http404
+    if not _has_perm_on_agent(request.user, agent.agent_id):
+        raise Http404
+    return agent
+
+
+class MediaScans(APIView):
+    """POST /backup/media/scan/ {host} -> 202 {id, status}; GET /backup/media/?host=<id> -> recent scans (newest first,
+    the newest finished one is `latest`, the cache the form shows with its time)."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request):
+        agent = _media_agent(request, request.data.get("host"))
+        if not logic.agent_os(agent):
+            return Response({"detail": "Only Windows and Linux hosts can be scanned."}, status=400)
+        logic.expire_media_scans(agent)
+        open_scan = MediaScan.objects.filter(
+            host=agent, status="dispatched", created__gt=timezone.now() - timedelta(minutes=2)
+        ).first()
+        if open_scan is not None:
+            return Response({"id": open_scan.id, "status": open_scan.status}, status=202)
+        from tacticalrmm.constants import AGENT_STATUS_ONLINE
+
+        if agent.status != AGENT_STATUS_ONLINE:
+            return Response({"detail": "The agent is offline; scanning needs it online."}, status=409)
+        scan = MediaScan.objects.create(host=agent, requested_by=request.user.username)
+        logic.dispatch_media_scan(scan, agent)
+        scan.refresh_from_db()
+        if scan.status in ("error", "expired"):
+            return Response({"detail": scan.error or "could not dispatch"}, status=409 if scan.status == "expired" else 400)
+        return Response({"id": scan.id, "status": scan.status}, status=202)
+
+    def get(self, request):
+        agent = _media_agent(request, request.query_params.get("host"))
+        logic.expire_media_scans(agent)
+        scans = list(MediaScan.objects.select_related("host").filter(host=agent)[:10])
+        latest = next((x for x in scans if x.status == "done"), None)
+        return Response({
+            "host": agent.id,
+            "agent_id": agent.agent_id,
+            "latest": _media_payload(latest) if latest else None,
+            "scans": [_media_payload(x) for x in scans],
+        })
+
+
+class GetMediaScan(APIView):
+    """GET /backup/media/<id>/ — status and results of one scan."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        scan = get_object_or_404(MediaScan.objects.select_related("host"), pk=pk)
+        if not _scoped_agents(request).filter(pk=scan.host_id).exists():
+            raise Http404
+        logic.expire_media_scans(scan.host)
+        scan.refresh_from_db()
+        return Response(_media_payload(scan))
 
 
 # --------------------------------------------------------------------------- image sessions (browse inside an image)

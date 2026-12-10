@@ -18,6 +18,13 @@
 #                           (also when the path list is empty). Local types only (ext4 xfs btrfs vfat ntfs3 ntfs
 #                           zfs f2fs); never /dev /proc /sys /run /tmp /var/tmp, this runner's dirs or the repository.
 #   RMM_BACKUP_IMAGE_MODE   off|image|both     (legacy local override of BACKUPTYPE; the server no longer sends it)
+#   RMM_BACKUP_INCLUDE_MEDIA   none (default) | all | selected. Removable and network volumes (see media_enum below) are
+#                           EXCLUDED unless this is on. all = every one connected at run time, re-detected on every run;
+#                           selected = the entries of RMM_BACKUP_MEDIA_PATHS that are mounted right now (the rest are skipped
+#                           with one log line, never an error). Media are backed up by a SECOND restic run (tags rmm-backup,
+#                           run-<id>, job-<id>, media); a failure of that run makes the result warn, never ok.
+#   RMM_BACKUP_MEDIA_PATHS  JSON [{"kind":"removable|network|fixed","path":"/media/u/USB","label":"..."}] (needs jq or python3)
+#   RMM_BACKUP_MODE=media   no repository: lists the connected removable / network volumes and posts them (the web form's "Scan now")
 # The job document carries the EFFECTIVE settings for this host (job + the host's override); a variable
 # set here in the agent's own environment still wins over it (break-glass).
 # HARD RULE: raw devices and pseudo filesystems are never read. Every path is backed up with restic
@@ -53,7 +60,7 @@ TOKEN="${RMM_BACKUP_TOKEN:-}"
 if [ -z "$API" ] || [ -z "$TOKEN" ]; then echo "RMM_BACKUP_API / RMM_BACKUP_TOKEN not set"; exit 2; fi
 
 MODE="${RMM_BACKUP_MODE:-backup}"
-case "$MODE" in backup|list|restore) ;; *) echo "RMM_BACKUP_MODE must be backup, list or restore"; exit 2 ;; esac
+case "$MODE" in backup|list|restore|media) ;; *) echo "RMM_BACKUP_MODE must be backup, list, restore or media"; exit 2 ;; esac
 LIST_MAX=5000
 
 BASE=/var/lib/rmm-backup
@@ -166,7 +173,9 @@ report_read() { # status message — the report of a list or restore run
   local status="$1" msg="$2"
   {
     printf '{"phase":"done","status":%s,"message":%s,' "$(json_str "$status")" "$(json_str "$msg")"
-    if [ "$MODE" = list ]; then
+    if [ "$MODE" = media ]; then
+      [ "$status" = ok ] && printf '"media":%s,' "$(media_json)"
+    elif [ "$MODE" = list ]; then
       printf '"op":%s,"truncated":%s,' "$(json_str "${J_OP:-}")" "$LIST_TRUNC"
       if [ "$status" = ok ] && [ "${J_OP:-}" = ls ]; then
         printf '"entries":['; [ -s "$LIST_NODES" ] && paste -sd, "$LIST_NODES"; printf '],'
@@ -784,7 +793,7 @@ cleanup() {
   rm -rf "$DOCKER_EXPORT"   # may hold expanded compose config (secrets): never left behind
   [ -n "$RESTORE_PARTIAL" ] && rm -f -- "$RESTORE_PARTIAL"   # a half-written image is never left looking like a good one
   rm -f "$LIST_NODES" "$LIST_SNAPS" "$LIST_BODY" "$BASE/work/restore.json"
-  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
+  rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE/work/media.json" "$BASE/work/media-excludes" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
   live_cleanup
 }
 trap cleanup EXIT
@@ -794,8 +803,8 @@ trap 'exit 129' HUP
 
 # one runner at a time per host: a second job waits (up to 2h) instead of failing
 # (list mode takes no lock: it only reads, and must answer while a backup runs)
-if [ "$MODE" != list ]; then exec 9>"$BASE/lock"; fi
-if [ "$MODE" != list ] && command -v flock >/dev/null && ! flock -n 9; then
+if [ "$MODE" != list ] && [ "$MODE" != media ]; then exec 9>"$BASE/lock"; fi
+if [ "$MODE" != list ] && [ "$MODE" != media ] && command -v flock >/dev/null && ! flock -n 9; then
   http_post_json "$API/backup/agent/report/" \
     '{"phase":"start","message":"waiting for another backup run on this host"}' || true
   if ! flock -w 7200 9; then
@@ -838,6 +847,155 @@ start_cancel_poller() {
   POLL_PID=$!
 }
 
+# ---------------------------------------------------------------- removable / network media
+# >>> media-enum
+# ONE enumeration for the scan (the web form's "Scan now") and for the backup run. It reads /proc/mounts and prints one
+# record per volume, fields separated by \001: kind path device fs size free label
+#   network   any cifs / nfs / nfs4 / smbfs mount
+#   removable a real block device mounted below /media, /mnt or /run/media/**
+# Never listed: /proc /sys /dev, /run (but /run/media/** is where desktops mount USB drives), loop and snap mounts, pseudo
+# filesystems. Test hooks (never set in production): RMM_BACKUP_TEST_MOUNTS / _LABELS / _NOBLOCKCHECK.
+MEDIA_SEP=$'\001'
+media_isblock() { [ "${RMM_BACKUP_TEST_NOBLOCKCHECK:-}" = 1 ] || [ -b "$1" ]; }
+media_label() { # device -> its label from /dev/disk/by-label, "" when there is none
+  local d="${RMM_BACKUP_TEST_LABELS:-/dev/disk/by-label}" l real want
+  [ -d "$d" ] || return 0
+  want=$(readlink -f "$1" 2>/dev/null) || return 0
+  for l in "$d"/*; do
+    [ -e "$l" ] || continue
+    real=$(readlink -f "$l" 2>/dev/null)
+    if [ "$real" = "$want" ]; then printf '%b' "${l##*/}"; return 0; fi
+  done
+  return 0
+}
+media_enum() {
+  local mounts="${RMM_BACKUP_TEST_MOUNTS:-/proc/mounts}" dev mp fs rest kind st bs blocks avail size free label seen=$'\n'
+  [ -r "$mounts" ] || return 0
+  while read -r dev mp fs rest; do
+    mp=$(printf '%b' "$mp"); dev=$(printf '%b' "$dev")   # /proc/mounts writes a space as \040
+    case $mp in /*) ;; *) continue ;; esac
+    case $mp in /proc|/proc/*|/sys|/sys/*|/dev|/dev/*) continue ;; esac
+    case $mp in /run/media|/run/media/*) ;; /run|/run/*) continue ;; esac
+    case $mp in /snap|/snap/*|/var/snap|/var/snap/*|/var/lib/snapd|/var/lib/snapd/*) continue ;; esac
+    case $dev in /dev/loop*|loop*) continue ;; esac
+    case $fs in squashfs|proc|sysfs|devtmpfs|devpts|tmpfs|ramfs|cgroup|cgroup2|overlay|autofs|binfmt_misc|securityfs|debugfs|tracefs|configfs|mqueue|hugetlbfs|pstore|bpf|fusectl|efivarfs|rpc_pipefs|nsfs|selinuxfs|fuse.gvfsd-fuse|fuse.portal) continue ;; esac
+    kind=""
+    case $fs in
+      cifs|nfs|nfs4|smbfs) kind=network ;;
+      *) case $mp in /media/*|/mnt/*|/run/media/*) case $dev in /*) media_isblock "$dev" && kind=removable ;; esac ;; esac ;;
+    esac
+    [ -n "$kind" ] || continue
+    case "$seen" in *$'\n'"$mp"$'\n'*) continue ;; esac
+    seen+="$mp"$'\n'
+    size=0; free=0; bs=0; blocks=0; avail=0
+    st=$(timeout 10 stat -f -c '%S %b %a' "$mp" 2>/dev/null) && read -r bs blocks avail <<< "$st"
+    size=$(( $(num "$bs") * $(num "$blocks") )); free=$(( $(num "$bs") * $(num "$avail") ))
+    label=""; [ "$kind" = removable ] && label=$(media_label "$dev")
+    printf '%s\001%s\001%s\001%s\001%s\001%s\001%s\n' "$kind" "$mp" "$dev" "$fs" "$size" "$free" "$label"
+  done < "$mounts"
+}
+media_json() { # the enumeration as the JSON list the API stores: [{"kind","path","device","fs","size","free","label"}]
+  local out="[" first=1 k p d f z fr l
+  while IFS=$MEDIA_SEP read -r k p d f z fr l; do
+    [ -n "$k" ] || continue
+    [ "$first" = 1 ] || out+=","; first=0
+    out+="{\"kind\":$(json_str "$k"),\"path\":$(json_str "$p"),\"device\":$(json_str "$d"),\"fs\":$(json_str "$f"),\"size\":$(num "$z"),\"free\":$(num "$fr"),\"label\":$(json_str "$l")}"
+  done < <(media_enum)
+  printf '%s]' "$out"
+}
+media_hum() { awk -v b="$(num "$1")" 'BEGIN{split("B KiB MiB GiB TiB",u," ");i=1;while(b>=1024&&i<5){b/=1024;i++};f=(i==1)?"%d %s":"%.1f %s";printf f,b,u[i]}'; }
+media_sel_rows() { # JSON list -> "kind<SEP>path<SEP>label" lines
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$1" | jq -r '.[]? | select(type=="object") | [(.kind // "removable"), (.path // ""), (.label // "")] | join("\u0001")'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+for e in json.loads(sys.argv[1] or "[]"):
+    if isinstance(e, dict):
+        print("\x01".join([str(e.get("kind") or "removable"), str(e.get("path") or ""), str(e.get("label") or "")]))' "$1"
+  else
+    return 3
+  fi
+}
+# media_select <all|selected> [selection-json]: fills MEDIA_INCL (enumeration records of the live volumes to read, always
+# removable/network) and MEDIA_FIXED (explicitly selected fixed paths, which stay in the ordinary pass). A selected medium
+# that is not mounted is skipped with ONE log line; it is never an error. Returns 1 only when the selection cannot be read.
+media_select() {
+  local mode="$1" sel="${2:-[]}" rows line k p d f z fr l e ek ep el hit used=0 n=0 keep=()
+  MEDIA_INCL=(); MEDIA_FIXED=()
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"
+    case "$p" in "$BASE"|"$BASE"/*) continue ;; esac   # this runner's own folders (the NFS destination mounts below them)
+    if [ -n "${RESTIC_REPOSITORY:-}" ] && [ "${RESTIC_REPOSITORY%/}" = "${p%/}" ]; then
+      log "media: $p not read: it is the backup repository"; continue
+    fi
+    keep+=("$line")
+  done < <(media_enum)
+  if [ "$mode" = all ]; then
+    MEDIA_INCL=(${keep[@]+"${keep[@]}"})
+  else
+    rows=$(media_sel_rows "$sel") || return 1
+    while IFS=$MEDIA_SEP read -r ek ep el; do
+      [ -n "$ep" ] || continue
+      if [ "$ek" = fixed ]; then MEDIA_FIXED+=("$ep"); continue; fi
+      hit=""
+      for line in ${keep[@]+"${keep[@]}"}; do   # mount path first, then device
+        IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"
+        [ "${p%/}" = "${ep%/}" ] && { hit=$line; break; }
+      done
+      if [ -z "$hit" ]; then
+        for line in ${keep[@]+"${keep[@]}"}; do
+          IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"
+          [ "$d" = "$ep" ] && { hit=$line; break; }
+        done
+      fi
+      if [ -z "$hit" ]; then
+        log "media: $ep${el:+ [$el]} is not connected right now: skipped"
+        type skip_add >/dev/null 2>&1 && skip_add "$ep" "removable or network medium not connected"
+        continue
+      fi
+      case $'\n'"${MEDIA_INCL[*]-}" in *"$hit"*) continue ;; esac   # picked twice
+      MEDIA_INCL+=("$hit")
+    done <<< "$rows"
+  fi
+  for line in ${MEDIA_INCL[@]+"${MEDIA_INCL[@]}"}; do
+    IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"
+    z=$(num "$z"); fr=$(num "$fr"); e=$(( z > fr ? z - fr : 0 )); used=$(( used + e )); n=$((n + 1))
+    log "media: $k $p${l:+ [$l]} ($f, size $(media_hum "$z"), used $(media_hum "$e"))"
+  done
+  log "media to read: $(media_hum "$used") in $n volume(s)"
+  return 0
+}
+# media_excludes <root>...: the exclude list of the media pass. System paths always; the runner's folders and the repository
+# (which may sit on a medium); the job's own excludes EXCEPT those that are, or sit above, a selected medium root (an
+# exclude of /mnt or /run or * must not swallow the medium the operator chose). Everything below a root stays excludable.
+media_excludes() {
+  local e r drop
+  printf '%s\n' /proc /sys /dev "$BASE/work" "$BASE/bin" "$BASE/cache" "$BASE/mnt"
+  case "${RESTIC_REPOSITORY:-}" in /*) printf '%s\n' "${RESTIC_REPOSITORY%/}" ;; esac
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    drop=0
+    for r in "$@"; do
+      r=${r%/}
+      case "$r" in "${e%/}"|"${e%/}"/*) drop=1 ;; esac
+      # shellcheck disable=SC2053
+      [[ $r == $e ]] && drop=1
+    done
+    [ "$drop" = 1 ] || printf '%s\n' "$e"
+  done <<< "${J_EXCLUDES:-}"
+}
+# media_result <restic-exit> <detail>: fold the media pass into STATUS / MSG. Never silently ok, never an error.
+media_result() {
+  case "$1" in
+    0) return 0 ;;
+    3) [ "$STATUS" = ok ] && STATUS=warn; MSG="$MSG; media backup: some files could not be read"; warn_add "media backup: some files could not be read (restic exit 3)" ;;
+    *) [ "$STATUS" = ok ] && STATUS=warn; MSG="$MSG; media backup failed: ${2:-restic exit $1}"; warn_add "media backup failed: ${2:-restic exit $1}" ;;
+  esac
+  return 0
+}
+# <<< media-enum
+
 # ---------------------------------------------------------------- job document
 DOC=$(http_get "$API/backup/agent/job/?as=env" 2>>"$LOG") || fail "could not fetch the job from $API (expired token or API error — see log)"
 while IFS= read -r line; do
@@ -850,7 +1008,12 @@ unset DOC
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
 log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER (mode $MODE)"
 start_cancel_poller
-[ "$MODE" = list ] || start_live_flusher   # a browse listing has no log to stream
+[ "$MODE" = list ] || [ "$MODE" = media ] || start_live_flusher   # a browse listing or a media scan has no log to stream
+if [ "$MODE" = media ]; then   # the scan: same enumeration as a backup run uses, no repository, no lock
+  log "scanning for connected removable and network volumes"
+  report_done ok "scan finished: $(media_enum | grep -c .) volume(s)"
+  exit 0
+fi
 
 # ---------------------------------------------------------------- docker detection
 # detected = docker CLI present AND (/var/lib/docker exists OR `docker compose ls` works).
@@ -1223,7 +1386,8 @@ path_excluded() { # path -> 0 when it is, or is below, a never-backed-up path
 }
 VOLS=()   # "path<TAB>fstype<TAB>sizebytes"
 discover_volumes() { # local filesystems only: findmnt, then a whitelist of fs types
-  local target fstype source t size seen=$'\n'
+  local target fstype source t size seen=$'\n' media_seen=$'\n'
+  media_seen+=$(media_enum | cut -d "$MEDIA_SEP" -f2)$'\n'   # removable / network media are never "all drives": they are opt-in
   command -v findmnt >/dev/null || { log "findmnt not found: cannot discover drives"; return 1; }
   while read -r target fstype source; do
     case $fstype in ext4|xfs|btrfs|vfat|ntfs3|ntfs|zfs|f2fs) ;; *) continue ;; esac
@@ -1232,6 +1396,7 @@ discover_volumes() { # local filesystems only: findmnt, then a whitelist of fs t
     case $t in /*) ;; *) continue ;; esac
     case $t in /snap|/snap/*|/var/snap|/var/snap/*|/var/lib/snapd/snap|/var/lib/snapd/snap/*|/dev|/dev/*) continue ;; esac
     path_excluded "$t" && continue
+    case "$media_seen" in *$'\n'"$t"$'\n'*) log "not an ordinary drive (removable or network medium): $t — only read when removable & network media are enabled"; continue ;; esac
     case "$seen" in *$'\n'"$t"$'\n'*) continue ;; esac
     seen+="$t"$'\n'
     size=$(num "$(df -B1 --output=size "$t" 2>/dev/null | tail -n 1 | tr -d ' ')")
@@ -1326,6 +1491,27 @@ if [ "$INCLUDE_DOCKER" = 1 ]; then
   fi
 fi
 
+# ---------------------------------------------------------------- optional: removable and network media
+# off by default. The same enumeration as the scan is run NOW, so a drive plugged in since the job was saved is found
+# (all) and a selected one that was unplugged is skipped (selected). Fixed volumes that were picked stay in the ordinary pass.
+MEDIA_MODE=$(cfg INCLUDE_MEDIA none | tr A-Z a-z)
+MEDIA_INCL=(); MEDIA_FIXED=(); MEDIA_FAILED=""
+case "$MEDIA_MODE" in
+  all|selected)
+    log "removable and network media: $MEDIA_MODE"
+    if ! media_select "$MEDIA_MODE" "$(cfg MEDIA_PATHS '[]')"; then
+      MEDIA_FAILED="cannot read the media selection (RMM_BACKUP_MEDIA_PATHS is not valid JSON, or jq and python3 are both missing)"
+      log "media: $MEDIA_FAILED"
+    fi
+    for p in ${MEDIA_FIXED[@]+"${MEDIA_FIXED[@]}"}; do
+      if path_excluded "$p"; then log "media: fixed volume $p is a system path: skipped"; skip_add "$p" "excluded: system path"
+      elif [ -e "$p" ]; then printf '%s\n' "$p" >> "$BASE/work/paths"; log "media: fixed volume $p joins the ordinary backup"
+      else log "media: fixed volume $p is not present: skipped"; skip_add "$p" "path does not exist"; fi
+    done ;;
+  none) ;;
+  *) log "RMM_BACKUP_INCLUDE_MEDIA '$MEDIA_MODE' is not none, all or selected: media stay excluded"; MEDIA_MODE=none ;;
+esac
+
 JOBTAG=(); PARENT_ARG=()
 case "$(cfg JOB_ID "")" in ''|*[!0-9]*) ;; *) JOBTAG=(--tag "job-$(cfg JOB_ID "")") ;; esac
 PARENT=$(cfg PARENT ""); is_hex64 "$PARENT" && PARENT_ARG=(--parent "$PARENT") || PARENT=""
@@ -1412,6 +1598,31 @@ if [ "$IMAGE_MODE" != image ]; then
     fi
   elif is_hex64 "$S_SNAP"; then
     S_DELETED=0; S_BYTES_REMOVED=0; S_BYTES_NEW=$(field total_bytes_processed)   # first backup of this job: everything is new
+  fi
+fi
+
+# ---------------------------------------------------------------- media pass (a second, live restic run)
+# Removable FAT/exFAT and network shares cannot be snapshotted (no LVM snapshot of a USB stick or a share), so they are
+# NOT in the pass above: this is a plain live backup of the media roots, same repository, tagged `media`.
+if [ -n "$MEDIA_FAILED" ]; then
+  media_result 99 "$MEDIA_FAILED"
+elif [ ${#MEDIA_INCL[@]} -gt 0 ]; then
+  MROOTS=(); for line in "${MEDIA_INCL[@]}"; do IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"; MROOTS+=("$p"); done
+  media_excludes "${MROOTS[@]}" > "$BASE/work/media-excludes"
+  log "media backup starting (live, no snapshot): ${MROOTS[*]}"
+  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag media \
+    ${LIMIT[@]+"${LIMIT[@]}"} --exclude-file "$BASE/work/media-excludes" "${MROOTS[@]}" > "$BASE/work/media.json" 2>>"$LOG"
+  mrc=$?
+  summary=$(grep '"message_type":"summary"' "$BASE/work/media.json" | tail -n 1)
+  grep '"message_type":"error"' "$BASE/work/media.json" | head -n 20 >> "$LOG"
+  M_SNAP=$(field snapshot_id); M_ADDED=$(field data_added_packed); [ -n "$M_ADDED" ] || M_ADDED=$(field data_added); M_TOTAL=$(field total_bytes_processed)
+  rm -f "$BASE/work/media.json" "$BASE/work/media-excludes"
+  if [ "$mrc" = 0 ] || [ "$mrc" = 3 ]; then
+    log "media backup: snapshot ${M_SNAP:0:8}, read $(media_hum "$M_TOTAL"), added $(media_hum "$M_ADDED") to the repository"
+    MSG="$MSG; media snapshot ${M_SNAP:0:8} (${#MROOTS[@]} volume(s), read $(media_hum "$M_TOTAL"), added $(media_hum "$M_ADDED"))"
+    media_result "$mrc"
+  else
+    media_result "$mrc" "restic exit $mrc, see log"
   fi
 fi
 

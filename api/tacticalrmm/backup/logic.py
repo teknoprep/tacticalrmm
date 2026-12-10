@@ -35,6 +35,7 @@ from .models import (
     BackupRepoKey,
     BackupRun,
     BrowseRequest,
+    MediaScan,
     RestoreJob,
     StorageBackend,
 )
@@ -220,9 +221,14 @@ SETTING_DEFAULTS = {
     "consistency": "none",
     "db_hooks": [],
     "include_docker_config": False,
+    "include_media": "none",
+    "media_paths": [],
     "notify_mode": "none",
 }
 OVERRIDE_FIELDS = tuple(SETTING_DEFAULTS)
+
+MEDIA_MODES = ("none", "all", "selected")
+MEDIA_KINDS = ("removable", "network", "fixed")
 
 # The Windows file paths a job gets when it names none (in this order). The runner skips, with one log line each, any
 # that does not exist on the host at run time (never an error); with all_drives on, every fixed volume root is added.
@@ -242,6 +248,8 @@ def policy_settings(job: BackupPolicy, os_: str) -> dict:
         "consistency": job.consistency,
         "db_hooks": list(job.db_hooks or []),
         "include_docker_config": bool(job.include_docker_config),
+        "include_media": job.include_media or "none",
+        "media_paths": list(job.media_paths or []),
         "notify_mode": job.notify_mode,
     }
 
@@ -258,6 +266,10 @@ def validate_effective(eff: dict, job: BackupPolicy, os_: str) -> None:
         raise EffectiveSettingsError("No paths to back up: add a path or choose all drives.")
     if eff["notify_mode"] not in ("none", "fail", "always"):
         raise EffectiveSettingsError("notify_mode must be none, fail or always.")
+    if eff["include_media"] not in MEDIA_MODES:
+        raise EffectiveSettingsError("include_media must be none, all or selected.")
+    if eff["include_media"] == "selected" and not eff["media_paths"]:
+        raise EffectiveSettingsError("Removable & network media is set to 'only the media I select' but none is selected.")
 
 
 def effective_settings(
@@ -291,9 +303,13 @@ def effective_settings(
     eff.update(policy_settings(job, os_))
     if override is not None:
         for f in OVERRIDE_FIELDS:
+            if f == "media_paths":
+                continue   # follows include_media below: null include_media = inherit both
             v = getattr(override, f)
             if v is not None:
                 eff[f] = v
+        if override.include_media is not None:
+            eff["media_paths"] = list(override.media_paths or [])
         if override.paths is not None and override.all_drives is None:
             eff["all_drives"] = False
     if eff["backuptype"] == "systemstate":
@@ -304,6 +320,8 @@ def effective_settings(
         # a system-state-only job needs no paths; any other Windows job with none gets the default set
         if not (eff["include_systemstate"] and eff["backuptype"] == "files"):
             eff["paths"] = list(WINDOWS_DEFAULT_PATHS)
+    if eff["include_media"] != "selected":
+        eff["media_paths"] = []   # "all" needs no list and "none" has none: whatever was stored is ignored
     if os_ != "windows":
         eff["include_systemstate"] = False   # a Windows-only feature (the Linux runner logs and skips); never an error for a mixed-OS job
     if validate:
@@ -365,6 +383,8 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "rmm_backup_freeze_max": job.freeze_max_seconds,
         "rmm_backup_cow_percent": job.cow_percent,
         "rmm_backup_include_docker": eff["include_docker_config"],
+        "rmm_backup_include_media": eff["include_media"],
+        "rmm_backup_media_paths": json.dumps(eff["media_paths"] or [], separators=(",", ":")),
         "dest": _dest_doc(dest),
         "repo_path": key.repo_path,
         "repo_password": key.password,
@@ -900,6 +920,91 @@ def finish_browse(br: BrowseRequest, status: str, message: str = "", result=None
     br.finished_at = timezone.now()
     br.token = None
     br.save(update_fields=["status", "result", "truncated", "finished_at", "token"])
+
+
+# --------------------------------------------------------------------------- removable / network media scan
+MEDIA_SCAN_MAX_AGE_MINUTES = 15     # a dispatched scan the runner never answered is an error after this
+
+
+def clean_media_results(raw) -> list[dict]:
+    """What a runner reported as its connected volumes, reduced to the contract
+    [{"kind","path","label","fs","size","free"}]. Anything else is dropped; never raises."""
+    out, seen = [], set()
+    for e in raw if isinstance(raw, list) else []:
+        if not isinstance(e, dict) or len(out) >= MediaScan.MAX_ENTRIES:
+            continue
+        kind, path = e.get("kind"), e.get("path")
+        if kind not in MEDIA_KINDS or not isinstance(path, str) or not path.strip() or len(path) > 500:
+            continue
+        path = _CTRL.sub("", path)
+        if path.lower() in seen:
+            continue
+        seen.add(path.lower())
+        row = {"kind": kind, "path": path}
+        for k in ("label", "fs", "device"):
+            row[k] = _CTRL.sub("", str(e.get(k) or ""))[:100]
+        for k in ("size", "free"):
+            v = e.get(k)
+            row[k] = v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+        out.append(row)
+    return out
+
+
+def latest_media_scan(agent) -> "MediaScan | None":
+    return MediaScan.objects.filter(host=agent, status="done").order_by("-created").first()
+
+
+def expire_media_scans(agent) -> None:
+    """A scan whose runner never answered must not stay 'dispatched' for ever."""
+    MediaScan.objects.filter(
+        host=agent, status="dispatched", dispatched_at__lt=timezone.now() - timedelta(minutes=MEDIA_SCAN_MAX_AGE_MINUTES)
+    ).update(status="error", error="the agent did not answer (runner never reported)", token=None)
+
+
+def finish_media_scan(scan: "MediaScan", status: str, error: str = "", results=None) -> None:
+    scan.status = status
+    scan.error = (error or "")[:2000] if status != "done" else ""
+    scan.results = clean_media_results(results) if status == "done" else []
+    scan.token = None
+    scan.save(update_fields=["status", "error", "results", "token", "updated"])
+
+
+def dispatch_media_scan(scan: "MediaScan", agent: "Agent") -> bool:
+    """Send the runner in mode `media` (the same plumbing as dispatch_read). False = not sent; scan then holds the reason."""
+    from tacticalrmm.constants import AGENT_STATUS_ONLINE
+
+    os_ = agent_os(agent)
+    if not os_:
+        finish_media_scan(scan, "error", "media scan is for Windows and Linux hosts only")
+        return False
+    if not dispatch_allowed(agent.agent_id):
+        finish_media_scan(scan, "error", "agent is not on this server's backup allowlist (RMM_BACKUP_AGENT_ALLOWLIST)")
+        return False
+    if agent.status != AGENT_STATUS_ONLINE:
+        finish_media_scan(scan, "expired", "the agent is offline")
+        return False
+    script = runner_script(os_)
+    scan.token = secrets.token_hex(32)
+    scan.token_expires = timezone.now() + timedelta(hours=1)
+    scan.status = "dispatched"
+    scan.dispatched_at = timezone.now()
+    scan.save(update_fields=["token", "token_expires", "status", "dispatched_at", "updated"])
+    agent.run_script(
+        scriptpk=script.pk,
+        timeout=300,
+        wait=False,
+        env_vars=[
+            f"RMM_BACKUP_API={api_base_url()}",
+            f"RMM_BACKUP_TOKEN={scan.token}",
+            "RMM_BACKUP_MODE=media",
+        ],
+    )
+    return True
+
+
+def media_scan_document(scan: "MediaScan", agent: "Agent") -> dict:
+    """The (tiny) task of a media scan: no repository, no password."""
+    return {"run_id": scan.id, "host": agent.hostname, "os": agent_os(agent), "mode": "media", "job": "media scan"}
 
 
 def finish_restore(job: RestoreJob, status: str, message: str) -> None:

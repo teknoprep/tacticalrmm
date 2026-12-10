@@ -118,6 +118,7 @@ class BackupPolicy(models.Model):
     LEGACY_BACKUP_TYPES = ("systemstate",)
     NOTIFY_MODES = [("none", "No email"), ("fail", "Failures only"), ("always", "Failures and successes")]
     OS_TARGETS = [("any", "Linux and Windows"), ("linux", "Linux only"), ("windows", "Windows only")]
+    MEDIA_MODES = [("none", "No removable or network media"), ("all", "All connected media (auto-detect)"), ("selected", "Only the selected media")]
 
     name = models.CharField(max_length=100)
     client = models.ForeignKey(
@@ -158,6 +159,9 @@ class BackupPolicy(models.Model):
     freeze_max_seconds = models.PositiveIntegerField(default=10)
     cow_percent = models.PositiveIntegerField(default=15)
     include_docker_config = models.BooleanField(default=False)   # also back up /docker, /etc/docker, compose dirs + an export
+    # removable / network media: off by default. all = whatever is connected at run time; selected = media_paths
+    include_media = models.CharField(max_length=8, choices=MEDIA_MODES, default="none")
+    media_paths = models.JSONField(default=list, blank=True)     # [{"kind","path","label","fs","size"}], see logic.clean_media_paths
     # when
     schedule = models.CharField(max_length=100, blank=True, default="")  # legacy cron text
     schedule_time = models.CharField(max_length=5, default="02:00")      # HH:MM, policy tz
@@ -198,6 +202,8 @@ class BackupPolicyHostOverride(models.Model):
     consistency = models.CharField(max_length=10, choices=BackupPolicy.CONSISTENCY, null=True, blank=True)
     db_hooks = models.JSONField(null=True, blank=True)
     include_docker_config = models.BooleanField(null=True, blank=True)
+    include_media = models.CharField(max_length=8, choices=BackupPolicy.MEDIA_MODES, null=True, blank=True)   # null = inherit
+    media_paths = models.JSONField(default=list, blank=True)   # used only when include_media is "selected"
     notify_mode = models.CharField(max_length=10, choices=BackupPolicy.NOTIFY_MODES, null=True, blank=True)
     modified_by = models.CharField(max_length=255, blank=True, default="")
     modified_time = models.DateTimeField(auto_now=True)
@@ -405,6 +411,42 @@ class BrowseRequest(models.Model):
 
     def __str__(self) -> str:
         return f"browse {self.op} {self.agent_id} {self.status}"
+
+
+class MediaScan(models.Model):
+    """One question put to an agent: which removable / network volumes are connected right now?
+
+    Same plumbing as BrowseRequest: queued here, dispatched to the agent as a runner in mode `media` with a one-time
+    token, the agent fetches its task and posts the answer back. No repository is involved (nothing to decrypt). The
+    newest finished scan of a host is the cache the web form shows, with its time.
+    results: [{"kind": "removable|network|fixed", "path", "label", "fs", "size", "free"}]
+    """
+
+    STATUSES = [
+        ("pending", "Pending"),
+        ("dispatched", "Dispatched"),
+        ("done", "Done"),
+        ("error", "Error"),
+        ("expired", "Expired"),
+    ]
+    MAX_ENTRIES = 200
+
+    host = models.ForeignKey("agents.Agent", on_delete=models.CASCADE, related_name="media_scans")
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    requested_by = models.CharField(max_length=255, blank=True, default="")
+    token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires = models.DateTimeField(null=True, blank=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    results = models.JSONField(default=list, blank=True)
+    error = models.TextField(blank=True, default="")
+    created = models.DateTimeField(auto_now_add=True)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created"]
+
+    def __str__(self) -> str:
+        return f"media scan {self.host_id} {self.status}"
 
 
 class RestoreJob(models.Model):
