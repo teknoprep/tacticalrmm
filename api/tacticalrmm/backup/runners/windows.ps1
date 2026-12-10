@@ -1121,12 +1121,15 @@ try {
     if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
 
     # ------------------------------------------------------------ retention + validation
-    $forget = @('forget', '--host', $J.host, '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,
+    $forget = @('forget', '--host', $J.host, '--tag', 'rmm-backup', '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,
         '--keep-monthly', [string]$J.keep_monthly)
     if ($J.prune) { $forget += '--prune' }
     Log ('retention: ' + ($forget -join ' '))
     R $forget | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     if ($script:LastExit -ne 0) { $status = 'warn'; $msg += '; retention failed'; Add-Warn 'retention (forget) failed' }
+    # extract snapshots (files copied out of an image for a restore) are not matched by the forget above (tag rmm-backup only);
+    # one that was not forgotten after its restore is removed here after 2 days
+    R @('forget', '--host', 'rmm-extract', '--tag', 'rmm-extract', '--keep-within', '2d') | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
 
     $check = @('check')
     if ($J.check_subset) { $check += "--read-data-subset=$($J.check_subset)" }

@@ -355,7 +355,7 @@ class BrowseRequest(models.Model):
     same repository expires it.
     """
 
-    OPS = [("snapshots", "Snapshots"), ("ls", "List a folder")]
+    OPS = [("snapshots", "Snapshots"), ("ls", "List a folder"), ("ils", "List a folder inside an image")]
     STATUSES = [
         ("pending", "Pending"),
         ("dispatched", "Dispatched"),
@@ -378,6 +378,10 @@ class BrowseRequest(models.Model):
     token_expires = models.DateTimeField(null=True, blank=True)
     result = models.JSONField(default=dict, blank=True)   # {"entries": [...]} | {"snapshots": [...]} | {"error": "..."}
     truncated = models.BooleanField(default=False)
+    # op 'ils': answered by the long-lived image session on the Proxmox host, not by the source agent
+    image_session = models.ForeignKey(
+        "ImageSession", null=True, blank=True, on_delete=models.SET_NULL, related_name="browse_requests",
+    )
     requested_by = models.CharField(max_length=255, blank=True, default="")
     created_time = models.DateTimeField(auto_now_add=True)
     dispatched_at = models.DateTimeField(null=True, blank=True)
@@ -398,8 +402,13 @@ class RestoreJob(models.Model):
     is a fresh directory (see logic.validate_restore). Written to the AuditLog when created.
     """
 
-    KINDS = [("files", "Files and folders"), ("image", "Disk image (as a file)")]
+    KINDS = [
+        ("files", "Files and folders"),
+        ("image", "Disk image (as a file)"),
+        ("imagefiles", "Files and folders from inside an image"),
+    ]
     STATUSES = [
+        ("extracting", "Copying files out of the image"),
         ("pending", "Pending"),
         ("dispatched", "Dispatched"),
         ("running", "Running"),
@@ -422,8 +431,15 @@ class RestoreJob(models.Model):
     host = models.CharField(max_length=255)
     snapshot_id = models.CharField(max_length=64)           # the full 64-hex id, never "latest"
     snapshot_time = models.DateTimeField(null=True, blank=True)
-    kind = models.CharField(max_length=10, choices=KINDS, default="files")
+    kind = models.CharField(max_length=12, choices=KINDS, default="files")
     paths = models.JSONField(default=list, blank=True)
+    # kind 'imagefiles': the files are copied out of the mounted image by the Proxmox host into an extract
+    # snapshot (tag rmm-extract); the target agent restores from that, then it is forgotten
+    image_session = models.ForeignKey(
+        "ImageSession", null=True, blank=True, on_delete=models.SET_NULL, related_name="restores",
+    )
+    extract_snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    extract_forgotten = models.BooleanField(default=False)
     target_path = models.TextField(blank=True, default="")  # empty + overwrite = the original location
     overwrite = models.BooleanField(default=False)
     status = models.CharField(max_length=10, choices=STATUSES, default="pending")
@@ -446,6 +462,55 @@ class RestoreJob(models.Model):
 
     def __str__(self) -> str:
         return f"restore {self.host} {self.status} {self.created_time:%Y-%m-%d %H:%M}"
+
+
+class ImageSession(models.Model):
+    """A disk image of a snapshot, dumped to scratch space and mounted READ-ONLY on a Proxmox validation host
+    so single files can be browsed and restored. The runner (runners/proxmox-imount.sh) runs on the host
+    (agent or direct SSH transport), never in Django; this row is its state and its token holder.
+    It ends after IDLE_MINUTES without use or HARD_CAP_HOURS in total, whichever is first."""
+
+    STATUSES = [
+        ("pending", "Pending"),
+        ("dispatched", "Dispatched"),
+        ("mounting", "Dumping and mounting"),
+        ("ready", "Ready"),
+        ("expired", "Expired"),
+        ("error", "Error"),
+        ("cancelled", "Cancelled"),
+    ]
+    ACTIVE = ("pending", "dispatched", "mounting", "ready")
+    IDLE_MINUTES = 30
+    HARD_CAP_HOURS = 4
+
+    backend = models.ForeignKey(
+        StorageBackend, null=True, blank=True, on_delete=models.SET_NULL, related_name="image_sessions",
+    )
+    source_agent_id = models.CharField(max_length=255)
+    snapshot_id = models.CharField(max_length=64)
+    image_path = models.TextField()
+    exec_host = models.ForeignKey(
+        "ValidationHost", null=True, blank=True, on_delete=models.SET_NULL, related_name="image_sessions",
+    )
+    status = models.CharField(max_length=12, choices=STATUSES, default="pending")
+    scratch_bytes = models.BigIntegerField(default=0)
+    mount_point = models.CharField(max_length=255, blank=True, default="")
+    parts = models.JSONField(default=list, blank=True)   # [{"name": "p1", "fstype": "ntfs", "size": n, "browsable": bool, "note": ""}]
+    error = models.TextField(blank=True, default="")
+    token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires = models.DateTimeField(null=True, blank=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    cancel_requested = models.BooleanField(default=False)
+    local_pid = models.IntegerField(null=True, blank=True)   # direct transport: the local ssh child
+    requested_by = models.CharField(max_length=255, blank=True, default="")
+    created_time = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_time"]
+
+    def __str__(self) -> str:
+        return f"image session {self.snapshot_id[:8]} {self.image_path} {self.status}"
 
 
 # --------------------------------------------------------------------------- restore validation

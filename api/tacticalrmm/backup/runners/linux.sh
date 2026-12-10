@@ -1387,10 +1387,13 @@ if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then
 fi
 
 # ---------------------------------------------------------------- retention + validation
-FORGET=(forget --host "$J_HOST" --keep-daily "$J_KEEP_DAILY" --keep-weekly "$J_KEEP_WEEKLY" --keep-monthly "$J_KEEP_MONTHLY")
+FORGET=(forget --host "$J_HOST" --tag rmm-backup --keep-daily "$J_KEEP_DAILY" --keep-weekly "$J_KEEP_WEEKLY" --keep-monthly "$J_KEEP_MONTHLY")
 [ "$J_PRUNE" = 1 ] && FORGET+=(--prune)
 log "retention: ${FORGET[*]}"
 if ! r "${FORGET[@]}" >>"$LOG" 2>&1; then STATUS=warn; MSG="$MSG; retention failed"; warn_add "retention (forget) failed"; fi
+# extract snapshots (files copied out of an image for a restore, host rmm-extract) are never touched by the forget above
+# (it only matches --tag rmm-backup); one that was not forgotten after its restore is removed here after 2 days
+r forget --host rmm-extract --tag rmm-extract --keep-within 2d >>"$LOG" 2>&1 || true
 
 CHECK=(check)
 [ -n "$J_CHECK_SUBSET" ] && CHECK+=("--read-data-subset=$J_CHECK_SUBSET")

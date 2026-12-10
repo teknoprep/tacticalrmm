@@ -17,7 +17,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import ai_validation, livelog, logic, notify, report, validation
+from . import ai_validation, imagebrowse, livelog, logic, notify, report, validation
 from .models import (
     AiValidationTemplate,
     BackupNotify,
@@ -26,6 +26,7 @@ from .models import (
     BackupRepoKey,
     BackupRun,
     BrowseRequest,
+    ImageSession,
     IsolationRule,
     RestoreJob,
     StorageBackend,
@@ -965,9 +966,10 @@ def _clean_browse_path(value) -> str:
 def _browse_payload(br: BrowseRequest, request) -> dict:
     offset = max(0, _qint(request, "offset", 0))
     limit = max(1, min(_qint(request, "limit", 500), 1000))
-    key = "entries" if br.op == "ls" else "snapshots"
+    key = "entries" if br.op in ("ls", "ils") else "snapshots"
     rows = (br.result or {}).get(key, [])
     return {
+        "image_session": br.image_session_id,
         "id": br.id,
         "status": br.status,
         "op": br.op,
@@ -1000,8 +1002,8 @@ class BrowseStorage(APIView):
         op = request.data.get("op")
         if not isinstance(agent_id, str) or not agent_id:
             raise ValidationError({"agent_id": "is required"})
-        if op not in ("snapshots", "ls"):
-            raise ValidationError({"op": "must be snapshots or ls"})
+        if op not in ("snapshots", "ls", "ils"):
+            raise ValidationError({"op": "must be snapshots, ls or ils"})
         agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
         if not _has_perm_on_agent(request.user, agent.agent_id):
             return Response({"detail": "No access to this agent."}, status=403)
@@ -1015,6 +1017,8 @@ class BrowseStorage(APIView):
             path = _clean_browse_path(request.data.get("path"))
         if logic.existing_repo_key(backend, agent.agent_id) is None:
             return Response({"detail": "This host has no repository on this location."}, status=404)
+        if op == "ils":
+            return self._ils(request, backend, agent)
         cached = logic.find_cached_browse(backend.id, agent.agent_id, op, snapshot_id, path)
         if cached is not None:
             return Response(_browse_payload(cached, request), status=200)
@@ -1041,6 +1045,60 @@ class BrowseStorage(APIView):
             logic.finish_browse(br, "expired", "agent offline")
             return Response({"detail": "The agent is offline; browsing needs it online."}, status=409)
         return Response({"id": br.id, "status": br.status}, status=202)
+
+
+    def _ils(self, request, backend, agent):
+        """op 'ils' {snapshot_id, image_path, path}: one folder level INSIDE a disk image. Answered by the image
+        session on a Proxmox host (never by the source agent, never by Django). Starts the session when there is none."""
+        d = request.data
+        snapshot_id = d.get("snapshot_id")
+        if not isinstance(snapshot_id, str) or not logic.HEX64.match(snapshot_id):
+            raise ValidationError({"snapshot_id": "must be the full 64-character snapshot id"})
+        image_path = _clean_browse_path(d.get("image_path"))
+        if image_path == "/":
+            raise ValidationError({"image_path": "is required"})
+        try:
+            inner = imagebrowse.clean_inner_path(d.get("path"))
+            snaps = logic.find_cached_browse(backend.id, agent.agent_id, "snapshots")
+            listed = []
+            for br in BrowseRequest.objects.filter(
+                backend=backend, agent_id=agent.agent_id, op="ls", snapshot_id=snapshot_id, status="done",
+                finished_at__gt=timezone.now() - timedelta(days=BrowseRequest.CACHE_DAYS),
+            ).only("result"):
+                listed.extend((br.result or {}).get("entries", []))
+            imagebrowse.validate_image_request(snaps.result if snaps else None, listed, snapshot_id, image_path)
+        except imagebrowse.ImageBrowseError as e:
+            return Response({"detail": str(e)}, status=400)
+        cached = imagebrowse.find_cached_ils(backend.id, agent.agent_id, snapshot_id, image_path, inner)
+        if cached is not None:
+            return Response(_browse_payload(cached, request), status=200)
+        session = imagebrowse.find_active_session(backend.id, agent.agent_id, snapshot_id, image_path)
+        if session is None:
+            host = imagebrowse.pick_host(d.get("host") if isinstance(d.get("host"), int) else None)
+            if host is None:
+                return Response(
+                    {"detail": "No Proxmox host is available to open the image (its agent is offline, or no host is "
+                               "configured under restore validation)."}, status=409)
+            session = imagebrowse.new_session(
+                backend=backend, source_agent_id=agent.agent_id, snapshot_id=snapshot_id, image_path=image_path,
+                host=host, user=request.user.username,
+            )
+            imagebrowse.dispatch_session(session)
+            session.refresh_from_db()
+            if session.status == "error":
+                return Response({"detail": session.error or "could not start the image session"}, status=400)
+        imagebrowse.touch(session)
+        br = BrowseRequest.objects.filter(
+            image_session=session, op="ils", path=inner, status__in=["pending", "dispatched"]
+        ).first()
+        if br is None:
+            br = BrowseRequest.objects.create(
+                backend=backend, agent_id=agent.agent_id, op="ils", snapshot_id=snapshot_id, path=inner,
+                image_session=session, requested_by=request.user.username,
+            )
+        return Response(
+            {"id": br.id, "status": br.status, "image_session": _session_payload(session)}, status=202
+        )
 
 
 class GetBrowseHosts(APIView):
@@ -1111,10 +1169,237 @@ class GetBrowse(APIView):
         return Response(_browse_payload(_scoped_browse(request, pk), request))
 
 
+# --------------------------------------------------------------------------- image sessions (browse inside an image)
+
+def _session_payload(s: ImageSession) -> dict:
+    return {
+        "id": s.id,
+        "status": s.status,
+        "snapshot_id": s.snapshot_id,
+        "image_path": s.image_path,
+        "host": s.exec_host.name if s.exec_host else "",
+        "parts": s.parts or [],
+        "error": s.error if s.status in ("error", "cancelled", "expired") else "",
+        "scratch_bytes": s.scratch_bytes,
+        "seconds_left": imagebrowse.seconds_left(s),
+        "expires_at": s.expires_at,
+        "last_used_at": s.last_used_at,
+        "created_time": s.created_time,
+        "idle_minutes": ImageSession.IDLE_MINUTES,
+        "hard_cap_hours": ImageSession.HARD_CAP_HOURS,
+        "ntfs_note": imagebrowse.NTFS_NOTE,
+    }
+
+
+def _scoped_session(request, pk):
+    s = get_object_or_404(ImageSession.objects.select_related("backend", "exec_host"), pk=pk)
+    if not _scoped_agents(request).filter(agent_id=s.source_agent_id).exists():
+        raise Http404
+    if s.backend_id and not _scoped_backends(request).filter(pk=s.backend_id).exists():
+        raise Http404
+    return s
+
+
+class GetImageSession(APIView):
+    """GET image-sessions/<id>/ — state of a session: dumping / mounting / ready (time left) / ended."""
+
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def get(self, request, pk):
+        s = _scoped_session(request, pk)
+        imagebrowse.end_reason(s)   # applies the idle / hard-cap rules even when the scheduler is slow
+        s.refresh_from_db()
+        return Response(_session_payload(s))
+
+
+class ImageSessionKeepAlive(APIView):
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def post(self, request, pk):
+        s = _scoped_session(request, pk)
+        if s.status in ImageSession.ACTIVE and not imagebrowse.end_reason(s):
+            imagebrowse.touch(s)
+        s.refresh_from_db()
+        return Response(_session_payload(s))
+
+
+class CancelImageSession(APIView):
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def post(self, request, pk):
+        s = _scoped_session(request, pk)
+        if not imagebrowse.cancel_session(s):
+            return Response({"detail": f"This session is already {s.status}."}, status=409)
+        s.refresh_from_db()
+        return Response(_session_payload(s), status=202)
+
+
+def _image_session_for_token(request):
+    token = _token(request)
+    if not token:
+        return None
+    return (
+        ImageSession.objects.select_related("backend", "exec_host")
+        .filter(token=token, token_expires__gt=timezone.now())
+        .first()
+    )
+
+
+class AgentImageJob(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        s = _image_session_for_token(request)
+        if s is None or s.status not in ImageSession.ACTIVE:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        doc = imagebrowse.job_doc(s)
+        if doc is None:
+            imagebrowse.finish_session(s, "error", "host, location or repository no longer exists")
+            return Response({"detail": "gone"}, status=410)
+        if request.query_params.get("as") == "env":
+            return HttpResponse(_env_doc(doc), content_type="text/plain")
+        return Response(doc)
+
+
+class AgentImageCancel(APIView):
+    """The runner's cancel poller (runs during the dump too): {"cancel": true} = clean up and exit."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        s = _image_session_for_token(request)
+        if s is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        return Response({"cancel": bool(imagebrowse.end_reason(s))})
+
+
+class AgentImagePoll(APIView):
+    """The serving loop: end?, folder requests, extract requests, extract snapshots to forget."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        s = _image_session_for_token(request)
+        if s is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        return Response(imagebrowse.poll_doc(s))
+
+
+class AgentImageReport(APIView):
+    """phase: status | ready | listing | extract | forgot | done. The runner reports observations only."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @staticmethod
+    def _bytes(v):
+        return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**62 else None
+
+    def post(self, request):
+        s = _image_session_for_token(request)
+        if s is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        d = request.data if isinstance(request.data, dict) else {}
+        phase = d.get("phase")
+        if phase == "done":
+            return self._done(s, d)
+        if s.status not in ImageSession.ACTIVE:
+            return Response({"detail": "this session is closed"}, status=403)
+        if phase == "status":
+            if s.status in ("pending", "dispatched", "mounting"):
+                s.status = "mounting"
+            b = self._bytes(d.get("scratch_bytes"))
+            if b is not None:
+                s.scratch_bytes = b
+            s.save(update_fields=["status", "scratch_bytes"])
+            return Response("ok")
+        if phase == "ready":
+            s.parts = imagebrowse.clean_parts(d.get("parts"))
+            b = self._bytes(d.get("scratch_bytes"))
+            if b is not None:
+                s.scratch_bytes = b
+            s.mount_point = str(d.get("mount_point") or "")[:255]
+            if d.get("ok") is True:
+                s.status = "ready"
+                s.save(update_fields=["status", "parts", "scratch_bytes", "mount_point"])
+                imagebrowse.touch(s)
+            else:
+                s.save(update_fields=["parts", "scratch_bytes", "mount_point"])
+            return Response("ok")
+        if phase == "listing":
+            br = BrowseRequest.objects.filter(pk=d.get("id") if isinstance(d.get("id"), int) else 0,
+                                              image_session=s, status="dispatched").first()
+            if br is None:
+                return Response({"detail": "unknown request"}, status=404)
+            if d.get("ok") is True:
+                result, truncated = logic.clean_listing("ls", d.get("entries"), skip_path="")
+                logic.finish_browse(br, "done", result=result, truncated=truncated)
+            else:
+                logic.finish_browse(br, "error", imagebrowse.scrub(str(d.get("error") or "listing failed")[:500], s))
+            imagebrowse.touch(s)
+            return Response("ok")
+        if phase in ("extract", "forgot"):
+            job = RestoreJob.objects.select_related("backend").filter(
+                pk=d.get("restore_id") if isinstance(d.get("restore_id"), int) else 0, image_session=s,
+                kind="imagefiles",
+            ).first()
+            if job is None:
+                return Response({"detail": "unknown restore"}, status=404)
+            if phase == "forgot":
+                job.extract_forgotten = True
+                job.save(update_fields=["extract_forgotten"])
+                return Response("ok")
+            return self._extract(s, job, d)
+        return Response({"detail": "unknown phase"}, status=400)
+
+    @staticmethod
+    def _extract(s, job, d):
+        if d.get("ok") is not True:
+            if job.status == "extracting":
+                logic.finish_restore(job, "error", "copying the files out of the image failed: "
+                                     + imagebrowse.scrub(str(d.get("error") or "")[:500], s))
+            return Response("ok")
+        sid = d.get("snapshot_id")
+        if not isinstance(sid, str) or not logic.HEX64.match(sid):
+            return Response({"detail": "bad snapshot id"}, status=400)
+        job.extract_snapshot_id = sid
+        if job.status != "extracting":   # cancelled meanwhile: only record it so it is forgotten
+            job.save(update_fields=["extract_snapshot_id"])
+            return Response("ok")
+        job.status = "pending"
+        job.message = "files copied out of the image; waiting for the target agent"
+        job.save(update_fields=["extract_snapshot_id", "status", "message"])
+        agent = Agent.objects.select_related("site", "site__client").filter(agent_id=job.agent_id).first()
+        if agent is not None:
+            logic.dispatch_read(job, agent)   # offline: the scheduler sends it when the agent is back
+        return Response("ok")
+
+    @staticmethod
+    def _done(s, d):
+        status = d.get("status")
+        message = imagebrowse.scrub(str(d.get("message") or "")[:1500], s)
+        if s.status in ImageSession.ACTIVE:
+            if status == "error":
+                tail = imagebrowse.scrub(str(d.get("log") or "")[-3000:], s)
+                imagebrowse.finish_session(s, "error", f"{message}\n{tail}".strip())
+            elif status == "cancelled":
+                imagebrowse.finish_session(s, "cancelled", message or "cancelled")
+            else:
+                imagebrowse.finish_session(s, "expired", message or "session ended")
+        elif s.status == "error" and not s.error:
+            s.error = message
+        s.token = None
+        s.save(update_fields=["token", "error"])
+        return Response("ok")
+
+
 # --------------------------------------------------------------------------- restores
 
 def _scoped_restores(request):
-    qs = RestoreJob.objects.select_related("client", "site", "backend").filter(
+    qs = RestoreJob.objects.select_related("client", "site", "backend", "image_session").filter(
         client__in=_allowed_clients(request)
     )
     qs = _scope_filter(qs, request)
@@ -1138,6 +1423,39 @@ class GetAddRestores(APIView):
         limit = max(1, min(_qint(request, "limit", 200), 1000))
         return Response(RestoreJobSerializer(_scoped_restores(request)[:limit], many=True).data)
 
+    def _post_imagefiles(self, request, backend, agent):
+        d = request.data
+        try:
+            sid = int(d.get("image_session"))
+        except (TypeError, ValueError):
+            raise ValidationError({"image_session": "must be an image session id"})
+        session = _scoped_session(request, sid)
+        source = Agent.objects.select_related("site").filter(agent_id=session.source_agent_id).first()
+        if source is None or source.site.client_id != agent.site.client_id:
+            return Response({"detail": "Files can only be restored to a host of the same client as the image."}, status=400)
+        if backend.provider == "nfs" and logic.agent_os(agent) == "windows":
+            return Response({"detail": "NFS locations are Linux-only."}, status=400)
+        listed = imagebrowse.cached_listed_inner_paths(
+            session, backend.id, session.source_agent_id, session.snapshot_id, session.image_path
+        )
+        try:
+            clean = imagebrowse.validate_imagefiles_restore(
+                session=session, backend=backend, image_path=d.get("image_path"), paths=d.get("paths"),
+                target_path=d.get("target_path"), overwrite=d.get("overwrite", False), hostname=agent.hostname,
+                os_=logic.agent_os(agent), listed_paths=listed,
+            )
+        except logic.RestoreValidationError as e:
+            return Response({"detail": str(e)}, status=400)
+        with transaction.atomic():
+            job = logic.new_restore(
+                backend=backend, agent=agent, snapshot_id=session.snapshot_id,
+                snapshot_time=logic.cached_snapshot_time(backend.id, session.source_agent_id, session.snapshot_id),
+                user=request.user.username, image_session=session, **clean,
+            )
+            logic.audit_restore(job, request.user.username)
+        imagebrowse.touch(session)
+        return Response(RestoreJobSerializer(job).data, status=201)
+
     def post(self, request):
         d = request.data
         try:
@@ -1153,6 +1471,8 @@ class GetAddRestores(APIView):
             return Response({"detail": "No access to this agent."}, status=403)
         if backend.client_id and backend.client_id != agent.site.client_id:
             return Response({"detail": "This location belongs to another client."}, status=400)
+        if d.get("kind") == "imagefiles":
+            return self._post_imagefiles(request, backend, agent)
         if logic.existing_repo_key(backend, agent.agent_id) is None:
             return Response({"detail": "This host has no repository on this location."}, status=404)
         snapshot_id = d.get("snapshot_id")
@@ -1220,7 +1540,7 @@ class CancelRestore(APIView):
         job = get_object_or_404(_scoped_restores(request), pk=pk)
         if job.status in ("ok", "warn", "error", "cancelled"):
             return Response({"detail": f"This restore is already {job.status}."}, status=409)
-        if job.status == "pending":
+        if job.status in ("pending", "extracting"):
             logic.finish_restore(job, "cancelled", "cancelled by an operator before it started")
             code = 200
         else:

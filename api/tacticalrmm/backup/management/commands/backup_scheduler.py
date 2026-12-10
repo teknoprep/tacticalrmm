@@ -26,11 +26,12 @@ from django.utils import timezone
 
 from agents.models import Agent
 from tacticalrmm.constants import AGENT_STATUS_ONLINE
-from backup import ai_validation, logic, notify, validation
+from backup import ai_validation, imagebrowse, logic, notify, validation
 from backup.models import (
     BackupPolicy,
     BackupRun,
     BrowseRequest,
+    ImageSession,
     RestoreJob,
     ValidationHost,
     ValidationRun,
@@ -53,6 +54,7 @@ class Command(BaseCommand):
         self.dry = opts["dry_run"]
         # this process owns the worker threads of direct (SSH) validation runs; --once/--dry-run never start any
         validation.DIRECT_WORKERS = not (opts["once"] or self.dry)
+        imagebrowse.DIRECT_WORKERS = validation.DIRECT_WORKERS   # same owner for direct image sessions
         self.log(
             f"backup scheduler started (tick {TICK}s, dry-run={self.dry}, "
             f"allowlist={'on' if logic.agent_allowlist() else 'off'}, mail-dry-run={notify.dry_run()})"
@@ -82,6 +84,10 @@ class Command(BaseCommand):
             self.validation_tick(now)
         except Exception as e:  # validation must never stop backups
             self.stderr.write(f"validation failed: {e!r}")
+        try:
+            self.image_tick(now)
+        except Exception as e:  # image browsing must never stop backups
+            self.stderr.write(f"image sessions failed: {e!r}")
         try:
             notify.tick(now, log=self.log, dry=self.dry)
         except Exception as e:  # mail trouble must never stop backups
@@ -161,7 +167,11 @@ class Command(BaseCommand):
     def dispatch_reads(self, now):
         """Pending browse requests and restores go out the way runs do, as soon as the agent is online."""
         for model, fin in ((BrowseRequest, logic.finish_browse), (RestoreJob, logic.finish_restore)):
-            for obj in model.objects.select_related("backend").filter(status="pending"):
+            # op 'ils' is answered by an image session on a Proxmox host, never by the source agent
+            qs = model.objects.select_related("backend").filter(status="pending")
+            if model is BrowseRequest:
+                qs = qs.exclude(op="ils")
+            for obj in qs:
                 agent = Agent.objects.select_related("site", "site__client").filter(agent_id=obj.agent_id).first()
                 if agent is None:
                     fin(obj, "error", "agent no longer exists")
@@ -177,11 +187,11 @@ class Command(BaseCommand):
         if self.dry:
             return
         # browse: an unanswered request is dropped after 10 minutes (the UI asks again)
-        for br in BrowseRequest.objects.filter(
+        for br in BrowseRequest.objects.exclude(op="ils").filter(
             status="pending", created_time__lt=now - timedelta(minutes=logic.PENDING_BROWSE_MINUTES)
         ):
             logic.finish_browse(br, "expired", "agent did not come online in time")
-        for br in BrowseRequest.objects.filter(status="dispatched", dispatched_at__lt=now - timedelta(minutes=15)):
+        for br in BrowseRequest.objects.exclude(op="ils").filter(status="dispatched", dispatched_at__lt=now - timedelta(minutes=15)):
             logic.finish_browse(br, "error", "the agent did not answer (runner never reported)")
         # restore: a pending restore waits up to 24 h for its agent, then errors
         for job in RestoreJob.objects.filter(
@@ -216,6 +226,31 @@ class Command(BaseCommand):
             limit = timedelta(minutes=minutes) + NO_REPORT_GRACE
             if run.started_at and now - run.started_at > limit:
                 logic.finish(run, "error", "no result reported before the job timeout")
+
+    # 3a -----------------------------------------------------------------
+    def image_tick(self, now):
+        """Image browse sessions: start pending ones, end idle / over-cap / never-started ones. The runner on the
+        Proxmox host cleans up (unmount, detach, delete the temp image) when it learns the session is closed."""
+        if self.dry:
+            return
+        for s in ImageSession.objects.select_related("backend", "exec_host").filter(status="pending"):
+            if imagebrowse.dispatch_session(s):
+                self.log(f"dispatched image session {s.id}")
+        for s in ImageSession.objects.filter(status__in=ImageSession.ACTIVE):
+            why = imagebrowse.is_expired(s, now)
+            if why:
+                imagebrowse.finish_session(s, "expired", why)
+            elif s.status in ("pending", "dispatched") and now - s.created_time > timedelta(minutes=imagebrowse.NOT_STARTED_MINUTES):
+                imagebrowse.finish_session(s, "error", "the runner never started (host offline, or it cannot reach the API)")
+        # a request that waited on a session that is gone
+        for br in BrowseRequest.objects.filter(op="ils", status__in=["pending", "dispatched"]).select_related("image_session"):
+            if br.image_session is None or br.image_session.status not in ImageSession.ACTIVE:
+                logic.finish_browse(br, "error", "the image session ended")
+        if imagebrowse.DIRECT_WORKERS:
+            for s in ImageSession.objects.filter(status__in=ImageSession.ACTIVE, exec_host__mode="direct").exclude(status="pending"):
+                if s.id not in imagebrowse.LIVE_SESSIONS:
+                    imagebrowse.finish_session(s, "error", "the backend restarted while this SSH session was active; "
+                                                         "the script on the Proxmox host ends itself and cleans up")
 
     # 3b -----------------------------------------------------------------
     def validation_tick(self, now):

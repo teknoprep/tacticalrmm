@@ -364,6 +364,7 @@ class RestoreJobSerializer(serializers.ModelSerializer):
     client_name = serializers.SerializerMethodField()
     site_name = serializers.SerializerMethodField()
     backend_name = serializers.SerializerMethodField()
+    image_path = serializers.SerializerMethodField()
 
     class Meta:
         model = RestoreJob
@@ -371,8 +372,12 @@ class RestoreJobSerializer(serializers.ModelSerializer):
             "id", "host", "agent_id", "client", "client_name", "site", "site_name", "backend", "backend_name",
             "snapshot_id", "snapshot_time", "kind", "paths", "target_path", "overwrite", "status",
             "cancel_requested", "requested_by", "created_time", "dispatched_at", "started_at", "finished_at",
-            "files_restored", "bytes_restored", "message",
+            "files_restored", "bytes_restored", "message", "image_session", "image_path", "extract_snapshot_id",
+            "extract_forgotten",
         ]
+
+    def get_image_path(self, obj):
+        return obj.image_session.image_path if obj.image_session_id else ""
 
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None

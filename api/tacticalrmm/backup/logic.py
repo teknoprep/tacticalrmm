@@ -47,6 +47,8 @@ RUNNERS = {
     "windows": ("RMM Backup runner (Windows)", "powershell", "windows.ps1"),
     # restore validation: runs as root on a Proxmox host (a Linux agent), see validation.py
     "proxmox": ("RMM Validation runner (Proxmox)", "shell", "proxmox-validate.sh"),
+    # browse inside a disk image of a snapshot: runs as root on a Proxmox host, see imagebrowse.py
+    "proxmox-image": ("RMM Image browse runner (Proxmox)", "shell", "proxmox-imount.sh"),
 }
 TOKEN_TTL_HOURS = 30
 PENDING_GIVE_UP_HOURS = 20  # an agent offline this long after its slot = the night is missed
@@ -332,13 +334,22 @@ def existing_repo_key(backend: StorageBackend, agent_id: str) -> BackupRepoKey |
     return BackupRepoKey.objects.filter(backend=backend, agent_id=agent_id).first()
 
 
+def repo_agent_id(obj, agent: "Agent") -> str | None:
+    """Whose repository a browse/restore runner opens. Normally the agent's own; a restore of files from inside an
+    image restores on the TARGET agent from the extract snapshot, which lives in the SOURCE host's repository."""
+    if isinstance(obj, RestoreJob) and obj.kind == "imagefiles":
+        return obj.image_session.source_agent_id if obj.image_session_id else None
+    return agent.agent_id
+
+
 def read_document(obj, agent: "Agent") -> dict | None:
     """The document for a list or restore runner (a BrowseRequest or a RestoreJob).
 
     Only repository access plus the read-only task. No job paths, no retention, no hooks.
     """
     dest = obj.backend
-    key = existing_repo_key(dest, agent.agent_id) if dest else None
+    owner = repo_agent_id(obj, agent)
+    key = existing_repo_key(dest, owner) if dest and owner else None
     if key is None:
         return None
     doc = {
@@ -354,6 +365,24 @@ def read_document(obj, agent: "Agent") -> dict | None:
     }
     if isinstance(obj, BrowseRequest):
         doc.update({"mode": "list", "job": f"browse {obj.op}", "op": obj.op, "path": obj.path})
+    elif obj.kind == "imagefiles":
+        # the ordinary files restore, from the extract snapshot (paths below the host's staging folder)
+        from . import imagebrowse
+
+        host = obj.image_session.exec_host if obj.image_session_id else None
+        if host is None or not obj.extract_snapshot_id:
+            return None
+        doc.update(
+            {
+                "snapshot_id": obj.extract_snapshot_id,
+                "mode": "restore",
+                "job": "restore files from an image",
+                "kind": "files",
+                "paths": imagebrowse.extract_snapshot_paths(host, obj),
+                "target_path": obj.target_path,
+                "overwrite": False,
+            }
+        )
     else:
         doc.update(
             {
@@ -398,7 +427,7 @@ def runner_script(os_: str):
         script = Script.objects.create(
             name=name, shell=shell, script_body=body, hidden=True,
             category="Backup", description="Dispatched by the backup module. Do not edit here.",
-            supported_platforms=["linux" if os_ == "proxmox" else os_], default_timeout=21600,
+            supported_platforms=["linux" if os_.startswith("proxmox") else os_], default_timeout=21600,
         )
     elif script.script_body != body or script.shell != shell:
         script.script_body, script.shell = body, shell
@@ -703,7 +732,8 @@ def dispatch_read(obj, agent: "Agent") -> bool:
     if not obj.backend or not obj.backend.enabled:
         fin(obj, "error", "location was deleted or disabled before dispatch")
         return False
-    if existing_repo_key(obj.backend, agent.agent_id) is None:
+    owner = repo_agent_id(obj, agent)
+    if owner is None or existing_repo_key(obj.backend, owner) is None:
         fin(obj, "error", "no repository for this host on this location")
         return False
     os_ = agent_os(agent)
@@ -755,7 +785,7 @@ def finish_restore(job: RestoreJob, status: str, message: str) -> None:
     job.save(update_fields=["status", "message", "finished_at", "token"])
 
 
-def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None) -> RestoreJob:
+def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None, image_session=None) -> RestoreJob:
     job = RestoreJob.objects.create(
         backend=backend,
         client=agent.site.client,
@@ -769,6 +799,9 @@ def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwr
         target_path=target_path,
         overwrite=overwrite,
         requested_by=user,
+        image_session=image_session,
+        # the files are first copied out of the image by the Proxmox host; the target agent starts afterwards
+        status="extracting" if kind == "imagefiles" else "pending",
     )
     if not job.target_path and not job.overwrite:
         job.target_path = default_target(agent_os(agent), job.id, kind)
