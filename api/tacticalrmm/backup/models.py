@@ -140,7 +140,10 @@ class BackupPolicy(models.Model):
     target_mode = models.CharField(max_length=10, choices=TARGET_MODES, default="servers")
     target_agents = models.JSONField(default=list, blank=True)    # agent_id strings, always included
     exclude_agents = models.JSONField(default=list, blank=True)   # agent_id strings, never included
-    timeout_minutes = models.PositiveIntegerField(default=360)
+    timeout_minutes = models.PositiveIntegerField(
+        null=True, blank=True, default=360,
+        help_text="Per-run wall-clock limit in minutes, including the wait for the host's lock. Blank or 0 means no limit.",
+    )
     # consistency / image
     consistency = models.CharField(max_length=10, choices=CONSISTENCY, default="none")
     # image_mode is superseded by backuptype (migration 0009 copies it over); nothing reads it any more

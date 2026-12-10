@@ -232,7 +232,14 @@ class Command(BaseCommand):
         for run in BackupRun.objects.select_related("policy").filter(status="dispatched", dispatched_at__lt=now - NOT_STARTED):
             logic.finish(run, "error", "runner never started (agent did not run the script, or cannot reach the API)")
         for run in BackupRun.objects.select_related("policy").filter(status="running"):
-            minutes = (run.policy.timeout_minutes if run.policy else 360) + logic.LOCK_WAIT_MINUTES
+            base = logic.run_timeout_minutes(run.policy)
+            if base is None:
+                # no limit: only reaped when its agent has gone offline
+                agent = Agent.objects.filter(agent_id=run.agent_id).first()
+                if run.started_at and now - run.started_at > NO_REPORT_GRACE and (agent is None or agent.status != AGENT_STATUS_ONLINE):
+                    logic.finish(run, "error", "no timeout is set for this job, but the agent went offline and reported no result")
+                continue
+            minutes = base + logic.LOCK_WAIT_MINUTES
             limit = timedelta(minutes=minutes) + NO_REPORT_GRACE
             if run.started_at and now - run.started_at > limit:
                 logic.finish(run, "error", "no result reported before the job timeout")

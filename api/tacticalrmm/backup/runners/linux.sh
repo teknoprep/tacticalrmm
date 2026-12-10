@@ -893,7 +893,7 @@ elif [ -n "${RMM_BACKUP_IMAGE_MODE:-}" ] && [ -z "${RMM_BACKUP_BACKUPTYPE:-}" ];
 fi
 case $BACKUPTYPE in
   files) IMAGE_MODE=off ;; image) IMAGE_MODE=image ;; both) IMAGE_MODE=both ;;
-  systemstate) fail "backup type 'System state' is Windows-only; this host runs Linux. Set the host's backup type to Files (Hosts > Customize)" ;;
+  systemstate) log "note: backup type 'System state' is Windows-only; this Linux host runs a normal Files backup instead"; BACKUPTYPE=files; IMAGE_MODE=off ;;
   *) fail "backup type must be files, image or both (got '$BACKUPTYPE')" ;;
 esac
 case $ALL_DRIVES in 1|true|yes|on) ALL_DRIVES=1 ;; *) ALL_DRIVES=0 ;; esac

@@ -265,14 +265,12 @@ class BackupPolicySerializer(serializers.ModelSerializer):
                 {"backuptype": "Image backups need a snapshot: set consistency to crash or app."}
             )
         os_target = data.get("os_target", getattr(inst, "os_target", "any"))
-        if (backuptype == "systemstate" or systemstate) and os_target != "windows":
-            raise serializers.ValidationError(
-                {"backuptype": "System state is Windows-only: set the job to Windows only."}
-            )
+        # system state on a non-Windows target is allowed: those hosts fall back to Files (runner + effective_settings)
         lp = data.get("paths", getattr(inst, "paths", []))
         wp = data.get("windows_paths", getattr(inst, "windows_paths", []))
         needs_paths = not all_drives and backuptype != "systemstate"
-        if needs_paths and os_target in ("any", "linux") and not lp:
+        # system state falls back to Files on Linux hosts, so Linux paths are still needed
+        if not all_drives and os_target in ("any", "linux") and not lp:
             raise serializers.ValidationError({"paths": "Add at least one Linux path (or choose all drives, or set the job to Windows only)."})
         if needs_paths and os_target in ("any", "windows") and not wp:
             raise serializers.ValidationError({"windows_paths": "Add at least one Windows path (or choose all drives, or set the job to Linux only)."})

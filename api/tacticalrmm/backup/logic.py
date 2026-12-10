@@ -16,6 +16,7 @@ scope — there is no per-host copy of a job that can drift from it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -67,7 +68,22 @@ def runner_text(filename: str, _depth: int = 0) -> str:
 TOKEN_TTL_HOURS = 30
 PENDING_GIVE_UP_HOURS = 20  # an agent offline this long after its slot = the night is missed
 # the runners wait up to this long for another backup on the same host (runners/*: 7200 s)
+logger = logging.getLogger(__name__)
 LOCK_WAIT_MINUTES = 120
+# The agent's runscript treats timeout as whole seconds and 0/absent as "expire at once" (the Go agent is not in this
+# repo; Agent.run_script always sends the field), so "no limit" is sent as this ceiling instead: 30 days.
+NO_LIMIT_AGENT_SECONDS = 30 * 24 * 3600
+
+
+def run_timeout_minutes(policy) -> int | None:
+    """The per-run limit in minutes (without lock wait), or None when the job has no limit (null or 0)."""
+    m = getattr(policy, "timeout_minutes", None) if policy is not None else 360
+    return int(m) if m else None
+
+
+def agent_timeout_seconds(policy) -> int:
+    m = run_timeout_minutes(policy)
+    return NO_LIMIT_AGENT_SECONDS if m is None else (m + LOCK_WAIT_MINUTES) * 60
 
 
 # --------------------------------------------------------------------------- safety
@@ -229,8 +245,6 @@ def policy_settings(job: BackupPolicy, os_: str) -> dict:
 def validate_effective(eff: dict, job: BackupPolicy, os_: str) -> None:
     """Server-side rules for the merged result (the serializer applies the same ones to the job itself)."""
     bt = eff["backuptype"]
-    if bt == "systemstate" and os_ != "windows":
-        raise EffectiveSettingsError("System state backups are Windows-only; this host is not a Windows host.")
     if bt in ("image", "both") and eff["consistency"] not in ("crash", "app"):
         raise EffectiveSettingsError("Image backups need a snapshot: set consistency to crash or app.")
     if bt != "systemstate" and not eff["all_drives"] and not eff["paths"]:
@@ -276,6 +290,8 @@ def effective_settings(
         if override.paths is not None and override.all_drives is None:
             eff["all_drives"] = False
     if os_ != "windows":
+        if eff["backuptype"] == "systemstate":
+            eff["backuptype"] = "files"   # System state is Windows-only: other hosts run a normal files backup
         eff["include_systemstate"] = False   # a Windows-only feature; never an error for a mixed-OS job
     if validate:
         validate_effective(eff, job, os_)
@@ -504,9 +520,11 @@ def dispatch(run: BackupRun, agent: "Agent") -> bool:
     run.message = "sent to agent"
     run.save(update_fields=["token", "token_expires", "status", "dispatched_at", "message"])
     # no history row and no wait: the runner reports to /backup/agent/report/ on its own
+    if run_timeout_minutes(run.policy) is None:
+        logger.info("backup run %s: job has no timeout; agent script ceiling is %s days", run.pk, NO_LIMIT_AGENT_SECONDS // 86400)
     agent.run_script(
         scriptpk=script.pk,
-        timeout=(run.policy.timeout_minutes + LOCK_WAIT_MINUTES) * 60,  # job time + host-lock wait
+        timeout=agent_timeout_seconds(run.policy),  # job time + host-lock wait; no-limit jobs get the 30-day ceiling
         wait=False,
         env_vars=[f"RMM_BACKUP_API={api_base_url()}", f"RMM_BACKUP_TOKEN={run.token}"],
     )
