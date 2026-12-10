@@ -182,10 +182,23 @@ $script:LiveSb = {
 }
 function Start-LiveFlusher {
     if ($Mode -ceq 'list') { return }   # a browse listing has no log to stream
-    try { $script:LiveJob = Start-Job -ScriptBlock $script:LiveSb -ArgumentList $Api, $Token, $LogFile, $LiveOffFile, $true } catch { }
+    # best effort: capture ONLY the job object, never an array; any failure just means no live log
+    try {
+        $job = @(Start-Job -ScriptBlock $script:LiveSb -ArgumentList $Api, $Token, $LogFile, $LiveOffFile, $true) |
+            Where-Object { $_ -is [System.Management.Automation.Job] } | Select-Object -First 1
+        if ($job -is [System.Management.Automation.Job]) { $script:LiveJob = $job }
+    } catch { }
+}
+# Idempotent, quiet teardown: -Job is always named (a positional value binds to -Id), only a real
+# Job object is touched, nothing is left running, nothing is thrown.
+function Stop-BgJob($j) {
+    if ($j -is [System.Management.Automation.Job]) {
+        try { Stop-Job -Job $j -ErrorAction SilentlyContinue | Out-Null } catch { }
+        try { Remove-Job -Job $j -Force -ErrorAction SilentlyContinue | Out-Null } catch { }
+    }
 }
 function Stop-LiveFlusher {   # stop the job, then send the rest inline; call before the final report
-    if ($script:LiveJob) { try { Stop-Job $script:LiveJob -ErrorAction SilentlyContinue; Remove-Job $script:LiveJob -Force -ErrorAction SilentlyContinue } catch { }; $script:LiveJob = $null }
+    Stop-BgJob $script:LiveJob; $script:LiveJob = $null
     if ($Mode -cne 'list') { try { & $script:LiveSb $Api $Token $LogFile $LiveOffFile $false } catch { } }
 }
 
@@ -276,7 +289,11 @@ function Start-CancelPoller {
             if ($stop) { Get-Process -Name 'restic-*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
         }
     }
-    $script:PollJob = Start-Job -ScriptBlock $sb -ArgumentList $Api, $Token, $CancelFlag
+    try {
+        $job = @(Start-Job -ScriptBlock $sb -ArgumentList $Api, $Token, $CancelFlag) |
+            Where-Object { $_ -is [System.Management.Automation.Job] } | Select-Object -First 1
+        if ($job -is [System.Management.Automation.Job]) { $script:PollJob = $job }
+    } catch { }
 }
 
 # Run an executable, append its stderr to the log, return stdout lines. Sets $script:LastExit.
@@ -595,7 +612,7 @@ function Send-Folder([string]$dir, [string]$kind) {
     if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
     $a += $dir
     Log "uploading $dir through restic (tag $kind)"
-    $o = R $a
+    $o = Invoke-Restic $a
     $rc = $script:LastExit
     $o | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 10 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     $sm = $o | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
@@ -763,14 +780,14 @@ try {
     $J.repo_password = $null; $D.secret = $null
     Log ('repository: ' + ($env:RESTIC_REPOSITORY -replace '@.*', ''))
 
-    function R([string[]]$a) { return Invoke-Tool $Restic ($ResticOpts + $a) }
+    function Invoke-Restic([string[]]$a) { return Invoke-Tool $Restic ($ResticOpts + $a) }
 
-    R @('cat', 'config') | Out-Null
+    Invoke-Restic @('cat', 'config') | Out-Null
     if ($script:LastExit -ne 0) {
         # list and restore only read: a missing repository is an error, never a reason to create one
         if ($Mode -cne 'backup') { Fail 'no repository found for this host on this location (nothing was created)' }
         Log 'no repository yet - initialising'
-        R @('init') | Out-Null
+        Invoke-Restic @('init') | Out-Null
         if ($script:LastExit -ne 0) {
             # behind restic, rclone only says "exit status 1"; ask rclone directly for the real cause
             # (e.g. 'failed to make FTP connection ... 530'). Lines naming pass/obscure never leave the host.
@@ -799,7 +816,7 @@ try {
             Fail "could not open or create the repository$($hint): $why"
         }
     }
-    if ($Mode -ceq 'backup') { R @('unlock') | Out-Null }
+    if ($Mode -ceq 'backup') { Invoke-Restic @('unlock') | Out-Null }
 
     # ------------------------------------------------------------ list (browse) and restore
     function Test-SnapId([string]$id) { return ($id -cmatch '^[0-9a-f]{64}$') }
@@ -817,7 +834,7 @@ try {
         $script:ListOp = [string]$J.op
         if ($script:ListOp -ceq 'snapshots') {
             Log 'listing snapshots (read-only)'
-            $o = R @('snapshots', '--no-lock', '--json')
+            $o = Invoke-Restic @('snapshots', '--no-lock', '--json')
             if ($script:LastExit -ne 0) { Fail "restic snapshots failed (exit $($script:LastExit)) - see log" }
             $script:ListSnaps = (@($o) -join '')
             if ($script:ListSnaps.Length -gt 8000000) { Fail 'too many snapshots to list in one answer' }
@@ -826,7 +843,7 @@ try {
             $dir = [string]$J.path; if (-not $dir) { $dir = '/' }
             if (-not (Test-ResticPath $dir)) { Fail 'bad path' }
             Log ("listing $dir of snapshot " + ([string]$J.snapshot_id).Substring(0, 8) + ' (one level, read-only)')
-            $o = R @('ls', '--no-lock', '--json', [string]$J.snapshot_id, $dir)
+            $o = Invoke-Restic @('ls', '--no-lock', '--json', [string]$J.snapshot_id, $dir)
             if ($script:LastExit -ne 0) { Fail "restic ls failed (exit $($script:LastExit)) - see log" }
             $nodes = @($o | Where-Object { $_ -cmatch '"struct_type":"node"' })
             if ($nodes.Count -gt $ListMax) { $script:ListTrunc = $true; $nodes = @($nodes | Select-Object -First $ListMax); Log "listing cut at $ListMax entries" }
@@ -857,11 +874,11 @@ try {
                 # TacticalAgent / Mesh folders would make this machine act as that server in the RMM.
                 $never = @('/C/Program Files/TacticalAgent', '/C/ProgramData/TacticalRMM', '/C/Program Files/Mesh Agent',
                     '/C/Program Files (x86)/Mesh Agent', '/C/ProgramData/RMMBackup', '/C/RMMRestore', '/C/RMMBackupStaging')
-                $so = R @('snapshots', '--json', $snap)
+                $so = Invoke-Restic @('snapshots', '--json', $snap)
                 if ((($so -join ' ') -cmatch '"image"') -or (($so -join ' ') -cmatch '"image-meta"')) { Fail "snapshot $($snap.Substring(0, 8)) is a disk image snapshot, not a file snapshot; a whole-server file restore needs the file snapshot of the run" }
                 $ex = @($never) + @($J.excludes | Where-Object { $_ })
                 foreach ($e in $ex) { $inc += @('--exclude', [string]$e) }
-                $st = R @('stats', $snap, '--mode', 'restore-size', '--json')
+                $st = Invoke-Restic @('stats', $snap, '--mode', 'restore-size', '--json')
                 $stm = [regex]::Match(($st -join ' '), '"total_size":\s*([0-9]+)')
                 if (-not $stm.Success) { Fail 'cannot determine the size of the snapshot; nothing was restored' }
                 $fullTotal = [int64]$stm.Groups[1].Value
@@ -894,7 +911,7 @@ try {
             }
             New-Item -ItemType Directory -Path $target -Force | Out-Null
             $rargs = @('restore', $snap, '--no-lock', '--json', '--verify', '--overwrite', 'never') + $inc + @('--target', $target)
-            $o = R $rargs
+            $o = Invoke-Restic $rargs
             $rrc = $script:LastExit
             $o | Where-Object { $_ -cmatch '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
             $sum = $o | Where-Object { $_ -cmatch '"message_type":"summary"' } | Select-Object -Last 1
@@ -962,7 +979,7 @@ try {
             Test-Cancelled
             $script:ResFiles = 1; $script:ResBytes = (Get-Item -LiteralPath $target).Length
             $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLower()
-            $so = R @('snapshots', '--no-lock', '--json', $snap)
+            $so = Invoke-Restic @('snapshots', '--no-lock', '--json', $snap)
             $want = ''
             $wm = [regex]::Match((@($so) -join ''), 'sha256:([0-9a-f]{64})')
             if ($wm.Success) { $want = $wm.Groups[1].Value }
@@ -1070,7 +1087,7 @@ try {
         $bargs += @('--files-from', $pathsFile, '--exclude-file', $exclFile)
         if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
         Log 'backup starting (VSS)'
-        $out = R $bargs
+        $out = Invoke-Restic $bargs
         $rc = $script:LastExit
         $summary = $out | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
         $out | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
@@ -1160,16 +1177,16 @@ try {
         '--keep-monthly', [string]$J.keep_monthly)
     if ($J.prune) { $forget += '--prune' }
     Log ('retention: ' + ($forget -join ' '))
-    R $forget | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+    Invoke-Restic $forget | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     if ($script:LastExit -ne 0) { $status = 'warn'; $msg += '; retention failed'; Add-Warn 'retention (forget) failed' }
     # extract snapshots (files copied out of an image for a restore) are not matched by the forget above (tag rmm-backup only);
     # one that was not forgotten after its restore is removed here after 2 days
-    R @('forget', '--host', 'rmm-extract', '--tag', 'rmm-extract', '--keep-within', '2d') | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+    Invoke-Restic @('forget', '--host', 'rmm-extract', '--tag', 'rmm-extract', '--keep-within', '2d') | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
 
     $check = @('check')
     if ($J.check_subset) { $check += "--read-data-subset=$($J.check_subset)" }
     Log ('validation: ' + ($check -join ' '))
-    R $check | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+    Invoke-Restic $check | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     if ($script:LastExit -ne 0) {
         $status = 'error'; $msg += '; REPOSITORY CHECK FAILED - do not trust this repo until investigated'
     } else {
@@ -1177,7 +1194,7 @@ try {
         if ($J.check_subset) { $msg += " (read $($J.check_subset) of data)" }
     }
 
-    $snaps = R @('snapshots', '--host', $J.host, '--json')
+    $snaps = Invoke-Restic @('snapshots', '--host', $J.host, '--json')
     try { $script:Stats.snapshots = @(($snaps -join '') | ConvertFrom-Json).Count } catch { }
 
     Report-Done $status $msg
@@ -1192,12 +1209,12 @@ finally {
     foreach ($v in @('RESTIC_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'RCLONE_CONFIG_RMMB_PASS')) {
         Remove-Item "Env:$v" -ErrorAction SilentlyContinue
     }
-    if ($script:PollJob) { try { Stop-Job $script:PollJob -ErrorAction SilentlyContinue; Remove-Job $script:PollJob -Force -ErrorAction SilentlyContinue } catch { } }
+    Stop-BgJob $script:PollJob; $script:PollJob = $null
     try { Remove-SqlStaging } catch { }
     try { Remove-DockerExport } catch { }
     try { Remove-WsbDir } catch { }
     try { $mutex.ReleaseMutex() } catch { }
-    if ($script:LiveJob) { try { Stop-Job $script:LiveJob -ErrorAction SilentlyContinue; Remove-Job $script:LiveJob -Force -ErrorAction SilentlyContinue } catch { } }
+    Stop-BgJob $script:LiveJob; $script:LiveJob = $null
     Remove-Item $LiveOffFile -Force -ErrorAction SilentlyContinue
     Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
     Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
