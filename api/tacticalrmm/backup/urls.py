@@ -30,6 +30,7 @@ urlpatterns = [
     # restore validation on temporary Proxmox VMs
     path("validation/hosts/", views.GetAddValidationHosts.as_view()),
     path("validation/hosts/<int:pk>/", views.GetUpdateDeleteValidationHost.as_view()),
+    path("validation/hosts/<int:pk>/test/", views.TestValidationHost.as_view()),
     path("validation/templates/", views.GetAddValidationTemplates.as_view()),
     path("validation/templates/<int:pk>/", views.GetUpdateDeleteValidationTemplate.as_view()),
     path("validation/schedules/", views.GetAddValidationSchedules.as_view()),

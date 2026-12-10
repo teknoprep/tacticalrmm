@@ -1310,6 +1310,18 @@ class GetUpdateDeleteValidationHost(APIView):
         return Response("ok")
 
 
+class TestValidationHost(APIView):
+    """POST /backup/validation/hosts/<pk>/test/ — run `pveversion` over the host's SSH settings (direct mode)."""
+
+    permission_classes = [IsAuthenticated, BackupPerms, ValidationHostPerms]
+
+    def post(self, request, pk):
+        host = get_object_or_404(ValidationHost, pk=pk)
+        if host.mode != "direct":
+            return Response({"ok": False, "output": "", "error": "This host uses the agent, not SSH."}, status=400)
+        return Response(validation.check_direct(host))
+
+
 class GetAddValidationTemplates(APIView):
     """Templates are part of the host's infrastructure config: read for all, write for superusers."""
 

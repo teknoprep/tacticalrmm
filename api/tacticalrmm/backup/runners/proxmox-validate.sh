@@ -27,9 +27,17 @@ fi
 
 set -u -o pipefail
 
+# RMMV_DIRECT=1: started by the backend over SSH (no agent). The job document arrives base64 in
+# RMMV_DOC_B64 (never in argv), reports go to stdout as "RMMV_EVT {json}" lines, and a line
+# "RMMV_CANCEL" on stdin is the Stop button. No API URL / token is needed.
+DIRECT="${RMMV_DIRECT:-0}"
 API="${RMM_BACKUP_API:-}"
 TOKEN="${RMM_BACKUP_TOKEN:-}"
-if [ -z "$API" ] || [ -z "$TOKEN" ]; then echo "RMM_BACKUP_API / RMM_BACKUP_TOKEN not set"; exit 2; fi
+if [ "$DIRECT" != 1 ] && { [ -z "$API" ] || [ -z "$TOKEN" ]; }; then echo "RMM_BACKUP_API / RMM_BACKUP_TOKEN not set"; exit 2; fi
+if [ "$DIRECT" = 1 ]; then
+  trap '' PIPE            # the backend going away must not kill the run
+  exec 8<&0 0</dev/null   # keep stdin for the cancel watcher only; commands must not read it
+fi
 MODE="${RMM_BACKUP_MODE:-validate}"
 case "$MODE" in validate|sweep) ;; *) echo "RMM_BACKUP_MODE must be validate or sweep"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "must run as root on the Proxmox host"; exit 2; }
@@ -48,7 +56,14 @@ VMID=""; VM_TAG=""; DATA_VOL=""; MNT=""; MNT_ACTIVE=0; CHILD=""; POLL_PID=""
 RESULT_STATUS=error; RESULT_MSG="runner stopped before it finished"; FW_FILE=""
 LAST_T=$(date -u +%FT%TZ); CLEAN_DONE=0; GROOT=""; EVID=""
 
-log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
+log() {
+  if [ "$DIRECT" = 1 ]; then
+    local l; l=$(printf '%s %s' "$(date -u +%FT%TZ)" "$*")
+    printf '%s\n' "$l" >> "$LOG"; printf '%s\n' "$l" 2>/dev/null || true
+  else
+    printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"
+  fi
+}
 ev_add() { EVID+="${EVID:+; }$*"; }
 
 # ---------------------------------------------------------------- HTTP
@@ -58,6 +73,7 @@ http_get() {
 }
 http_download() { if command -v curl >/dev/null; then curl -fsSL --retry 3 -o "$2" "$1"; else wget -qO "$2" "$1"; fi; }
 post_file() { # file
+  if [ "$DIRECT" = 1 ]; then { printf 'RMMV_EVT %s\n' "$(tr -d '\n' < "$1")"; } 2>/dev/null || true; return 0; fi
   if command -v curl >/dev/null; then
     curl -fsS --retry 3 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$REPORT_URL" >/dev/null
   else
@@ -174,7 +190,12 @@ trap on_exit EXIT
 trap 'exit 143' TERM INT HUP
 
 # ---------------------------------------------------------------- job document
-DOC=$(http_get "$API/backup/agent/validate/job/?as=env" 2>>"$LOG") || die "could not fetch the job from $API (expired token or API error)"
+if [ "$DIRECT" = 1 ]; then
+  DOC=$(printf '%s' "${RMMV_DOC_B64:-}" | base64 -d 2>/dev/null) && [ -n "$DOC" ] || die "no job document was supplied over SSH"
+  unset RMMV_DOC_B64
+else
+  DOC=$(http_get "$API/backup/agent/validate/job/?as=env" 2>>"$LOG") || die "could not fetch the job from $API (expired token or API error)"
+fi
 while IFS= read -r line; do
   k=${line%%=*}; v=${line#*=}
   [[ $k =~ ^[A-Z0-9_]+$ ]] || continue
@@ -198,6 +219,16 @@ for t in python3 qm pvesm pvesh flock timeout sha256sum; do command -v "$t" >/de
 # cancel poller (Stop button)
 MAIN_PID=$$
 start_cancel_poller() {
+  if [ "$DIRECT" = 1 ]; then
+    (
+      trap 'exit 0' TERM
+      while IFS= read -r l <&8; do
+        if [ "$l" = RMMV_CANCEL ]; then : > "$CANCEL_FLAG"; kill -TERM "$MAIN_PID" 2>/dev/null; break; fi
+      done
+    ) >/dev/null 2>&1 &
+    POLL_PID=$!
+    return 0
+  fi
   (
     trap 'exit 0' TERM
     while :; do

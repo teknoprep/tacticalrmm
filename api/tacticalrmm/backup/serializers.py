@@ -1,4 +1,5 @@
 import re
+import secrets
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.utils import timezone
@@ -434,6 +435,8 @@ class BackupNotifySerializer(serializers.ModelSerializer):
 
 import ipaddress  # noqa: E402
 
+_FPR = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}=?$")
+_PUBKEY_LINE = re.compile(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]{20,}( \S+)?$")
 _PVE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}$")
 _BRIDGE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,14}$")
 _HOSTNAME = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9]([A-Za-z0-9\-]{0,61}[A-Za-z0-9])?$")
@@ -498,9 +501,53 @@ class ValidationHostSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "agent_id", "node", "storage", "bridge", "cidr", "gateway", "vmid_min", "vmid_max",
             "max_concurrent", "disk_quota_gb", "min_free_pct", "rmm_hosts", "dns_allow", "enabled",
-            "created_time", "modified_time",
+            "mode", "ssh_host", "ssh_port", "ssh_user", "ssh_key_enc", "has_ssh_key", "ssh_fingerprint",
+            "last_direct_ok", "last_direct_error", "created_time", "modified_time",
         ]
-        read_only_fields = ["id", "created_time", "modified_time"]
+        read_only_fields = ["id", "created_time", "modified_time", "last_direct_ok", "last_direct_error"]
+        extra_kwargs = {
+            "ssh_key_enc": {"write_only": True, "required": False, "allow_blank": True},
+            "agent_id": {"required": False, "allow_blank": True},
+        }
+
+    has_ssh_key = serializers.SerializerMethodField()
+
+    def get_has_ssh_key(self, obj):
+        return bool(obj.ssh_key_enc)
+
+    def validate_ssh_host(self, v):
+        v = (v or "").strip()
+        if v and not _HOSTNAME.match(v):
+            raise serializers.ValidationError("A host name or IPv4 address.")
+        return v
+
+    def validate_ssh_user(self, v):
+        v = (v or "").strip() or "root"
+        if not re.match(r"^[a-z_][a-z0-9_.\-]{0,31}$", v):
+            raise serializers.ValidationError("A plain user name.")
+        return v
+
+    def validate_ssh_port(self, v):
+        if not 1 <= v <= 65535:
+            raise serializers.ValidationError("1-65535.")
+        return v
+
+    def validate_ssh_fingerprint(self, v):
+        v = (v or "").strip()
+        if v and not (_FPR.match(v) or _PUBKEY_LINE.match(v)):
+            raise serializers.ValidationError("A SHA256:... fingerprint or a public key line (ssh-ed25519 AAAA...).")
+        return v
+
+    def validate_ssh_key_enc(self, v):
+        """The plaintext private key comes in on this write-only field and is stored encrypted."""
+        v = (v or "").strip()
+        if not v:
+            return ""   # blank on update = keep the key on file
+        if len(v) > 16384 or "PRIVATE KEY" not in v.split("\n", 1)[0]:
+            raise serializers.ValidationError("Not an SSH private key (expected a -----BEGIN ... PRIVATE KEY----- block).")
+        from .crypto import encrypt
+
+        return encrypt(v + "\n")
 
     def validate_node(self, v):
         if not _PVE_NAME.match(v):
@@ -515,7 +562,9 @@ class ValidationHostSerializer(serializers.ModelSerializer):
         return v
 
     def validate_agent_id(self, v):
-        if not re.match(r"^[A-Za-z0-9]{10,64}$", v or ""):
+        if not v:
+            return ""   # direct hosts have none; validate() decides whether it is required
+        if not re.match(r"^[A-Za-z0-9]{10,64}$", v):
             raise serializers.ValidationError("Not a valid agent id.")
         return v
 
@@ -555,6 +604,22 @@ class ValidationHostSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"min_free_pct": "Between 10 and 90."})
         if not 1 <= g("disk_quota_gb") <= 100000:
             raise serializers.ValidationError({"disk_quota_gb": "Between 1 and 100000."})
+        mode = g("mode")
+        if mode == "agent":
+            if not g("agent_id"):
+                raise serializers.ValidationError({"agent_id": "A host in agent mode needs the agent installed on the Proxmox host."})
+        elif mode == "direct":
+            if not g("ssh_host"):
+                raise serializers.ValidationError({"ssh_host": "A direct host needs the SSH host name or address."})
+            has_key = bool(attrs["ssh_key_enc"]) if attrs.get("ssh_key_enc") else bool(getattr(self.instance, "ssh_key_enc", ""))
+            if not has_key:
+                raise serializers.ValidationError({"ssh_key_enc": "A direct host needs an SSH private key."})
+            if not g("agent_id"):
+                # runs and guards key off agent_id: a direct host gets a stable synthetic one
+                attrs["agent_id"] = "direct" + secrets.token_hex(8)
+        # a blank key on update means 'keep'; never overwrite the stored key with ''
+        if self.instance is not None and not attrs.get("ssh_key_enc"):
+            attrs.pop("ssh_key_enc", None)
         return attrs
 
 

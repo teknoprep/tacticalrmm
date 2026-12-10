@@ -471,6 +471,19 @@ class ValidationHost(models.Model):
     rmm_hosts = models.JSONField(default=_default_rmm_hosts, blank=True)
     dns_allow = models.JSONField(default=_default_dns_allow, blank=True)
     enabled = models.BooleanField(default=True)
+    # transport: 'agent' = the TRMM agent on the Proxmox host runs the runner; 'direct' = the backend runs
+    # the same runner over SSH (no agent). A direct host has a synthetic agent_id ("direct-<id>").
+    MODES = [("agent", "Agent"), ("direct", "Direct (SSH)")]
+    mode = models.CharField(max_length=10, choices=MODES, default="agent")
+    ssh_host = models.CharField(max_length=255, blank=True, default="")
+    ssh_port = models.PositiveIntegerField(default=22)
+    ssh_user = models.CharField(max_length=64, blank=True, default="root")
+    ssh_key_enc = models.TextField(blank=True, default="", help_text="Fernet-encrypted private key; never returned")
+    ssh_fingerprint = models.CharField(
+        max_length=255, blank=True, default="", help_text="pinned host key: SHA256:... fingerprint or a public key line",
+    )
+    last_direct_ok = models.DateTimeField(null=True, blank=True)
+    last_direct_error = models.TextField(blank=True, default="")
     created_time = models.DateTimeField(auto_now_add=True)
     modified_time = models.DateTimeField(auto_now=True)
 
@@ -577,6 +590,7 @@ class ValidationRun(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     cleaned_at = models.DateTimeField(null=True, blank=True)
+    local_pid = models.IntegerField(null=True, blank=True)   # direct runs: pid of the local ssh child
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
     created_time = models.DateTimeField(auto_now_add=True)

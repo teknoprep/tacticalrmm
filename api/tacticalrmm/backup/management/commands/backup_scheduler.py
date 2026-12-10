@@ -51,6 +51,8 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         self.dry = opts["dry_run"]
+        # this process owns the worker threads of direct (SSH) validation runs; --once/--dry-run never start any
+        validation.DIRECT_WORKERS = not (opts["once"] or self.dry)
         self.log(
             f"backup scheduler started (tick {TICK}s, dry-run={self.dry}, "
             f"allowlist={'on' if logic.agent_allowlist() else 'off'}, mail-dry-run={notify.dry_run()})"
@@ -234,7 +236,7 @@ class Command(BaseCommand):
             slot = datetime(local.year, local.month, local.day, hh, mm, tzinfo=local.tzinfo)
             if local < slot or local - slot > timedelta(hours=6):
                 continue
-            if not logic.dispatch_allowed(sch.template.host.agent_id):
+            if sch.template.host.mode != "direct" and not logic.dispatch_allowed(sch.template.host.agent_id):
                 continue
             self.log(f"validation schedule {sch.id} '{sch.name}': due")
             if self.dry:
@@ -253,7 +255,7 @@ class Command(BaseCommand):
         """One orphan sweep per validation host per day (VMs named rmmv-* that outlived their run)."""
         since = now - timedelta(hours=validation.SWEEP_EVERY_HOURS)
         for host in ValidationHost.objects.filter(enabled=True):
-            if not logic.dispatch_allowed(host.agent_id):
+            if host.mode != "direct" and not logic.dispatch_allowed(host.agent_id):
                 continue
             if ValidationRun.objects.filter(mode="sweep", pve_agent_id=host.agent_id, created_time__gt=since).exists():
                 continue
@@ -277,15 +279,30 @@ class Command(BaseCommand):
             status="pending", created_time__lt=now - timedelta(hours=validation.PENDING_EXPIRE_HOURS)
         ):
             validation.finish(run, "error", f"not started within {validation.PENDING_EXPIRE_HOURS} h (host offline or busy)")
-        for run in ValidationRun.objects.filter(status__in=validation.RUNNING, cancel_requested=True):
+        direct_ids = set(ValidationHost.objects.filter(mode="direct").values_list("agent_id", flat=True))
+        # direct (SSH) runs: a worker thread of this process drives them (cancel + 120 min cap live there).
+        # One with no live worker (scheduler restarted mid-run) is closed here; the script on the Proxmox
+        # host may still be running, its own trap/cap ends it and the daily sweep removes any orphan VM.
+        if validation.DIRECT_WORKERS:
+            for run in ValidationRun.objects.filter(status__in=validation.RUNNING, pve_agent_id__in=direct_ids):
+                if run.id not in validation.LIVE_RUNS:
+                    validation.kill_local(run)
+                    validation.finish(
+                        run, "cancelled" if run.cancel_requested else "error",
+                        "the backend restarted while this SSH run was active; the script on the Proxmox host ends "
+                        "itself and the next sweep removes any leftover VM",
+                    )
+        for run in ValidationRun.objects.filter(status__in=validation.RUNNING, cancel_requested=True).exclude(
+            pve_agent_id__in=direct_ids
+        ):
             agent = Agent.objects.filter(agent_id=run.pve_agent_id).first()
             if agent is None or agent.status != AGENT_STATUS_ONLINE:
                 validation.finish(run, "cancelled", "cancelled by an operator; the Proxmox host is offline")
         for run in ValidationRun.objects.filter(
             status="dispatched", dispatched_at__lt=now - timedelta(minutes=validation.NOT_STARTED_MINUTES)
-        ):
+        ).exclude(pve_agent_id__in=direct_ids):
             validation.finish(run, "error", "runner never started (agent did not run the script, or cannot reach the API)")
-        for run in ValidationRun.objects.filter(status="running"):
+        for run in ValidationRun.objects.filter(status="running").exclude(pve_agent_id__in=direct_ids):
             if run.started_at and now - run.started_at > timedelta(minutes=validation.RUN_MAX_MINUTES):
                 validation.finish(
                     run, "error",

@@ -599,3 +599,158 @@ class ReportTests(ValidationBase):
         self.assertEqual((row["runs"], row["passes"], row["pass_rate"]), (3, 2, 66.7))
         self.assertEqual(row["last_verdict"], "pass")
         self.assertAlmostEqual((t - row["last_pass"]).total_seconds(), 86400, delta=5)
+
+
+FAKE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAfakefakefake\n-----END OPENSSH PRIVATE KEY-----"
+PIN = "SHA256:" + "A" * 43
+
+
+class DirectTransportTests(ValidationBase):
+    """Direct (SSH) transport: serializer rules, write-only key, fail-closed pin, nothing secret in the log."""
+
+    DIRECT = {
+        "name": "pve-direct", "node": "pve3", "storage": "local-zfs", "bridge": "vmbr9",
+        "cidr": "10.97.0.0/24", "gateway": "10.97.0.1", "mode": "direct", "ssh_host": "pve3.example.com",
+    }
+
+    def post(self, **kw):
+        self.client.force_authenticate(user=self.john)
+        return self.client.post("/backup/validation/hosts/", {**self.DIRECT, **kw}, format="json")
+
+    def test_agent_mode_needs_an_agent_id(self):
+        r = self.post(mode="agent")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("agent_id", r.data)
+
+    def test_direct_mode_needs_host_and_key(self):
+        r = self.post(ssh_host="", ssh_key_enc=FAKE_KEY)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("ssh_host", r.data)
+        r = self.post()
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("ssh_key_enc", r.data)
+        self.assertEqual(self.post(ssh_key_enc="not a key").status_code, 400)
+
+    def test_direct_host_needs_no_agent_and_the_key_is_write_only_and_encrypted(self):
+        r = self.post(ssh_key_enc=FAKE_KEY, ssh_fingerprint=PIN)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertTrue(r.data["has_ssh_key"])
+        self.assertNotIn("ssh_key_enc", r.data)
+        self.assertNotIn("AAAAfake", r.content.decode())
+        host = ValidationHost.objects.get(pk=r.data["id"])
+        self.assertEqual(host.mode, "direct")
+        self.assertTrue(host.agent_id.startswith("direct"))
+        self.assertNotIn("PRIVATE KEY", host.ssh_key_enc)
+        from backup.crypto import decrypt
+        self.assertIn("AAAAfakefakefake", decrypt(host.ssh_key_enc))
+        for url in ("/backup/validation/hosts/", f"/backup/validation/hosts/{host.id}/"):
+            self.assertNotIn("AAAAfake", self.client.get(url).content.decode())
+        # PATCH without a key keeps the one on file
+        r = self.client.patch(f"/backup/validation/hosts/{host.id}/", {"ssh_port": 2222}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        host.refresh_from_db()
+        self.assertTrue(host.ssh_key_enc)
+        self.assertEqual(host.ssh_port, 2222)
+
+    def make_direct(self, pin=PIN):
+        from backup.crypto import encrypt as enc
+        return ValidationHost.objects.create(
+            name="pve-d", agent_id="direct" + "1" * 16, node="pve3", storage="local-zfs", bridge="vmbr9",
+            cidr="10.97.0.0/24", gateway="10.97.0.1", mode="direct", ssh_host="pve3.example.com",
+            ssh_key_enc=enc(FAKE_KEY + "\n"), ssh_fingerprint=pin,
+        )
+
+    def test_blank_fingerprint_refuses_to_connect(self):
+        host = self.make_direct(pin="")
+        with self.assertRaises(validation.DirectError) as cm:
+            validation.build_known_hosts(host)
+        self.assertIn("fingerprint", str(cm.exception))
+        with mock.patch("backup.validation.subprocess.Popen") as popen, mock.patch("backup.validation.subprocess.run") as run_:
+            res = validation.check_direct(host)
+            self.assertFalse(res["ok"])
+            self.assertIn("refusing", res["error"])
+            popen.assert_not_called()
+            run_.assert_not_called()
+
+    def test_public_key_pin_makes_a_known_hosts_line_and_a_mismatch_fails_closed(self):
+        host = self.make_direct(pin="ssh-ed25519 " + "QUJD" * 8)
+        text, _ = validation.build_known_hosts(host)
+        self.assertEqual(text.split()[:2], ["pve3.example.com", "ssh-ed25519"])
+        host = self.make_direct(pin=PIN)
+        host.name = "pve-e"
+        with mock.patch("backup.validation._scan_host_keys", return_value=[("ssh-ed25519", "QUJD" * 8)]):
+            with self.assertRaises(validation.DirectError) as cm:
+                validation.build_known_hosts(host)
+            self.assertIn("mismatch", str(cm.exception))
+
+    def test_ssh_command_is_strict_and_carries_no_secret(self):
+        host = self.make_direct()
+        argv = validation._ssh_argv(host, "/k", "/kh", "bash -s")
+        joined = " ".join(argv)
+        for opt in ("BatchMode=yes", "StrictHostKeyChecking=yes", "UserKnownHostsFile=/kh", "ConnectTimeout=15", "-i /k"):
+            self.assertIn(opt, joined)
+        self.assertEqual(argv[-1], "bash -s")
+        run = self.new_run()
+        from backup.views import _env_doc
+        payload = validation._preamble(_env_doc(validation.job_doc(run)), "validate", "echo hi").decode()
+        self.assertNotIn("{{", payload)
+        self.assertNotIn(PW, payload)   # only base64 on stdin
+        self.assertNotIn(PW, joined)
+
+    def test_run_direct_log_has_no_repo_password_after_scrubbing_and_checks_come_from_events(self):
+        host = self.make_direct()
+        self.tpl.host = host
+        self.tpl.save()
+        run = self.new_run(pve_agent_id=host.agent_id, status="dispatched")
+        out = "\n".join([
+            f"2024 starting restic with RESTIC_PASSWORD={PW}",
+            f"leaked {PW} and {SECRET}",
+            "harmless line",
+            validation.EVT_PREFIX + json.dumps({"phase": "start", "message": "running"}),
+            validation.EVT_PREFIX + json.dumps({"phase": "check", "check": {
+                "id": "restore_ok", "status": "pass", "expected": "e", "observed": f"o {PW}"}}),
+            validation.EVT_PREFIX + json.dumps({"phase": "done", "status": "ok", "message": "m", "log": PW}),
+        ]) + "\n"
+
+        class FakeProc:
+            pid = 999999
+            stdin = mock.Mock()
+            stdout = __import__("io").BytesIO(out.encode())
+
+            def wait(self):
+                return 0
+
+        with mock.patch("backup.validation.shutil.which", return_value="/usr/bin/ssh"), \
+                mock.patch("backup.validation.subprocess.Popen", return_value=FakeProc()) as popen:
+            validation.run_direct(run, host)
+        argv = popen.call_args[0][0]
+        self.assertNotIn(PW, " ".join(argv))
+        run.refresh_from_db()
+        self.assertNotIn(PW, run.log)
+        self.assertNotIn(SECRET, run.log)
+        self.assertIn("harmless line", run.log)
+        self.assertNotIn(PW, json.dumps(run.checks))
+        self.assertEqual([c["id"] for c in run.checks], ["restore_ok"])
+        self.assertEqual(run.verdict, "fail")        # the other required checks are missing: server decides
+        self.assertEqual(run.status, "error")
+        self.assertIsNone(run.local_pid)
+        host.refresh_from_db()
+        self.assertIsNotNone(host.last_direct_ok)
+
+    def test_web_process_never_starts_a_direct_run(self):
+        host = self.make_direct()
+        self.tpl.host = host
+        self.tpl.save()
+        run = self.new_run(pve_agent_id=host.agent_id)
+        self.assertFalse(validation.dispatch_validation(run))
+        run.refresh_from_db()
+        self.assertEqual(run.status, "pending")
+
+    def test_test_endpoint_is_superuser_only_and_direct_only(self):
+        host = self.make_direct()
+        self.client.force_authenticate(user=self.john)
+        with mock.patch("backup.validation.check_direct", return_value={"ok": True, "output": "pve-manager/8", "error": "", "offered": []}):
+            r = self.client.post(f"/backup/validation/hosts/{host.id}/test/")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.data["ok"])
+        self.assertEqual(self.client.post(f"/backup/validation/hosts/{self.host.id}/test/").status_code, 400)

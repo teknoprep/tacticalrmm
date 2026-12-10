@@ -14,9 +14,18 @@ Safety rules that live on the server (the runner enforces the same ones again on
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import os
 import re
 import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
@@ -301,6 +310,8 @@ def dispatch_validation(run: ValidationRun, agent=None) -> bool:
         if logic.existing_repo_key(run.backend, run.source_agent_id) is None:
             finish(run, "error", "no repository for the source host on this location")
             return False
+    if host.mode == "direct":
+        return _dispatch_direct(run, host)
     if not logic.dispatch_allowed(host.agent_id):
         finish(run, "error", "Proxmox agent is not on this server's allowlist (RMM_BACKUP_AGENT_ALLOWLIST)")
         return False
@@ -336,6 +347,428 @@ def dispatch_validation(run: ValidationRun, agent=None) -> bool:
         ],
     )
     return True
+
+
+# --------------------------------------------------------------------------- direct (SSH) transport
+#
+# mode='direct': the backend runs the SAME runner script on the Proxmox host over SSH. restic still runs
+# on the Proxmox host. Nothing secret is ever in an argv (local or remote): the key is a chmod-600 temp
+# file, the job document and the script travel on ssh's stdin. The script prints its reports on stdout as
+# "RMMV_EVT {json}" lines (same phases as the HTTP report: start | vm | check | done); everything else on
+# stdout/stderr is the run log. Verdicts still come only from evaluate_validation().
+
+DIRECT_WORKERS = False          # True only in the scheduler process, which owns the worker threads
+LIVE_RUNS: set[int] = set()     # ids of runs a worker thread of THIS process is driving
+EVT_PREFIX = "RMMV_EVT "
+CANCEL_LINE = b"RMMV_CANCEL\n"
+CANCEL_GRACE_SECONDS = 180      # after the cancel line, the script destroys the VM; then ssh is killed
+LOG_KEEP = 65536
+SSH_CONNECT_TIMEOUT = 15
+SECRET_LINE_RE = re.compile(r"(?i:pass(?:word)?\s*[=:]|obscure)|SECRET|TOKEN|KEY")
+_FPR_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}=?$")
+
+
+def redact(text: str) -> str:
+    """Mask everything from a secret-looking marker to the end of its line (pass(word)=, obscure, SECRET, TOKEN, KEY)."""
+    return "\n".join(
+        (line[: m.start()] + "***") if (m := SECRET_LINE_RE.search(line)) else line for line in (text or "").split("\n")
+    )
+
+
+def clean_output(text: str, run: ValidationRun | None = None) -> str:
+    text = scrub(text, run) if run is not None else text
+    return redact(text)
+
+
+class DirectError(Exception):
+    pass
+
+
+def _fingerprint_of(keytype_b64: str) -> str:
+    raw = base64.b64decode(keytype_b64.split()[-1] if " " in keytype_b64 else keytype_b64)
+    return "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+
+
+def _kh_pattern(host: ValidationHost) -> str:
+    return host.ssh_host if host.ssh_port == 22 else f"[{host.ssh_host}]:{host.ssh_port}"
+
+
+def _scan_host_keys(host: ValidationHost) -> list[tuple[str, str]]:
+    """[(keytype, base64key)] the host offers right now (ssh-keyscan)."""
+    if not shutil.which("ssh-keyscan"):
+        raise DirectError("ssh-keyscan is not installed in the backend image (openssh-client)")
+    r = subprocess.run(
+        ["ssh-keyscan", "-T", str(SSH_CONNECT_TIMEOUT), "-p", str(host.ssh_port), "-t", "ed25519,ecdsa,rsa", host.ssh_host],
+        capture_output=True, text=True, timeout=SSH_CONNECT_TIMEOUT * 4,
+    )
+    keys = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and not line.startswith("#"):
+            keys.append((parts[1], parts[2]))
+    if not keys:
+        raise DirectError(f"cannot read the host key of {host.ssh_host}:{host.ssh_port} (host down, wrong port or ssh blocked)")
+    return keys
+
+
+def build_known_hosts(host: ValidationHost) -> tuple[str, list[str]]:
+    """(known_hosts text, offered fingerprints). Fails closed: no pin, or no match, raises DirectError.
+
+    ssh_fingerprint is either a public key line (used as is) or a SHA256:... fingerprint; for the latter
+    the host's offered keys are scanned and only the one whose fingerprint equals the pin is written, so
+    StrictHostKeyChecking then enforces exactly that key.
+    """
+    pin = (host.ssh_fingerprint or "").strip()
+    if not pin:
+        raise DirectError(
+            "no pinned host key: refusing to connect. Fetch the fingerprint on the Proxmox host "
+            "(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub) and set it as the host's pinned fingerprint."
+        )
+    pat = _kh_pattern(host)
+    if not _FPR_RE.match(pin):
+        parts = pin.split()
+        if len(parts) < 2:
+            raise DirectError("the pinned host key is neither a SHA256: fingerprint nor a public key line")
+        return f"{pat} {parts[0]} {parts[1]}\n", [_fingerprint_of(parts[1])]
+    keys = _scan_host_keys(host)
+    offered = sorted({_fingerprint_of(b) for _, b in keys})
+    want = pin.rstrip("=")
+    lines = [f"{pat} {t} {b}\n" for t, b in keys if _fingerprint_of(b).rstrip("=") == want]
+    if not lines:
+        raise DirectError(
+            f"host key mismatch: pinned {pin}, the host offers {', '.join(offered)}. Refusing to connect "
+            "(changed host key or wrong host)."
+        )
+    return "".join(lines), offered
+
+
+def _ssh_argv(host: ValidationHost, keyfile: str, khfile: str, remote: str) -> list[str]:
+    return [
+        "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={khfile}",
+        "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+        "-o", "IdentitiesOnly=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6",
+        "-o", "LogLevel=ERROR", "-i", keyfile, "-p", str(host.ssh_port), f"{host.ssh_user or 'root'}@{host.ssh_host}", remote,
+    ]
+
+
+class _SshSession:
+    """Temp dir with a chmod-600 key and a known_hosts built from the pin; removed on exit, always."""
+
+    def __init__(self, host: ValidationHost):
+        self.host = host
+        self.dir = ""
+        self.key = ""
+        self.known = ""
+        self.offered: list[str] = []
+
+    def __enter__(self):
+        from .crypto import decrypt
+
+        host = self.host
+        if not shutil.which("ssh"):
+            raise DirectError("the ssh client is not installed in the backend image (needs openssh-client; image rebuild)")
+        if not host.ssh_host or host.ssh_host.startswith("-"):
+            raise DirectError("the host has no valid SSH host name")
+        key = decrypt(host.ssh_key_enc)
+        if not key:
+            raise DirectError("no SSH key on file (or it cannot be decrypted)")
+        kh, self.offered = build_known_hosts(host)
+        self.dir = tempfile.mkdtemp(prefix="rmmv-ssh-")
+        os.chmod(self.dir, 0o700)
+        self.key = os.path.join(self.dir, "id")
+        fd = os.open(self.key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key if key.endswith("\n") else key + "\n")
+        os.chmod(self.key, 0o600)
+        self.known = os.path.join(self.dir, "known_hosts")
+        with open(self.known, "w") as f:
+            f.write(kh)
+        return self
+
+    def __exit__(self, *exc):
+        if self.dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
+        return False
+
+    def argv(self, remote: str) -> list[str]:
+        return _ssh_argv(self.host, self.key, self.known, remote)
+
+
+def _note_direct(host: ValidationHost, ok: bool, error: str = "") -> None:
+    host.last_direct_ok = timezone.now() if ok else host.last_direct_ok
+    host.last_direct_error = "" if ok else clean_output(error)[:2000]
+    host.save(update_fields=["last_direct_ok", "last_direct_error"])
+
+
+def check_direct(host: ValidationHost) -> dict:
+    """Run `pveversion` over the same ssh path a run uses. {ok, output, error, offered}; records the outcome."""
+    offered: list[str] = []
+    try:
+        with _SshSession(host) as sess:
+            offered = sess.offered
+            r = subprocess.run(
+                sess.argv("pveversion"), capture_output=True, text=True, timeout=SSH_CONNECT_TIMEOUT + 30,
+                stdin=subprocess.DEVNULL,
+            )
+        out, err = clean_output(r.stdout)[:2000], clean_output(r.stderr)[:2000]
+        if r.returncode == 0 and out.strip():
+            _note_direct(host, True)
+            return {"ok": True, "output": out, "error": "", "offered": offered}
+        err = err or f"ssh exited {r.returncode}"
+    except DirectError as e:
+        err = str(e)
+        if not (host.ssh_fingerprint or "").strip() and host.ssh_host and shutil.which("ssh-keyscan"):
+            try:
+                offered = sorted({_fingerprint_of(b) for _, b in _scan_host_keys(host)})
+                err += " The host offers: " + ", ".join(offered)
+            except Exception:  # noqa: BLE001 - informational only
+                pass
+    except subprocess.TimeoutExpired:
+        err = "ssh timed out"
+    err = clean_output(err)
+    _note_direct(host, False, err)
+    return {"ok": False, "output": "", "error": err, "offered": offered}
+
+
+def _preamble(doc_env: str, mode: str, script: str) -> bytes:
+    """What goes to `bash -s` on stdin: two lines, then (later) possibly one cancel line. Nothing is in argv."""
+    b64 = lambda t: base64.b64encode(t.encode()).decode()  # noqa: E731
+    l1 = f"RMMV_DIRECT=1; RMMV_DOC_B64={b64(doc_env)}; RMM_BACKUP_MODE={mode}; export RMMV_DIRECT RMMV_DOC_B64 RMM_BACKUP_MODE"
+    l2 = (
+        'S=$(mktemp /tmp/rmmv-runner.XXXXXX) || exit 2; '
+        f'printf %s {b64(script)} | base64 -d > "$S"; bash "$S"; rc=$?; rm -f "$S"; exit $rc'
+    )
+    return (l1 + "\n" + l2 + "\n").encode()
+
+
+def _runner_text() -> str:
+    from .logic import RUNNER_DIR, RUNNERS
+
+    return (RUNNER_DIR / RUNNERS["proxmox"][2]).read_text()
+
+
+def _pid_is_ssh(pid) -> bool:
+    try:
+        return b"ssh" in open(f"/proc/{int(pid)}/cmdline", "rb").read().split(b"\0")[0]
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def kill_local(run: ValidationRun) -> bool:
+    """Kill the local ssh child of a direct run (by stored pid, only if it still is an ssh process)."""
+    if run.local_pid and _pid_is_ssh(run.local_pid):
+        try:
+            os.killpg(int(run.local_pid), signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(int(run.local_pid), signal.SIGKILL)
+            except OSError:
+                return False
+        return True
+    return False
+
+
+def _dispatch_direct(run: ValidationRun, host: ValidationHost) -> bool:
+    """Start a direct run in a worker thread (scheduler process only). False = still pending."""
+    if not DIRECT_WORKERS:
+        return False   # a web process never owns a long ssh session; the scheduler picks it up on its next tick
+    if active_on_host(host, exclude_run_id=run.id) >= max(1, host.max_concurrent):
+        return False
+    if run.mode == "validate":
+        ok, why = quota_ok(host, int(_plan(run).get("max_restore_gb", 0) or 0), exclude_run_id=run.id)
+        if not ok:
+            finish(run, "error", f"refused: {why}")
+            return False
+    if not (host.ssh_fingerprint or "").strip():
+        msg = ("no pinned host key for this direct host: refusing to connect. Fetch the host key fingerprint "
+               "and set it on the validation host.")
+        _note_direct(host, False, msg)
+        finish(run, "error", msg)
+        return False
+    run.status = "dispatched"
+    run.dispatched_at = timezone.now()
+    run.message = "starting over SSH"
+    run.save(update_fields=["status", "dispatched_at", "message"])
+    LIVE_RUNS.add(run.id)
+    threading.Thread(target=_worker, args=(run.id,), name=f"validate-direct-{run.id}", daemon=True).start()
+    return True
+
+
+def _worker(run_id: int) -> None:
+    from django.db import connection
+
+    try:
+        run = ValidationRun.objects.select_related("backend", "schedule").get(pk=run_id)
+        host = ValidationHost.objects.filter(agent_id=run.pve_agent_id).first()
+        run_direct(run, host)
+    except Exception as e:  # noqa: BLE001 - never leave a run hanging
+        try:
+            run = ValidationRun.objects.get(pk=run_id)
+            if run.status not in FINISHED:
+                finish(run, "error", clean_output(f"direct run failed: {e!r}", run))
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        LIVE_RUNS.discard(run_id)
+        connection.close()
+
+
+def apply_event(run: ValidationRun, host: ValidationHost, d: dict) -> None:
+    """One report from the script (same phases as the HTTP report). Mirrors AgentValidateReport."""
+    phase = d.get("phase")
+    if phase == "start":
+        run.status = "running"
+        run.started_at = run.started_at or timezone.now()
+        run.message = clean_output(str(d.get("message", "running"))[:2000], run)
+        run.save(update_fields=["status", "started_at", "message"])
+    elif phase == "vm":
+        ok, why = record_vm(run, d.get("vmid"), str(d.get("vm_name", "")), host)
+        if not ok:
+            run.message = f"VM id refused: {why}"
+            run.save(update_fields=["message"])
+    elif phase == "check":
+        chk = d.get("check")
+        if record_check(run, chk) and isinstance(chk, dict) and chk.get("id") == "cleanup" and chk.get("status") == "pass":
+            run.cleaned_at = timezone.now()
+            run.save(update_fields=["cleaned_at"])
+    elif phase == "done":
+        ev = d.get("evidence")
+        if isinstance(ev, dict):
+            evidence = dict(run.evidence or {})
+            text = clean_output(json.dumps(ev, separators=(",", ":"))[:20000], run)
+            try:
+                evidence["runner"] = json.loads(text)
+            except ValueError:
+                evidence["runner"] = {"truncated": text[:2000]}
+            run.evidence = evidence
+            run.save(update_fields=["evidence"])
+        run._done_report = d  # noqa: SLF001 - consumed by run_direct once ssh has exited
+
+
+def _conclude(run: ValidationRun, done: dict | None, rc, tail: str) -> None:
+    """Final status from the script's own 'done' report; the verdict only from the checks."""
+    if run.status in FINISHED:
+        return
+    if done is None:
+        if run.cancel_requested:
+            finish(run, "cancelled", "cancelled by an operator")
+        else:
+            finish(run, "error", clean_output(f"ssh ended (exit {rc}) before the runner reported a result. {tail}", run)[:1500])
+        return
+    reported = done.get("status")
+    message = clean_output(str(done.get("message", "")), run)
+    if reported == "cancelled" and run.cancel_requested:
+        finish(run, "cancelled", message or "cancelled by an operator")
+    elif run.mode == "sweep":
+        finish(run, "ok" if reported == "ok" else "error", message)
+    elif evaluate_validation(run) == "pass":
+        finish(run, "ok", message or "all required checks passed")
+    else:
+        seen = {c.get("id"): c.get("status") for c in run.checks}
+        bad = [c for c in required_checks(run) if seen.get(c) != "pass"]
+        finish(run, "error", f"restore NOT proven; not passed: {', '.join(bad)}. {message}")
+
+
+def run_direct(run: ValidationRun, host: ValidationHost | None) -> None:
+    """Run the runner on the Proxmox host over SSH and stream its output into run.log. Blocks until it ends."""
+    from .views import _env_doc
+
+    if host is None:
+        finish(run, "error", "validation host no longer exists")
+        return
+    doc = job_doc(run)
+    if doc is None:
+        finish(run, "error", "validation host, location or repository no longer exists")
+        return
+    script = _runner_text()
+    payload = _preamble(_env_doc(doc), "sweep" if run.mode == "sweep" else "validate", script)
+    del doc
+    log_buf: list[str] = []
+    done: dict | None = None
+    rc = None
+    stop = threading.Event()
+    try:
+        with _SshSession(host) as sess:
+            proc = subprocess.Popen(
+                sess.argv("bash -s"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            run.local_pid = proc.pid
+            run.save(update_fields=["local_pid"])
+
+            def feed():
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+
+            def watch():   # cancel + hard cap; own DB connection use is safe: one query per few seconds
+                from django.db import connection
+                t0 = time.monotonic()
+                cancel_at = None
+                try:
+                    while not stop.wait(3):
+                        try:
+                            cr = ValidationRun.objects.filter(pk=run.pk).values_list("cancel_requested", flat=True).first()
+                        except Exception:  # noqa: BLE001
+                            cr = False
+                        if cr and cancel_at is None:
+                            cancel_at = time.monotonic()
+                            try:
+                                proc.stdin.write(CANCEL_LINE)   # the script's trap destroys the VM
+                                proc.stdin.flush()
+                            except OSError:
+                                pass
+                        over_cap = time.monotonic() - t0 > (RUN_MAX_MINUTES + 5) * 60
+                        if over_cap or (cancel_at and time.monotonic() - cancel_at > CANCEL_GRACE_SECONDS):
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            return
+                finally:
+                    connection.close()
+
+            threading.Thread(target=feed, daemon=True).start()
+            threading.Thread(target=watch, daemon=True).start()
+            last_save = time.monotonic()
+            connected = False
+            for raw in iter(proc.stdout.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line.startswith(EVT_PREFIX):
+                    try:
+                        d = json.loads(line[len(EVT_PREFIX):])
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict):
+                        if not connected:
+                            connected = True
+                            _note_direct(host, True)
+                        apply_event(run, host, d)
+                        done = getattr(run, "_done_report", done)
+                    continue
+                log_buf.append(clean_output(line, run))
+                if time.monotonic() - last_save > 5:
+                    run.log = "\n".join(log_buf)[-LOG_KEEP:]
+                    run.save(update_fields=["log"])
+                    last_save = time.monotonic()
+            rc = proc.wait()
+            stop.set()
+    except DirectError as e:
+        _note_direct(host, False, str(e))
+        finish(run, "error", clean_output(str(e), run))
+        return
+    finally:
+        stop.set()
+        run.local_pid = None
+        run.log = "\n".join(log_buf)[-LOG_KEEP:]
+        run.save(update_fields=["log", "local_pid"])
+    tail = " ".join(log_buf[-3:])[-400:]
+    if rc == 255 and done is None:
+        _note_direct(host, False, tail or "ssh could not connect")
+    run.refresh_from_db()
+    _conclude(run, done, rc, tail)
 
 
 # --------------------------------------------------------------------------- reports from the runner
