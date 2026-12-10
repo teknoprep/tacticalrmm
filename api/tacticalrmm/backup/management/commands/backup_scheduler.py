@@ -24,7 +24,7 @@ from django.utils import timezone
 from agents.models import Agent
 from tacticalrmm.constants import AGENT_STATUS_ONLINE
 from backup import logic, notify
-from backup.models import BackupPolicy, BackupRun
+from backup.models import BackupPolicy, BackupRun, BrowseRequest, RestoreJob
 
 TICK = 60
 NO_REPORT_GRACE = timedelta(minutes=30)
@@ -62,7 +62,9 @@ class Command(BaseCommand):
         now = timezone.now()
         self.expand_due_jobs(now)
         self.dispatch_pending(now)
+        self.dispatch_reads(now)
         self.expire(now)
+        self.expire_reads(now)
         try:
             notify.tick(now, log=self.log, dry=self.dry)
         except Exception as e:  # mail trouble must never stop backups
@@ -129,7 +131,50 @@ class Command(BaseCommand):
             ):
                 logic.finish(run, "error", f"agent offline for {logic.PENDING_GIVE_UP_HOURS} h after its slot")
 
+    # 2b -----------------------------------------------------------------
+    def dispatch_reads(self, now):
+        """Pending browse requests and restores go out the way runs do, as soon as the agent is online."""
+        for model, fin in ((BrowseRequest, logic.finish_browse), (RestoreJob, logic.finish_restore)):
+            for obj in model.objects.select_related("backend").filter(status="pending"):
+                agent = Agent.objects.select_related("site", "site__client").filter(agent_id=obj.agent_id).first()
+                if agent is None:
+                    fin(obj, "error", "agent no longer exists")
+                    continue
+                if self.dry:
+                    self.log(f"would dispatch {model.__name__} {obj.id} (agent {agent.status})")
+                    continue
+                if logic.dispatch_read(obj, agent):
+                    self.log(f"dispatched {model.__name__} {obj.id} {obj.agent_id}")
+
     # 3 ------------------------------------------------------------------
+    def expire_reads(self, now):
+        if self.dry:
+            return
+        # browse: an unanswered request is dropped after 10 minutes (the UI asks again)
+        for br in BrowseRequest.objects.filter(
+            status="pending", created_time__lt=now - timedelta(minutes=logic.PENDING_BROWSE_MINUTES)
+        ):
+            logic.finish_browse(br, "expired", "agent did not come online in time")
+        for br in BrowseRequest.objects.filter(status="dispatched", dispatched_at__lt=now - timedelta(minutes=15)):
+            logic.finish_browse(br, "error", "the agent did not answer (runner never reported)")
+        # restore: a pending restore waits up to 24 h for its agent, then errors
+        for job in RestoreJob.objects.filter(
+            status="pending", created_time__lt=now - timedelta(hours=logic.PENDING_RESTORE_GIVE_UP_HOURS)
+        ):
+            logic.finish_restore(
+                job, "error", f"agent offline for {logic.PENDING_RESTORE_GIVE_UP_HOURS} h; restore not started"
+            )
+        for job in RestoreJob.objects.filter(status__in=["dispatched", "running"], cancel_requested=True):
+            agent = Agent.objects.filter(agent_id=job.agent_id).first()
+            if agent is None or agent.status != AGENT_STATUS_ONLINE:
+                logic.finish_restore(job, "cancelled", "cancelled by an operator; the agent is offline")
+        for job in RestoreJob.objects.filter(status="dispatched", dispatched_at__lt=now - NOT_STARTED):
+            logic.finish_restore(job, "error", "runner never started (agent did not run the script, or cannot reach the API)")
+        limit = timedelta(minutes=logic.RESTORE_TIMEOUT_MINUTES + logic.LOCK_WAIT_MINUTES) + NO_REPORT_GRACE
+        for job in RestoreJob.objects.filter(status="running"):
+            if job.started_at and now - job.started_at > limit:
+                logic.finish_restore(job, "error", "no result reported before the restore timeout")
+
     def expire(self, now):
         if self.dry:
             return

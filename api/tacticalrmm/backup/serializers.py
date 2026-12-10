@@ -6,7 +6,7 @@ from rest_framework import serializers
 
 from tacticalrmm.permissions import _has_perm_on_client
 
-from .models import BackupNotify, BackupPolicy, BackupRun, StorageBackend
+from .models import BackupNotify, BackupPolicy, BackupRun, RestoreJob, StorageBackend
 
 
 def _is_superuser(user) -> bool:
@@ -266,6 +266,32 @@ class BackupRunSerializer(serializers.ModelSerializer):
         if not ref:
             return None
         return round((timezone.now() - ref).total_seconds() / 3600, 1)
+
+
+class RestoreJobSerializer(serializers.ModelSerializer):
+    """The list/detail row of a restore. No token, and the log has its own endpoint."""
+
+    client_name = serializers.SerializerMethodField()
+    site_name = serializers.SerializerMethodField()
+    backend_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = RestoreJob
+        fields = [
+            "id", "host", "agent_id", "client", "client_name", "site", "site_name", "backend", "backend_name",
+            "snapshot_id", "snapshot_time", "kind", "paths", "target_path", "overwrite", "status",
+            "cancel_requested", "requested_by", "created_time", "dispatched_at", "started_at", "finished_at",
+            "files_restored", "bytes_restored", "message",
+        ]
+
+    def get_client_name(self, obj):
+        return obj.client.name if obj.client else None
+
+    def get_site_name(self, obj):
+        return obj.site.name if obj.site else None
+
+    def get_backend_name(self, obj):
+        return obj.backend.name if obj.backend else None
 
 
 EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")

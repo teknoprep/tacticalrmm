@@ -15,6 +15,15 @@
 #   RMM_BACKUP_DB_HOOKS     JSON list; type sqlserver entries: {type, database, optional instance}
 #   RMM_BACKUP_FREEZE_MAX, RMM_BACKUP_COW_PERCENT  Linux only, read and ignored here
 # The report adds consistency_achieved, snapshot_backend, freeze_ms and hook_results.
+#
+# Browse + restore (env RMM_BACKUP_MODE, default backup):
+#   list     read-only `restic snapshots --json` / `restic ls --json <snap> <dir>` (one level). No init, no
+#            host mutex, no restic lock; fails when the repository is missing. At most 5000 entries.
+#   restore  files: `restic restore <snap> --include <path>... --target <dir> --verify`, never --delete. Restic
+#            names snapshot paths /C/Users/x, so a new target holds <target>\C\Users\x. Restoring over the
+#            originals (overwrite, confirmed by the operator) restores into a staging folder first and copies
+#            each path from there to C:\Users\x.
+#            image: the image is restored as a FILE to a new path (restic dump). No wbadmin restore.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -23,6 +32,13 @@ $ProgressPreference = 'SilentlyContinue'
 $Api = $env:RMM_BACKUP_API
 $Token = $env:RMM_BACKUP_TOKEN
 if (-not $Api -or -not $Token) { Write-Output 'RMM_BACKUP_API / RMM_BACKUP_TOKEN not set'; exit 2 }
+
+$Mode = ([string]$env:RMM_BACKUP_MODE).Trim().ToLower()
+if (-not $Mode) { $Mode = 'backup' }
+if ($Mode -cnotmatch '^(backup|list|restore)$') { Write-Output 'RMM_BACKUP_MODE must be backup, list or restore'; exit 2 }
+$ListMax = 5000
+$script:ListNodes = @(); $script:ListSnaps = ''; $script:ListTrunc = $false
+$script:ResFiles = 0; $script:ResBytes = 0; $script:ListOp = ''
 
 $Base = Join-Path $env:ProgramData 'RMMBackup'
 $Bin = Join-Path $Base 'bin'
@@ -68,9 +84,35 @@ function Log([string]$msg) {
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
+# JSON for one string value (PS 5.1 ConvertTo-Json on a bare string gives a quoted JSON string)
+function Json-Str([string]$v) { return (ConvertTo-Json -InputObject ([string]$v) -Compress) }
+
+function Report-Read([string]$status, [string]$message) {
+    $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
+    $b = New-Object Text.StringBuilder
+    [void]$b.Append('{"phase":"done","status":' + (Json-Str $status) + ',"message":' + (Json-Str $message) + ',')
+    if ($Mode -ceq 'list') {
+        [void]$b.Append('"op":' + (Json-Str $script:ListOp) + ',"truncated":' + $(if ($script:ListTrunc) { 'true' } else { 'false' }) + ',')
+        if ($status -ceq 'ok' -and $script:ListOp -ceq 'ls') {
+            [void]$b.Append('"entries":[' + (@($script:ListNodes) -join ',') + '],')
+        } elseif ($status -ceq 'ok') {
+            $sn = $script:ListSnaps; if (-not $sn) { $sn = '[]' }
+            [void]$b.Append('"snapshots":' + $sn + ',')
+        }
+    } else {
+        [void]$b.Append('"files_restored":' + [int64]$script:ResFiles + ',"bytes_restored":' + [int64]$script:ResBytes + ',')
+    }
+    [void]$b.Append('"log":' + (Json-Str $tail) + '}')
+    try {
+        Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers `
+            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($b.ToString())) | Out-Null
+    } catch { Write-Output "could not post the result to ${Api}: $($_.Exception.Message)" }
+}
+
 function Report-Done([string]$status, [string]$message) {
     if (Test-Path $CancelFlag) { $status = 'cancelled'; $message = 'cancelled by the operator (restic stopped, staging cleaned up)' }
     Log "result: $status - $message"
+    if ($Mode -cne 'backup') { Report-Read $status $message; $script:Reported = $true; return }
     $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
     $body = @{
         phase            = 'done'
@@ -482,7 +524,8 @@ try {
     # one runner at a time per host: a second job waits (up to 2h) instead of failing.
     # An abandoned mutex (previous runner killed) is ours: WaitOne throws but we hold it.
     $got = $false
-    try { $got = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true }
+    if ($Mode -ceq 'list') { $got = $true }   # list only reads: it answers while a backup runs
+    else { try { $got = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $got = $true } }
     if (-not $got) {
         Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers -ContentType 'application/json' `
             -Body '{"phase":"start","message":"waiting for another backup run on this host"}' | Out-Null
@@ -499,10 +542,13 @@ try {
     catch { Fail "could not fetch the job from $Api (expired token or API error): $($_.Exception.Message)" }
     Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers -ContentType 'application/json' `
         -Body '{"phase":"start","message":"running"}' | Out-Null
+    $jobMode = [string]$J.mode; if (-not $jobMode) { $jobMode = 'backup' }
+    if ($jobMode -cne $Mode) { Fail "the job document is for mode '$jobMode' but this runner was started in mode '$Mode'" }
     Start-CancelPoller
     $D = $J.dest
-    Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider)"
-    try { Find-Docker } catch { Log 'docker detection failed' }
+    Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider) (mode $Mode)"
+    if ($Mode -cne 'backup') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }   # file names in restic's JSON are UTF-8
+    if ($Mode -ceq 'backup') { try { Find-Docker } catch { Log 'docker detection failed' } }
 
     if (-not [Environment]::Is64BitOperatingSystem) { Fail '32-bit Windows is not supported' }
     $Tools = $J.tools
@@ -570,7 +616,7 @@ try {
         }
         'local' {
             $env:RESTIC_REPOSITORY = (Join-Path $D.path ($J.repo_path -replace '/', '\'))
-            New-Item -ItemType Directory -Path $env:RESTIC_REPOSITORY -Force | Out-Null
+            if ($Mode -ceq 'backup') { New-Item -ItemType Directory -Path $env:RESTIC_REPOSITORY -Force | Out-Null }
         }
         'nfs' { Fail 'NFS locations are Linux-only; use an SMB location for Windows hosts' }
         default { Fail "unknown destination type '$($D.provider)'" }
@@ -582,6 +628,8 @@ try {
 
     R @('cat', 'config') | Out-Null
     if ($script:LastExit -ne 0) {
+        # list and restore only read: a missing repository is an error, never a reason to create one
+        if ($Mode -cne 'backup') { Fail 'no repository found for this host on this location (nothing was created)' }
         Log 'no repository yet - initialising'
         R @('init') | Out-Null
         if ($script:LastExit -ne 0) {
@@ -612,7 +660,150 @@ try {
             Fail "could not open or create the repository$($hint): $why"
         }
     }
-    R @('unlock') | Out-Null
+    if ($Mode -ceq 'backup') { R @('unlock') | Out-Null }
+
+    # ------------------------------------------------------------ list (browse) and restore
+    function Test-SnapId([string]$id) { return ($id -cmatch '^[0-9a-f]{64}$') }
+    function Test-ResticPath([string]$p) {
+        return (($p -cmatch '^/') -and ($p -cnotmatch '[\x00-\x1f\x7f]') -and (($p -split '/') -cnotcontains '..'))
+    }
+    function Test-WinTarget([string]$t) {
+        if ($t -cnotmatch '^[A-Za-z]:\\') { return $false }
+        if ($t -cmatch '["<>|?*%&^!]' -or $t.Substring(2).Contains(':')) { return $false }
+        if ((($t -split '[\\/]+')) -contains '..') { return $false }
+        return $true
+    }
+
+    if ($Mode -ceq 'list') {
+        $script:ListOp = [string]$J.op
+        if ($script:ListOp -ceq 'snapshots') {
+            Log 'listing snapshots (read-only)'
+            $o = R @('snapshots', '--no-lock', '--json')
+            if ($script:LastExit -ne 0) { Fail "restic snapshots failed (exit $($script:LastExit)) - see log" }
+            $script:ListSnaps = (@($o) -join '')
+            if ($script:ListSnaps.Length -gt 8000000) { Fail 'too many snapshots to list in one answer' }
+        } elseif ($script:ListOp -ceq 'ls') {
+            if (-not (Test-SnapId ([string]$J.snapshot_id))) { Fail 'snapshot id must be 64 hex characters' }
+            $dir = [string]$J.path; if (-not $dir) { $dir = '/' }
+            if (-not (Test-ResticPath $dir)) { Fail 'bad path' }
+            Log ("listing $dir of snapshot " + ([string]$J.snapshot_id).Substring(0, 8) + ' (one level, read-only)')
+            $o = R @('ls', '--no-lock', '--json', [string]$J.snapshot_id, $dir)
+            if ($script:LastExit -ne 0) { Fail "restic ls failed (exit $($script:LastExit)) - see log" }
+            $nodes = @($o | Where-Object { $_ -cmatch '"struct_type":"node"' })
+            if ($nodes.Count -gt $ListMax) { $script:ListTrunc = $true; $nodes = @($nodes | Select-Object -First $ListMax); Log "listing cut at $ListMax entries" }
+            $script:ListNodes = $nodes
+        } else { Fail "unknown list operation '$($script:ListOp)'" }
+        Report-Done 'ok' 'listed'
+        exit 0
+    }
+
+    if ($Mode -ceq 'restore') {
+        $snap = [string]$J.snapshot_id
+        if (-not (Test-SnapId $snap)) { Fail 'snapshot id must be 64 hex characters' }
+        $rpaths = @($J.paths | Where-Object { $_ })
+        if ($rpaths.Count -eq 0) { Fail 'no paths to restore' }
+        foreach ($rp in $rpaths) {
+            if (-not (Test-ResticPath ([string]$rp))) { Fail 'refusing a path that is not absolute or has control characters or ..' }
+            if ([string]$rp -ceq '/') { Fail "refusing to restore '/' as a whole" }
+        }
+        $kind = [string]$J.kind
+        if ($kind -ceq 'files') {
+            $inc = @()
+            foreach ($rp in $rpaths) { $inc += @('--include', [string]$rp) }
+            $inPlace = ($J.overwrite -eq $true)
+            $stagingRoot = Join-Path $env:SystemDrive ('RMMRestore\.staging-' + $J.run_id)
+            if ($inPlace) {
+                foreach ($rp in $rpaths) { if ([string]$rp -cnotmatch '^/[A-Za-z](/|$)') { Fail "cannot restore $rp over its original location (not a drive path)" } }
+                if (Test-Path -LiteralPath $stagingRoot) { Fail "staging folder $stagingRoot already exists" }
+                $target = $stagingRoot
+                Log 'restoring over the ORIGINAL locations (overwrite confirmed by the operator); nothing is deleted'
+            } else {
+                $target = [string]$J.target_path
+                if (-not (Test-WinTarget $target) -or $target.Length -le 3) { Fail 'target must be a drive path to a folder, e.g. D:\Restore' }
+                if (Test-Path -LiteralPath $target) {
+                    $it = Get-Item -LiteralPath $target -Force
+                    if (-not $it.PSIsContainer -or @(Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue).Count -gt 0) {
+                        Fail "target $target exists and is not an empty folder - nothing was restored"
+                    }
+                }
+                Log "restoring into $target (new folder); snapshot paths /C/... appear as $target\C\..."
+            }
+            New-Item -ItemType Directory -Path $target -Force | Out-Null
+            $rargs = @('restore', $snap, '--no-lock', '--json', '--verify', '--overwrite', 'never') + $inc + @('--target', $target)
+            $o = R $rargs
+            $rrc = $script:LastExit
+            $o | Where-Object { $_ -cmatch '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+            $sum = $o | Where-Object { $_ -cmatch '"message_type":"summary"' } | Select-Object -Last 1
+            if ($sum) { $sj = $sum | ConvertFrom-Json; $script:ResFiles = [int64]$sj.files_restored; $script:ResBytes = [int64]$sj.bytes_restored }
+            if ($rrc -ne 0) { Fail "restic restore failed (exit $rrc) - see log; files already written stay in $target" }
+            if ($inPlace) {
+                foreach ($rp in $rpaths) {
+                    $m = [regex]::Match([string]$rp, '^/([A-Za-z])(/.*)?$')
+                    $dst = $m.Groups[1].Value.ToUpper() + ':' + ($m.Groups[2].Value -replace '/', '\')
+                    if ($dst.Length -le 2) { $dst = $dst + '\' }
+                    $src = Join-Path $stagingRoot ($m.Groups[1].Value + ($m.Groups[2].Value -replace '/', '\'))
+                    if (-not (Test-Path -LiteralPath $src)) { Log "not in the restored data: $rp"; continue }
+                    if ((Get-Item -LiteralPath $src -Force).PSIsContainer) {
+                        New-Item -ItemType Directory -Path $dst -Force | Out-Null
+                        Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+                    } else {
+                        New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+                        Copy-Item -LiteralPath $src -Destination $dst -Force
+                    }
+                    Log "copied $rp to $dst"
+                }
+                Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+                $where = 'the original locations'
+            } else { $where = $target }
+            if ($script:ResFiles -eq 0) { Report-Done 'warn' 'restore finished but no files were restored (nothing matched in the snapshot?)'; exit 0 }
+            Report-Done 'ok' "restored $($script:ResFiles) file(s), $($script:ResBytes) bytes to $where, verified"
+            exit 0
+        }
+        elseif ($kind -ceq 'image') {
+            $img = [string]$rpaths[0]
+            $target = [string]$J.target_path
+            if (-not (Test-WinTarget $target) -or $target.Length -le 3) { Fail 'image target must be a drive path to a new file' }
+            if (Test-Path -LiteralPath $target) { Fail "image target $target already exists - choose a new file name; nothing was written" }
+            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+            Log "restoring image $img of snapshot $($snap.Substring(0, 8)) to the file $target (no wbadmin restore)"
+            # restic dump writes the bytes to stdout: copy them to the file as bytes (PowerShell's > would re-encode them)
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $Restic
+            $dumpArgs = @($ResticOpts + @('dump', '--no-lock', $snap, $img))
+            $psi.Arguments = (($dumpArgs | ForEach-Object { '"' + ([string]$_ -replace '"', '\"') + '"' }) -join ' ')
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $proc = [Diagnostics.Process]::Start($psi)
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $fs = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try { $proc.StandardOutput.BaseStream.CopyTo($fs) } finally { $fs.Dispose() }
+            $proc.WaitForExit()
+            $err = $errTask.Result
+            if ($err) { Add-Content -Path $LogFile -Value (($err -split "`n" | Select-Object -Last 50) -join "`n") -Encoding UTF8 }
+            if ($proc.ExitCode -ne 0) {
+                Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+                Fail "restic dump failed (exit $($proc.ExitCode)) - the partial file was removed"
+            }
+            Test-Cancelled
+            $script:ResFiles = 1; $script:ResBytes = (Get-Item -LiteralPath $target).Length
+            $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLower()
+            $so = R @('snapshots', '--no-lock', '--json', $snap)
+            $want = ''
+            $wm = [regex]::Match((@($so) -join ''), 'sha256:([0-9a-f]{64})')
+            if ($wm.Success) { $want = $wm.Groups[1].Value }
+            if (-not $want) {
+                Report-Done 'warn' "image written to $target ($($script:ResBytes) bytes, sha256 $sha); the snapshot records no sha256 to check it against (restic itself verified every block it read)"
+            } elseif ($want -ceq $sha) {
+                Report-Done 'ok' "image written to $target ($($script:ResBytes) bytes), sha256 $sha matches the one recorded in the snapshot"
+            } else {
+                Report-Done 'error' "image written to $target but its sha256 $sha differs from the recorded $want"
+                exit 1
+            }
+            exit 0
+        }
+        else { Fail "unknown restore kind '$kind'" }
+    }
 
     # ------------------------------------------------------------ backup
     $paths = @(); $missing = @()

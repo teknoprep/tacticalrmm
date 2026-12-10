@@ -17,6 +17,14 @@
 #                           (needs jq; sqlserver hooks belong to the Windows runner and are skipped)
 #   RMM_BACKUP_FREEZE_MAX   seconds a filesystem may stay frozen before the watchdog thaws it (10)
 #   RMM_BACKUP_COW_PERCENT  snapshot copy-on-write size as % of the origin LV (15)
+# Browse + restore (set by the dispatcher; default backup):
+#   RMM_BACKUP_MODE=list     read-only: `restic snapshots --json` or `restic ls --json <snap> <dir>`
+#                            (not recursive). No init, no host lock, no restic repo lock, fails when the
+#                            repository does not exist. The result is posted back as JSON, at most 5000 entries.
+#   RMM_BACKUP_MODE=restore  files: `restic restore <snap> --include <path>... --target <dir> --verify`
+#                            (never --delete; no overwrite unless the job says overwrite and then only the
+#                            original paths). image: `restic dump <snap> <image>` into a NEW file, sha256-checked.
+#                            Takes the host lock like a backup, so a restore never runs beside one.
 # TEST ONLY (never set in production):
 #   RMM_BACKUP_TEST_SLEEP_IN_FREEZE=<sec>  sleep that long inside the freeze window, after the
 #                                          snapshots exist (to test the watchdog)
@@ -32,6 +40,10 @@ umask 077
 API="${RMM_BACKUP_API:-}"
 TOKEN="${RMM_BACKUP_TOKEN:-}"
 if [ -z "$API" ] || [ -z "$TOKEN" ]; then echo "RMM_BACKUP_API / RMM_BACKUP_TOKEN not set"; exit 2; fi
+
+MODE="${RMM_BACKUP_MODE:-backup}"
+case "$MODE" in backup|list|restore) ;; *) echo "RMM_BACKUP_MODE must be backup, list or restore"; exit 2 ;; esac
+LIST_MAX=5000
 
 BASE=/var/lib/rmm-backup
 BIN="$BASE/bin"
@@ -108,11 +120,44 @@ docker_projects_json() {
   printf '%s]' "$out"
 }
 
+# list / restore state
+LIST_NODES="$BASE/work/list-$$.nodes"; LIST_SNAPS="$BASE/work/list-$$.snaps"; LIST_BODY="$BASE/work/list-$$.body"
+LIST_TRUNC=false; RES_FILES=0; RES_BYTES=0; RESTORE_PARTIAL=""
+
+post_file() { # url file  (a listing can be far larger than one argv word)
+  if command -v curl >/dev/null; then
+    curl -fsS --retry 3 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$2" "$1" >/dev/null
+  else
+    wget -qO- --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$2" "$1" >/dev/null
+  fi
+}
+
+report_read() { # status message — the report of a list or restore run
+  local status="$1" msg="$2"
+  {
+    printf '{"phase":"done","status":%s,"message":%s,' "$(json_str "$status")" "$(json_str "$msg")"
+    if [ "$MODE" = list ]; then
+      printf '"op":%s,"truncated":%s,' "$(json_str "${J_OP:-}")" "$LIST_TRUNC"
+      if [ "$status" = ok ] && [ "${J_OP:-}" = ls ]; then
+        printf '"entries":['; [ -s "$LIST_NODES" ] && paste -sd, "$LIST_NODES"; printf '],'
+      elif [ "$status" = ok ]; then
+        printf '"snapshots":'; if [ -s "$LIST_SNAPS" ]; then cat "$LIST_SNAPS"; else printf '[]'; fi; printf ','
+      fi
+    else
+      printf '"files_restored":%s,"bytes_restored":%s,' "$(num "$RES_FILES")" "$(num "$RES_BYTES")"
+    fi
+    printf '"log":%s}' "$(json_str "$(tail -n 300 "$LOG")")"
+  } > "$LIST_BODY"
+  post_file "$API/backup/agent/report/" "$LIST_BODY" || echo "could not post the result to $API"
+  rm -f "$LIST_BODY"
+}
+
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
   if [ -e "$CANCEL_FLAG" ]; then status=cancelled; msg="cancelled by the operator (restic stopped, snapshots and mounts cleaned up)"; fi
   log "result: $status — $msg"
+  if [ "$MODE" != backup ]; then report_read "$status" "$msg"; REPORTED=1; return 0; fi
   local body
   body="{\"phase\":\"done\",\"status\":$(json_str "$status"),\"message\":$(json_str "$msg"),"
   body+="\"bytes_added\":$(num "${S_ADDED:-0}"),\"total_bytes\":$(num "${S_TOTAL:-0}"),"
@@ -636,6 +681,8 @@ cleanup() {
   [ "$REPORTED" = 1 ] || report_done error "runner exited unexpectedly (see log)"
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT"; then umount "$NFS_MNT" || umount -l "$NFS_MNT"; fi
   rm -rf "$DOCKER_EXPORT"   # may hold expanded compose config (secrets): never left behind
+  [ -n "$RESTORE_PARTIAL" ] && rm -f -- "$RESTORE_PARTIAL"   # a half-written image is never left looking like a good one
+  rm -f "$LIST_NODES" "$LIST_SNAPS" "$LIST_BODY" "$BASE/work/restore.json"
   rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
 }
 trap cleanup EXIT
@@ -644,8 +691,9 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # one runner at a time per host: a second job waits (up to 2h) instead of failing
-exec 9>"$BASE/lock"
-if command -v flock >/dev/null && ! flock -n 9; then
+# (list mode takes no lock: it only reads, and must answer while a backup runs)
+if [ "$MODE" != list ]; then exec 9>"$BASE/lock"; fi
+if [ "$MODE" != list ] && command -v flock >/dev/null && ! flock -n 9; then
   http_post_json "$API/backup/agent/report/" \
     '{"phase":"start","message":"waiting for another backup run on this host"}' || true
   if ! flock -w 7200 9; then
@@ -696,8 +744,9 @@ while IFS= read -r line; do
   printf -v "J_$k" '%s' "$(printf '%s' "$v" | base64 -d)"
 done <<< "$DOC"
 unset DOC
+[ "${J_MODE:-backup}" = "$MODE" ] || fail "the job document is for mode '${J_MODE:-backup}' but this runner was started in mode '$MODE'"
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
-log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER"
+log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER (mode $MODE)"
 start_cancel_poller
 
 # ---------------------------------------------------------------- docker detection
@@ -723,7 +772,7 @@ detect_docker() {
   fi
   log "docker detected: ${#DOCKER_PROJECTS[@]} compose project(s), $DOCKER_CONTAINERS container(s)"
 }
-detect_docker || true
+[ "$MODE" = backup ] && { detect_docker || true; }
 
 # ---------------------------------------------------------------- consistency settings
 cfg() { local e="RMM_BACKUP_$1" j="J_$1"; printf '%s' "${!e:-${!j:-$2}}"; }
@@ -835,11 +884,11 @@ case "$J_D_PROVIDER" in
     NFS_MNT="$BASE/mnt/$J_RUN_ID"; mkdir -p "$NFS_MNT"
     mount -t nfs -o soft,timeo=600,retrans=3 "$J_D_HOST:/${J_D_SHARE#/}" "$NFS_MNT" 2>>"$LOG" || fail "NFS mount of $J_D_HOST:$J_D_SHARE failed"
     export RESTIC_REPOSITORY="$NFS_MNT/$(join_path "$J_D_PATH" "$J_REPO_PATH")"
-    mkdir -p "$RESTIC_REPOSITORY"
+    [ "$MODE" = backup ] && mkdir -p "$RESTIC_REPOSITORY"
     ;;
   local)
     export RESTIC_REPOSITORY="/$(join_path "$J_D_PATH" "$J_REPO_PATH")"
-    mkdir -p "$RESTIC_REPOSITORY"
+    [ "$MODE" = backup ] && mkdir -p "$RESTIC_REPOSITORY"
     ;;
   *) fail "unknown destination type '$J_D_PROVIDER'" ;;
 esac
@@ -849,6 +898,8 @@ log "repository: ${RESTIC_REPOSITORY%%@*}"
 r() { "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} "$@"; }
 
 if ! r cat config >/dev/null 2>>"$LOG"; then
+  # list and restore only ever read: a missing repository is an error, never a reason to create one
+  [ "$MODE" = backup ] || fail "no repository found for this host on this location (nothing was created)"
   log "no repository yet — initialising"
   if ! r init >>"$LOG" 2>&1; then
     # behind restic, rclone only says "exit status 1"; ask rclone directly for the real cause
@@ -866,7 +917,124 @@ if ! r cat config >/dev/null 2>>"$LOG"; then
     fail "could not open or create the repository$hint: ${why:-see log}"
   fi
 fi
-r unlock >>"$LOG" 2>&1 || true   # removes only stale locks
+[ "$MODE" = backup ] && { r unlock >>"$LOG" 2>&1 || true; }   # removes only stale locks
+
+# ---------------------------------------------------------------- list (browse) and restore
+jfield() { printf '%s' "$1" | sed -n "s/.*\"$2\":\"\{0,1\}\([^,\"}]*\).*/\1/p"; }
+is_hex64() { [[ $1 =~ ^[0-9a-f]{64}$ ]]; }
+bad_path() { [[ $1 != /* || $1 =~ [[:cntrl:]] || $1 == *'/../'* || $1 == */.. ]]; }
+
+run_list() {
+  local rc
+  case "${J_OP:-}" in
+    snapshots)
+      log "listing snapshots (read-only)"
+      r snapshots --no-lock --json > "$LIST_SNAPS" 2>>"$LOG"; rc=$?
+      [ $rc -eq 0 ] || fail "restic snapshots failed (exit $rc) — see log"
+      [ "$(stat -c %s "$LIST_SNAPS")" -le 8000000 ] || fail "too many snapshots to list in one answer"
+      ;;
+    ls)
+      is_hex64 "${J_SNAPSHOT_ID:-}" || fail "snapshot id must be 64 hex characters"
+      local dir="${J_PATH:-/}"; [ -n "$dir" ] || dir=/
+      bad_path "$dir" && fail "bad path"
+      log "listing ${dir} of snapshot ${J_SNAPSHOT_ID:0:8} (one level, read-only)"
+      # restic lists the folder itself first, then its children: keep one line more than the cap for it
+      r ls --no-lock --json "$J_SNAPSHOT_ID" "$dir" 2>>"$LOG" | grep '"struct_type":"node"' | head -n $((LIST_MAX + 2)) > "$LIST_NODES"
+      rc=${PIPESTATUS[0]}
+      # 141 = restic stopped by SIGPIPE once we had enough lines: that is the cap, not a failure
+      [ $rc -eq 0 ] || [ $rc -eq 141 ] || fail "restic ls failed (exit $rc) — see log"
+      if [ "$(wc -l < "$LIST_NODES")" -gt $((LIST_MAX + 1)) ]; then
+        head -n $((LIST_MAX + 1)) "$LIST_NODES" > "$LIST_NODES.cut" && mv "$LIST_NODES.cut" "$LIST_NODES"
+        LIST_TRUNC=true
+        log "listing cut at $LIST_MAX entries"
+      fi
+      ;;
+    *) fail "unknown list operation '${J_OP:-}'" ;;
+  esac
+  report_done ok "listed"
+}
+
+restore_files() {
+  local target args p out rc summary
+  is_hex64 "${J_SNAPSHOT_ID:-}" || fail "snapshot id must be 64 hex characters"
+  args=(restore "$J_SNAPSHOT_ID" --no-lock --json --verify)
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    bad_path "$p" && fail "refusing a path that is not absolute or has control characters or '..'"
+    [ "$p" = / ] && fail "refusing to restore '/' as a whole"
+    args+=(--include "$p")
+  done <<< "$J_PATHS"
+  [ "${#args[@]}" -gt 6 ] || fail "no paths to restore"
+  if [ "${J_OVERWRITE:-0}" = 1 ]; then
+    target=/
+    log "restoring over the ORIGINAL locations (overwrite confirmed by the operator); nothing is deleted"
+  else
+    target="$J_TARGET_PATH"
+    bad_path "$target" && fail "target must be an absolute path"
+    case "$target" in /|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*) fail "target $target is not allowed" ;; esac
+    if [ -e "$target" ] || [ -L "$target" ]; then
+      if [ -L "$target" ] || [ ! -d "$target" ] || [ -n "$(ls -A -- "$target" 2>/dev/null)" ]; then
+        fail "target $target exists and is not an empty folder — nothing was restored"
+      fi
+    fi
+    mkdir -p -- "$target" || fail "cannot create $target"
+    args+=(--overwrite never)
+    log "restoring into $target (new folder)"
+  fi
+  out="$BASE/work/restore.json"
+  r "${args[@]}" --target "$target" > "$out" 2>>"$LOG"; rc=$?
+  summary=$(grep '"message_type":"summary"' "$out" | tail -n 1)
+  grep '"message_type":"error"' "$out" | head -n 20 >> "$LOG"
+  RES_FILES=$(num "$(jfield "$summary" files_restored)"); RES_BYTES=$(num "$(jfield "$summary" bytes_restored)")
+  [ $rc -eq 0 ] || fail "restic restore failed (exit $rc) — see log; files already written stay in $target"
+  if [ "$RES_FILES" -eq 0 ]; then report_done warn "restore finished but no files were restored (nothing matched in the snapshot?)"; return 0; fi
+  report_done ok "restored $RES_FILES file(s), $RES_BYTES bytes into $target, verified"
+}
+
+restore_image() {
+  local p target pd rpd rt sha want rc
+  is_hex64 "${J_SNAPSHOT_ID:-}" || fail "snapshot id must be 64 hex characters"
+  p=$(printf '%s\n' "$J_PATHS" | sed -n '1p')
+  bad_path "$p" && fail "bad image path"
+  target="$J_TARGET_PATH"
+  bad_path "$target" && fail "image target must be an absolute file path"
+  pd=$(dirname -- "$target")
+  case "$pd" in /dev|/dev/*|/proc|/proc/*|/sys|/sys/*) fail "image target must not be under /dev, /proc or /sys" ;; esac
+  mkdir -p -- "$pd" || fail "cannot create $pd"
+  rpd=$(readlink -f -- "$pd") || fail "cannot resolve $pd"
+  rt="$rpd/$(basename -- "$target")"
+  case "$rt" in /dev|/dev/*|/proc|/proc/*|/sys|/sys/*) fail "image target must not be under /dev, /proc or /sys" ;; esac
+  if [ -e "$target" ] || [ -L "$target" ] || [ -b "$target" ] || [ -c "$target" ]; then
+    fail "image target $target already exists — choose a new file name; nothing was written"
+  fi
+  log "restoring image ${p} of snapshot ${J_SNAPSHOT_ID:0:8} to the file $rt"
+  RESTORE_PARTIAL="$rt"
+  ( set -o noclobber; r dump --no-lock "$J_SNAPSHOT_ID" "$p" > "$rt" 2>>"$LOG" ); rc=$?
+  if [ $rc -ne 0 ]; then rm -f -- "$rt"; RESTORE_PARTIAL=""; fail "restic dump failed (exit $rc) — the partial file was removed"; fi
+  RES_BYTES=$(stat -c %s -- "$rt"); RES_FILES=1
+  sha=$(sha256sum -- "$rt" | cut -d' ' -f1)
+  want=$(r snapshots --no-lock --json "$J_SNAPSHOT_ID" 2>>"$LOG" | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1)
+  want=${want#sha256:}
+  RESTORE_PARTIAL=""
+  if [ -z "$want" ]; then
+    report_done warn "image written to $rt ($RES_BYTES bytes, sha256 $sha); the snapshot records no sha256 to check it against (restic itself verified every block it read)"
+  elif [ "$want" = "$sha" ]; then
+    report_done ok "image written to $rt ($RES_BYTES bytes), sha256 $sha matches the one recorded in the snapshot"
+  else
+    report_done error "image written to $rt but its sha256 $sha differs from the recorded $want"
+    exit 1
+  fi
+}
+
+if [ "$MODE" = list ]; then run_list; exit 0; fi
+if [ "$MODE" = restore ]; then
+  case "${J_KIND:-}" in
+    files) restore_files ;;
+    image) restore_image ;;
+    *) fail "unknown restore kind '${J_KIND:-}'" ;;
+  esac
+  exit 0
+fi
 
 # ---------------------------------------------------------------- backup
 : > "$BASE/work/paths"; : > "$BASE/work/excludes"

@@ -28,7 +28,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from .crypto import encrypt
-from .models import BackupPolicy, BackupRepoKey, BackupRun, StorageBackend
+from .models import BackupPolicy, BackupRepoKey, BackupRun, BrowseRequest, RestoreJob, StorageBackend
 
 if TYPE_CHECKING:
     from agents.models import Agent
@@ -146,6 +146,21 @@ def api_base_url() -> str:
     return f"https://{host}"
 
 
+def _dest_doc(dest: StorageBackend) -> dict:
+    return {
+        "provider": dest.provider,
+        "host": dest.host,
+        "port": dest.port or 0,
+        "share": dest.share,
+        "path": dest.path,
+        "region": dest.region,
+        "endpoint": dest.endpoint,
+        "username": dest.username,
+        "secret": dest.secret,
+        "tls": dest.tls,
+    }
+
+
 def job_document(run: BackupRun, agent: "Agent") -> dict:
     """Everything the runner needs. Only ever served to the holder of this run's token."""
     job: BackupPolicy = run.policy
@@ -174,22 +189,52 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "rmm_backup_freeze_max": job.freeze_max_seconds,
         "rmm_backup_cow_percent": job.cow_percent,
         "rmm_backup_include_docker": job.include_docker_config,
-        "dest": {
-            "provider": dest.provider,
-            "host": dest.host,
-            "port": dest.port or 0,
-            "share": dest.share,
-            "path": dest.path,
-            "region": dest.region,
-            "endpoint": dest.endpoint,
-            "username": dest.username,
-            "secret": dest.secret,
-            "tls": dest.tls,
-        },
+        "dest": _dest_doc(dest),
         "repo_path": key.repo_path,
         "repo_password": key.password,
         "tools": TOOLS,
     }
+
+
+def existing_repo_key(backend: StorageBackend, agent_id: str) -> BackupRepoKey | None:
+    """Browse and restore never mint a repository key: no key means no repository to read."""
+    return BackupRepoKey.objects.filter(backend=backend, agent_id=agent_id).first()
+
+
+def read_document(obj, agent: "Agent") -> dict | None:
+    """The document for a list or restore runner (a BrowseRequest or a RestoreJob).
+
+    Only repository access plus the read-only task. No job paths, no retention, no hooks.
+    """
+    dest = obj.backend
+    key = existing_repo_key(dest, agent.agent_id) if dest else None
+    if key is None:
+        return None
+    doc = {
+        "run_id": obj.id,
+        "host": agent.hostname,
+        "os": agent_os(agent),
+        "snapshot_id": obj.snapshot_id,
+        "dest": _dest_doc(dest),
+        "repo_path": key.repo_path,
+        "repo_password": key.password,
+        "tools": TOOLS,
+        "limit_upload_kib": 0,
+    }
+    if isinstance(obj, BrowseRequest):
+        doc.update({"mode": "list", "job": f"browse {obj.op}", "op": obj.op, "path": obj.path})
+    else:
+        doc.update(
+            {
+                "mode": "restore",
+                "job": f"restore {obj.kind}",
+                "kind": obj.kind,
+                "paths": list(obj.paths or []),
+                "target_path": obj.target_path,
+                "overwrite": bool(obj.overwrite),
+            }
+        )
+    return doc
 
 
 # Pinned engine versions. The runner refuses a download whose SHA-256 differs.
@@ -287,3 +332,343 @@ def finish(run: BackupRun, status: str, message: str) -> None:
     run.finished_at = timezone.now()
     run.token = None
     run.save(update_fields=["status", "message", "finished_at", "token"])
+    # every run ends with a forget (and on Sundays a prune): listings of that repository may be stale
+    if run.backend_id and run.started_at and status in ("ok", "warn", "error"):
+        invalidate_browse_cache(run.backend_id, run.agent_id)
+
+
+# --------------------------------------------------------------------------- browse + restore
+PENDING_BROWSE_MINUTES = 10        # a browse nobody picked up is dropped, the UI asks again
+PENDING_RESTORE_GIVE_UP_HOURS = 24
+RESTORE_TIMEOUT_MINUTES = 360
+MAX_RESTORE_PATHS = 200
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_WIN_BAD = re.compile(r'["<>|?*%&^!]')
+_WIN_TARGET = re.compile(r"^[A-Za-z]:\\")
+_LIN_FORBIDDEN_IMAGE = ("/dev", "/proc", "/sys")
+LISTING_TYPES = ("file", "dir", "symlink", "dev", "chardev", "fifo", "socket", "irregular")
+
+
+class RestoreValidationError(ValueError):
+    """A restore request the API refuses (HTTP 400); the message is shown to the operator."""
+
+
+def default_target(os_: str, restore_id, kind: str = "files") -> str:
+    if os_ == "windows":
+        return f"C:\\RMMRestore\\{restore_id}" + (".img" if kind == "image" else "")
+    return f"/var/tmp/rmm-restore/{restore_id}" + (".img" if kind == "image" else "")
+
+
+def _under(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent + "/")
+
+
+def _clean_target(os_: str, target: str) -> str:
+    """Syntax check of a target path on the agent's OS; returns it normalised."""
+    if _CTRL.search(target):
+        raise RestoreValidationError("target path contains control characters")
+    if os_ == "windows":
+        if not _WIN_TARGET.match(target) or target.startswith("\\\\"):
+            raise RestoreValidationError("target path must be an absolute drive path like D:\\Restore")
+        if _WIN_BAD.search(target[2:]) or ":" in target[2:]:
+            raise RestoreValidationError("target path contains characters that are not allowed")
+        if ".." in re.split(r"[\\/]+", target):
+            raise RestoreValidationError("target path must not contain '..'")
+        return target.rstrip("\\/") if len(target) > 3 else target
+    if not target.startswith("/"):
+        raise RestoreValidationError("target path must be absolute")
+    if ".." in target.split("/"):
+        raise RestoreValidationError("target path must not contain '..'")
+    norm = re.sub(r"/+", "/", target)
+    return norm.rstrip("/") or "/"
+
+
+def validate_restore(
+    *,
+    snapshot_id,
+    kind,
+    paths,
+    target_path,
+    overwrite,
+    confirm,
+    hostname: str,
+    os_: str,
+    listed_paths=None,
+    target_exists: bool | None = None,
+    target_nonempty: bool | None = None,
+) -> dict:
+    """The rules for a restore. Raises RestoreValidationError; returns the cleaned request.
+
+    listed_paths   the set of snapshot paths seen in cached listings of this snapshot (None = none cached,
+                   which refuses every path: the operator must browse first)
+    target_exists / target_nonempty   what the agent reported about the target, when known. The API
+                   cannot see the agent's disk, so the runner enforces the same two rules again before
+                   it writes (and fails the job); passing them here is for tests and future checks.
+    Returned target_path is "" when the default (/var/tmp/rmm-restore/<id>) is wanted, or when
+    overwrite=True (restore to the original paths).
+    """
+    if not isinstance(snapshot_id, str) or not HEX64.match(snapshot_id):
+        raise RestoreValidationError("snapshot_id must be the full 64-character snapshot id (not 'latest')")
+    if kind not in ("files", "image"):
+        raise RestoreValidationError("kind must be files or image")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths):
+        raise RestoreValidationError("paths must be a non-empty list of snapshot paths")
+    if len(paths) > MAX_RESTORE_PATHS:
+        raise RestoreValidationError(f"at most {MAX_RESTORE_PATHS} paths per restore")
+    clean_paths = []
+    for p in paths:
+        if not p.startswith("/") or _CTRL.search(p) or ".." in p.split("/"):
+            raise RestoreValidationError(f"path must be absolute with no control characters or '..': {p[:200]!r}")
+        p = re.sub(r"/+", "/", p)
+        if len(p) > 1:
+            p = p.rstrip("/")
+        if p == "/":
+            raise RestoreValidationError("restoring '/' as a whole is not allowed; pick folders or files")
+        if p not in clean_paths:
+            clean_paths.append(p)
+    listed = listed_paths or set()
+    for p in clean_paths:
+        if p not in listed:
+            raise RestoreValidationError(f"path is not in a cached listing of this snapshot; browse to it first: {p[:200]}")
+    overwrite = overwrite is True
+    target = (target_path or "").strip() if isinstance(target_path, str) else ""
+    if kind == "image":
+        if len(clean_paths) != 1:
+            raise RestoreValidationError("an image restore takes exactly one image")
+        if overwrite:
+            raise RestoreValidationError("an image is only restored to a new file, never over anything (overwrite must be false)")
+        if not target:
+            target = ""   # default <default target>.img, chosen after the id exists
+        else:
+            target = _clean_target(os_, target)
+            if os_ == "windows":
+                if re.match(r"^[A-Za-z]:\\?$", target):
+                    raise RestoreValidationError("image target must be a file path, not a drive")
+            else:
+                if any(_under(target, d) for d in _LIN_FORBIDDEN_IMAGE):
+                    raise RestoreValidationError("image target must not be under /dev, /proc or /sys")
+                if target == "/":
+                    raise RestoreValidationError("image target must be a file path")
+            if target_exists:
+                raise RestoreValidationError("image target already exists; choose a new file name")
+        return {"kind": kind, "paths": clean_paths, "target_path": target, "overwrite": False}
+    # files
+    if overwrite:
+        if confirm != hostname or not hostname:
+            raise RestoreValidationError(
+                "restoring over the original files needs overwrite=true and confirm equal to the host name "
+                f"({hostname})"
+            )
+        if target:
+            raise RestoreValidationError("overwrite=true restores to the original paths; leave target_path empty")
+        return {"kind": kind, "paths": clean_paths, "target_path": "", "overwrite": True}
+    if target:
+        target = _clean_target(os_, target)
+        if os_ != "windows":
+            if target == "/":
+                raise RestoreValidationError("target '/' is the original location; use overwrite=true with the host name")
+            if any(_under(target, d) for d in _LIN_FORBIDDEN_IMAGE):
+                raise RestoreValidationError("target must not be under /dev, /proc or /sys")
+        elif re.match(r"^[A-Za-z]:\\?$", target):
+            raise RestoreValidationError("target must be a folder, not a drive root")
+        if target_exists and target_nonempty:
+            raise RestoreValidationError("target folder exists and is not empty; choose an empty or new folder")
+        if target_exists and target_nonempty is None:
+            raise RestoreValidationError("target exists; choose a new folder")
+    return {"kind": kind, "paths": clean_paths, "target_path": target, "overwrite": False}
+
+
+def clean_listing(op: str, data, skip_path: str = "") -> tuple[dict, bool]:
+    """Whitelist and cap what a runner posted. Returns ({"entries"|"snapshots": [...]}, truncated)."""
+    cap = BrowseRequest.MAX_ENTRIES
+    if op == "ls":
+        out, truncated = [], False
+        for e in data if isinstance(data, list) else []:
+            if not isinstance(e, dict) or not isinstance(e.get("path"), str):
+                continue
+            if skip_path and e["path"] == skip_path:   # restic lists the folder itself first
+                continue
+            if len(out) >= cap:
+                truncated = True
+                break
+            size = e.get("size")
+            out.append(
+                {
+                    "name": str(e.get("name") or e["path"].rsplit("/", 1)[-1])[:1024],
+                    "path": e["path"][:4096],
+                    "type": e.get("type") if e.get("type") in LISTING_TYPES else "file",
+                    "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
+                    "mtime": str(e.get("mtime") or "")[:40],
+                }
+            )
+        return {"entries": out}, truncated
+    snaps = []
+    for e in data if isinstance(data, list) else []:
+        if not isinstance(e, dict) or not isinstance(e.get("id"), str) or not HEX64.match(e["id"]):
+            continue
+        snaps.append(
+            {
+                "id": e["id"],
+                "short_id": str(e.get("short_id") or e["id"][:8])[:16],
+                "time": str(e.get("time") or "")[:40],
+                "hostname": str(e.get("hostname") or "")[:255],
+                "paths": [str(x)[:1024] for x in (e.get("paths") or []) if isinstance(x, str)][:50],
+                "tags": [str(x)[:200] for x in (e.get("tags") or []) if isinstance(x, str)][:50],
+            }
+        )
+    snaps.sort(key=lambda x: x["time"], reverse=True)
+    return {"snapshots": snaps[:cap]}, len(snaps) > cap
+
+
+def find_cached_browse(backend_id, agent_id, op, snapshot_id="", path=""):
+    since = timezone.now() - timedelta(days=BrowseRequest.CACHE_DAYS)
+    return (
+        BrowseRequest.objects.filter(
+            backend_id=backend_id, agent_id=agent_id, op=op, snapshot_id=snapshot_id, path=path,
+            status="done", finished_at__gt=since,
+        )
+        .order_by("-finished_at")
+        .first()
+    )
+
+
+def invalidate_browse_cache(backend_id, agent_id) -> int:
+    return BrowseRequest.objects.filter(
+        backend_id=backend_id, agent_id=agent_id, status__in=["done", "pending", "dispatched"]
+    ).update(status="expired")
+
+
+def cached_listed_paths(backend_id, agent_id, snapshot_id) -> set[str]:
+    """Every snapshot path the operator could have clicked on: entries of the cached listings."""
+    since = timezone.now() - timedelta(days=BrowseRequest.CACHE_DAYS)
+    seen: set[str] = set()
+    for br in BrowseRequest.objects.filter(
+        backend_id=backend_id, agent_id=agent_id, op="ls", snapshot_id=snapshot_id,
+        status="done", finished_at__gt=since,
+    ).only("result"):
+        for e in (br.result or {}).get("entries", []):
+            if isinstance(e, dict) and isinstance(e.get("path"), str):
+                seen.add(e["path"])
+    return seen
+
+
+def cached_snapshot_time(backend_id, agent_id, snapshot_id):
+    from django.utils.dateparse import parse_datetime
+
+    br = find_cached_browse(backend_id, agent_id, "snapshots")
+    for s in (br.result or {}).get("snapshots", []) if br else []:
+        if s.get("id") == snapshot_id:
+            return parse_datetime(s.get("time") or "")
+    return None
+
+
+def dispatch_read(obj, agent: "Agent") -> bool:
+    """Send the runner for a BrowseRequest or RestoreJob. False = still pending (agent offline)."""
+    from tacticalrmm.constants import AGENT_STATUS_ONLINE
+
+    is_browse = isinstance(obj, BrowseRequest)
+    fin = finish_browse if is_browse else finish_restore
+    if not obj.backend or not obj.backend.enabled:
+        fin(obj, "error", "location was deleted or disabled before dispatch")
+        return False
+    if existing_repo_key(obj.backend, agent.agent_id) is None:
+        fin(obj, "error", "no repository for this host on this location")
+        return False
+    os_ = agent_os(agent)
+    if obj.backend.provider == "nfs" and os_ == "windows":
+        fin(obj, "error", "NFS destinations are Linux-only")
+        return False
+    if not dispatch_allowed(agent.agent_id):
+        fin(obj, "error", "agent is not on this server's backup allowlist (RMM_BACKUP_AGENT_ALLOWLIST)")
+        return False
+    if agent.status != AGENT_STATUS_ONLINE:
+        return False
+    script = runner_script(os_)
+    obj.token = secrets.token_hex(32)
+    obj.token_expires = timezone.now() + timedelta(hours=TOKEN_TTL_HOURS)
+    obj.status = "dispatched"
+    obj.dispatched_at = timezone.now()
+    fields = ["token", "token_expires", "status", "dispatched_at"]
+    if not is_browse:
+        obj.message = "sent to agent"
+        fields.append("message")
+    obj.save(update_fields=fields)
+    agent.run_script(
+        scriptpk=script.pk,
+        timeout=(RESTORE_TIMEOUT_MINUTES + LOCK_WAIT_MINUTES) * 60 if not is_browse else 900,
+        wait=False,
+        env_vars=[
+            f"RMM_BACKUP_API={api_base_url()}",
+            f"RMM_BACKUP_TOKEN={obj.token}",
+            f"RMM_BACKUP_MODE={'list' if is_browse else 'restore'}",
+        ],
+    )
+    return True
+
+
+def finish_browse(br: BrowseRequest, status: str, message: str = "", result=None, truncated=False) -> None:
+    br.status = status
+    br.result = result if result is not None else ({"error": message[:2000]} if message else {})
+    br.truncated = bool(truncated)
+    br.finished_at = timezone.now()
+    br.token = None
+    br.save(update_fields=["status", "result", "truncated", "finished_at", "token"])
+
+
+def finish_restore(job: RestoreJob, status: str, message: str) -> None:
+    job.status = status
+    job.message = message[:2000]
+    job.finished_at = timezone.now()
+    job.token = None
+    job.save(update_fields=["status", "message", "finished_at", "token"])
+
+
+def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None) -> RestoreJob:
+    job = RestoreJob.objects.create(
+        backend=backend,
+        client=agent.site.client,
+        site=agent.site,
+        agent_id=agent.agent_id,
+        host=agent.hostname,
+        snapshot_id=snapshot_id,
+        snapshot_time=snapshot_time,
+        kind=kind,
+        paths=paths,
+        target_path=target_path,
+        overwrite=overwrite,
+        requested_by=user,
+    )
+    if not job.target_path and not job.overwrite:
+        job.target_path = default_target(agent_os(agent), job.id, kind)
+        job.save(update_fields=["target_path"])
+    return job
+
+
+def audit_restore(job: RestoreJob, username: str) -> None:
+    """One AuditLog row per restore created. The message is built from the request alone."""
+    from logs.models import AuditLog
+    from tacticalrmm.constants import AuditActionType, AuditObjType
+
+    where = job.target_path or "the original location (overwrite confirmed)"
+    AuditLog.objects.create(
+        username=username,
+        agent=job.host,
+        agent_id=job.agent_id,
+        object_type=AuditObjType.AGENT,
+        action=AuditActionType.ADD,
+        message=(
+            f"{username} requested backup restore #{job.id} on {job.host}: {job.kind}, "
+            f"snapshot {job.snapshot_id[:8]}, {len(job.paths)} path(s), to {where}"
+        ),
+        after_value={"restore_id": job.id},
+        debug_info={
+            "feature": "backup_restore",
+            "restore_id": job.id,
+            "snapshot_id": job.snapshot_id,
+            "kind": job.kind,
+            "paths": job.paths,
+            "target_path": job.target_path,
+            "overwrite": job.overwrite,
+        },
+    )

@@ -1,8 +1,10 @@
 import base64
+import re
+from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Q
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -15,12 +17,21 @@ from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
 from . import logic, notify, report
-from .models import BackupNotify, BackupPolicy, BackupRun, StorageBackend
-from .permissions import BackupPerms
+from .models import (
+    BackupNotify,
+    BackupPolicy,
+    BackupRepoKey,
+    BackupRun,
+    BrowseRequest,
+    RestoreJob,
+    StorageBackend,
+)
+from .permissions import BackupBrowsePerms, BackupPerms
 from .serializers import (
     BackupNotifySerializer,
     BackupPolicySerializer,
     BackupRunSerializer,
+    RestoreJobSerializer,
     StorageBackendSerializer,
     _is_superuser,
 )
@@ -453,14 +464,34 @@ class SendNotify(GetAddNotify):
 
 # --------------------------------------------------------------------------- agent side
 
-def _run_for_token(request):
+def _token(request) -> str:
     token = request.headers.get("X-Backup-Token", "")
-    if len(token) != 64:
+    return token if len(token) == 64 else ""
+
+
+def _run_for_token(request):
+    token = _token(request)
+    if not token:
         return None
     return (
         BackupRun.objects.select_related("policy", "backend")
         .filter(token=token, token_expires__gt=timezone.now())
         .first()
+    )
+
+
+def _obj_for_token(request):
+    """The BackupRun, RestoreJob or BrowseRequest that holds this one-time token (tokens are 256-bit random)."""
+    token = _token(request)
+    if not token:
+        return None
+    now = timezone.now()
+    run = _run_for_token(request)
+    if run is not None:
+        return run
+    return (
+        RestoreJob.objects.select_related("backend").filter(token=token, token_expires__gt=now).first()
+        or BrowseRequest.objects.select_related("backend").filter(token=token, token_expires__gt=now).first()
     )
 
 
@@ -496,14 +527,23 @@ class AgentJob(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        run = _run_for_token(request)
+        run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
         agent = Agent.objects.select_related("site", "site__client").filter(agent_id=run.agent_id).first()
-        if agent is None or not run.policy or not run.backend:
+        if not isinstance(run, BackupRun):
+            doc = logic.read_document(run, agent) if agent else None
+            if doc is None:
+                if isinstance(run, BrowseRequest):
+                    logic.finish_browse(run, "error", "agent or repository no longer exists")
+                else:
+                    logic.finish_restore(run, "error", "agent or repository no longer exists")
+                return Response({"detail": "gone"}, status=410)
+        elif agent is None or not run.policy or not run.backend:
             logic.finish(run, "error", "agent, job or location no longer exists")
             return Response({"detail": "gone"}, status=410)
-        doc = logic.job_document(run, agent)
+        else:
+            doc = logic.job_document(run, agent)
         # not "?format=": DRF reserves that for renderer negotiation and answers 404
         if request.query_params.get("as") == "env":
             return HttpResponse(_env_doc(doc), content_type="text/plain")
@@ -556,10 +596,65 @@ class AgentReport(APIView):
         except (TypeError, ValueError, OverflowError):
             return 0
 
+    def _post_browse(self, br, d):
+        if br.status != "dispatched":
+            return Response({"detail": "this request is no longer open"}, status=403)
+        phase = d.get("phase")
+        if phase == "start":
+            return Response("ok")
+        if phase != "done":
+            return Response({"detail": "phase must be start or done"}, status=400)
+        message = str(d.get("message", ""))
+        if d.get("status") != "ok":
+            logic.finish_browse(br, "error", message or "the agent could not list the repository")
+            return Response("ok")
+        data = d.get("entries") if br.op == "ls" else d.get("snapshots")
+        if not isinstance(data, list):
+            logic.finish_browse(br, "error", "the agent sent no listing")
+            return Response("ok")
+        result, truncated = logic.clean_listing(br.op, data, skip_path=br.path)
+        logic.finish_browse(br, "done", result=result, truncated=truncated or d.get("truncated") is True)
+        return Response("ok")
+
+    @staticmethod
+    def _count(value, top=2**62):
+        if isinstance(value, bool):
+            return 0
+        try:
+            return min(max(0, int(value)), top)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    def _post_restore(self, job, d):
+        phase = d.get("phase")
+        if phase == "start":
+            job.status = "running"
+            job.started_at = timezone.now()
+            job.message = str(d.get("message", "running"))[:2000]
+            job.save(update_fields=["status", "started_at", "message"])
+            return Response("ok")
+        if phase != "done":
+            return Response({"detail": "phase must be start or done"}, status=400)
+        status = d.get("status")
+        if status not in ("ok", "warn", "error", "cancelled"):
+            status = "error"
+        if status == "cancelled" and not job.cancel_requested:
+            status = "error"
+        job.files_restored = self._count(d.get("files_restored"), 2_000_000_000)
+        job.bytes_restored = self._count(d.get("bytes_restored"))
+        job.log = str(d.get("log", ""))[-65536:]
+        job.save(update_fields=["files_restored", "bytes_restored", "log"])
+        logic.finish_restore(job, status, str(d.get("message", "")))
+        return Response("ok")
+
     def post(self, request):
-        run = _run_for_token(request)
+        run = _obj_for_token(request)
         if run is None:
             return Response({"detail": "invalid or expired token"}, status=403)
+        if isinstance(run, BrowseRequest):
+            return self._post_browse(run, request.data)
+        if isinstance(run, RestoreJob):
+            return self._post_restore(run, request.data)
         d = request.data
         phase = d.get("phase")
         if phase == "start":
@@ -605,10 +700,10 @@ class AgentCancel(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        run = _run_for_token(request)
+        run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
-        return Response({"cancel": bool(run.cancel_requested)})
+        return Response({"cancel": bool(getattr(run, "cancel_requested", False))})
 
 
 class CancelRun(APIView):
@@ -636,3 +731,238 @@ class GetRunLog(APIView):
     def get(self, request, pk):
         run = get_object_or_404(_scoped_runs(request), pk=pk)
         return Response({"id": run.id, "log": run.log, "message": run.message})
+
+
+# --------------------------------------------------------------------------- browse a repository (runs on the agent)
+
+def _scoped_backends(request):
+    qs = StorageBackend.objects.select_related("client").filter(
+        Q(client__in=_allowed_clients(request)) | Q(client__isnull=True)
+    )
+    return qs
+
+
+def _clean_browse_path(value) -> str:
+    if value in (None, ""):
+        return "/"
+    if not isinstance(value, str) or not value.startswith("/") or logic._CTRL.search(value) \
+            or ".." in value.split("/") or len(value) > 4096:
+        raise ValidationError({"path": "must be an absolute snapshot path (no '..', no control characters)"})
+    value = re.sub(r"/+", "/", value)
+    return value.rstrip("/") or "/"
+
+
+def _browse_payload(br: BrowseRequest, request) -> dict:
+    offset = max(0, _qint(request, "offset", 0))
+    limit = max(1, min(_qint(request, "limit", 500), 1000))
+    key = "entries" if br.op == "ls" else "snapshots"
+    rows = (br.result or {}).get(key, [])
+    return {
+        "id": br.id,
+        "status": br.status,
+        "op": br.op,
+        "backend": br.backend_id,
+        "agent_id": br.agent_id,
+        "snapshot_id": br.snapshot_id,
+        "path": br.path,
+        "truncated": br.truncated,
+        "total": len(rows),
+        "offset": offset,
+        "limit": limit,
+        key: rows[offset:offset + limit],
+        "error": (br.result or {}).get("error", "") if br.status == "error" else "",
+        "finished_at": br.finished_at,
+    }
+
+
+class BrowseStorage(APIView):
+    """POST /backup/storage/<pk>/browse/ {agent_id, op: snapshots|ls, snapshot_id, path}
+
+    200 with the cached answer, or 202 {"id"} after queuing a read-only restic call on the agent
+    (poll GET /backup/browse/<id>/). 409 when the agent is offline and nothing is cached.
+    """
+
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def post(self, request, pk):
+        backend = get_object_or_404(_scoped_backends(request), pk=pk)
+        agent_id = request.data.get("agent_id")
+        op = request.data.get("op")
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValidationError({"agent_id": "is required"})
+        if op not in ("snapshots", "ls"):
+            raise ValidationError({"op": "must be snapshots or ls"})
+        agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
+        if not _has_perm_on_agent(request.user, agent.agent_id):
+            return Response({"detail": "No access to this agent."}, status=403)
+        if backend.client_id and backend.client_id != agent.site.client_id:
+            return Response({"detail": "This location belongs to another client."}, status=400)
+        snapshot_id, path = "", ""
+        if op == "ls":
+            snapshot_id = request.data.get("snapshot_id")
+            if not isinstance(snapshot_id, str) or not logic.HEX64.match(snapshot_id):
+                raise ValidationError({"snapshot_id": "must be the full 64-character snapshot id"})
+            path = _clean_browse_path(request.data.get("path"))
+        if logic.existing_repo_key(backend, agent.agent_id) is None:
+            return Response({"detail": "This host has no repository on this location."}, status=404)
+        cached = logic.find_cached_browse(backend.id, agent.agent_id, op, snapshot_id, path)
+        if cached is not None:
+            return Response(_browse_payload(cached, request), status=200)
+        open_req = BrowseRequest.objects.filter(
+            backend=backend, agent_id=agent.agent_id, op=op, snapshot_id=snapshot_id, path=path,
+            status__in=["pending", "dispatched"],
+            created_time__gt=timezone.now() - timedelta(minutes=logic.PENDING_BROWSE_MINUTES),
+        ).first()
+        if open_req is not None:
+            return Response({"id": open_req.id, "status": open_req.status}, status=202)
+        from tacticalrmm.constants import AGENT_STATUS_ONLINE
+
+        if agent.status != AGENT_STATUS_ONLINE:
+            return Response({"detail": "The agent is offline; browsing needs it online."}, status=409)
+        br = BrowseRequest.objects.create(
+            backend=backend, agent_id=agent.agent_id, op=op, snapshot_id=snapshot_id, path=path,
+            requested_by=request.user.username,
+        )
+        logic.dispatch_read(br, agent)
+        br.refresh_from_db()
+        if br.status == "error":
+            return Response({"detail": (br.result or {}).get("error", "could not dispatch")}, status=400)
+        if br.status == "pending":   # went offline between the check and the send
+            logic.finish_browse(br, "expired", "agent offline")
+            return Response({"detail": "The agent is offline; browsing needs it online."}, status=409)
+        return Response({"id": br.id, "status": br.status}, status=202)
+
+
+def _scoped_browse(request, pk):
+    br = get_object_or_404(BrowseRequest.objects.select_related("backend"), pk=pk)
+    if not _scoped_agents(request).filter(agent_id=br.agent_id).exists():
+        raise Http404
+    if br.backend_id and not _scoped_backends(request).filter(pk=br.backend_id).exists():
+        raise Http404
+    return br
+
+
+class GetBrowse(APIView):
+    """GET /backup/browse/<id>/?offset=&limit= — status and a page of the result."""
+
+    permission_classes = [IsAuthenticated, BackupBrowsePerms]
+
+    def get(self, request, pk):
+        return Response(_browse_payload(_scoped_browse(request, pk), request))
+
+
+# --------------------------------------------------------------------------- restores
+
+def _scoped_restores(request):
+    qs = RestoreJob.objects.select_related("client", "site", "backend").filter(
+        client__in=_allowed_clients(request)
+    )
+    qs = _scope_filter(qs, request)
+    if request.query_params.get("agent_id"):
+        qs = qs.filter(agent_id=request.query_params["agent_id"])
+    status = request.query_params.get("status")
+    if status == "running":
+        qs = qs.filter(status__in=["dispatched", "running"])
+    elif status:
+        qs = qs.filter(status=status)
+    return qs
+
+
+class GetAddRestores(APIView):
+    """GET restores/ (read) — POST restores/ {backend, agent_id, snapshot_id, kind, paths, target_path,
+    overwrite, confirm} (can_manage_sites, like every other write in this module)."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request):
+        limit = max(1, min(_qint(request, "limit", 200), 1000))
+        return Response(RestoreJobSerializer(_scoped_restores(request)[:limit], many=True).data)
+
+    def post(self, request):
+        d = request.data
+        try:
+            backend_id = int(d.get("backend"))
+        except (TypeError, ValueError):
+            raise ValidationError({"backend": "must be a location id"})
+        backend = get_object_or_404(_scoped_backends(request), pk=backend_id)
+        agent_id = d.get("agent_id")
+        if not isinstance(agent_id, str) or not agent_id:
+            raise ValidationError({"agent_id": "is required"})
+        agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
+        if not _has_perm_on_agent(request.user, agent.agent_id):
+            return Response({"detail": "No access to this agent."}, status=403)
+        if backend.client_id and backend.client_id != agent.site.client_id:
+            return Response({"detail": "This location belongs to another client."}, status=400)
+        if logic.existing_repo_key(backend, agent.agent_id) is None:
+            return Response({"detail": "This host has no repository on this location."}, status=404)
+        snapshot_id = d.get("snapshot_id")
+        listed = (
+            logic.cached_listed_paths(backend.id, agent.agent_id, snapshot_id)
+            if isinstance(snapshot_id, str) and logic.HEX64.match(snapshot_id)
+            else set()
+        )
+        try:
+            clean = logic.validate_restore(
+                snapshot_id=snapshot_id,
+                kind=d.get("kind", "files"),
+                paths=d.get("paths"),
+                target_path=d.get("target_path"),
+                overwrite=d.get("overwrite", False),
+                confirm=d.get("confirm"),
+                hostname=agent.hostname,
+                os_=logic.agent_os(agent),
+                listed_paths=listed,
+            )
+        except logic.RestoreValidationError as e:
+            return Response({"detail": str(e)}, status=400)
+        if backend.provider == "nfs" and logic.agent_os(agent) == "windows":
+            return Response({"detail": "NFS locations are Linux-only."}, status=400)
+        with transaction.atomic():
+            job = logic.new_restore(
+                backend=backend,
+                agent=agent,
+                snapshot_id=snapshot_id,
+                snapshot_time=logic.cached_snapshot_time(backend.id, agent.agent_id, snapshot_id),
+                user=request.user.username,
+                **clean,
+            )
+            logic.audit_restore(job, request.user.username)
+        logic.dispatch_read(job, agent)
+        job.refresh_from_db()
+        return Response(RestoreJobSerializer(job).data, status=201)
+
+
+class GetRestore(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        return Response(RestoreJobSerializer(get_object_or_404(_scoped_restores(request), pk=pk)).data)
+
+
+class GetRestoreLog(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        job = get_object_or_404(_scoped_restores(request), pk=pk)
+        return Response({"id": job.id, "log": job.log, "message": job.message})
+
+
+class CancelRestore(APIView):
+    """Same semantics as Stop on a run: pending -> cancelled now; dispatched/running -> the agent is told."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        job = get_object_or_404(_scoped_restores(request), pk=pk)
+        if job.status in ("ok", "warn", "error", "cancelled"):
+            return Response({"detail": f"This restore is already {job.status}."}, status=409)
+        if job.status == "pending":
+            logic.finish_restore(job, "cancelled", "cancelled by an operator before it started")
+            code = 200
+        else:
+            job.cancel_requested = True
+            job.message = "stop requested; waiting for the agent to stop restic"
+            job.save(update_fields=["cancel_requested", "message"])
+            code = 202
+        job.refresh_from_db()
+        return Response(RestoreJobSerializer(job).data, status=code)

@@ -15,3 +15,13 @@ class BackupPerms(permissions.BasePermission):
         if r.method in permissions.SAFE_METHODS:
             return _has_perm(r, "can_list_sites")
         return _has_perm(r, "can_manage_sites")
+
+
+class BackupBrowsePerms(permissions.BasePermission):
+    """Browsing a repository is a read, but it is a POST (it queues a request on the agent).
+
+    Same rule as BackupPerms uses for reads: `can_list_sites`, for every method.
+    """
+
+    def has_permission(self, r, view) -> bool:
+        return _has_perm(r, "can_list_sites")

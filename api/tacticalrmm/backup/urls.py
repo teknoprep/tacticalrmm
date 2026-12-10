@@ -13,6 +13,12 @@ urlpatterns = [
     # "storage" in the API, "Locations" in the UI
     path("storage/", views.GetAddStorage.as_view()),
     path("storage/<int:pk>/", views.GetUpdateDeleteStorage.as_view()),
+    path("storage/<int:pk>/browse/", views.BrowseStorage.as_view()),
+    path("browse/<int:pk>/", views.GetBrowse.as_view()),
+    path("restores/", views.GetAddRestores.as_view()),
+    path("restores/<int:pk>/", views.GetRestore.as_view()),
+    path("restores/<int:pk>/log/", views.GetRestoreLog.as_view()),
+    path("restores/<int:pk>/cancel/", views.CancelRestore.as_view()),
     path("hosts/", views.GetBackupHosts.as_view()),
     path("report/", views.GetBackupReport.as_view()),
     path("notify/", views.GetAddNotify.as_view()),

@@ -282,3 +282,105 @@ class BackupNotify(models.Model):
 
     def __str__(self):
         return self.name
+
+
+class BrowseRequest(models.Model):
+    """One read-only question put to an agent about a repository, and its answer (the cache).
+
+    The agent runs `restic snapshots --json` or `restic ls --json <snapshot> <dir>` (non-recursive)
+    and posts the result back; the web app never opens the repository, so it never decrypts a
+    storage key or repository password for this. A finished row is the cache for
+    (backend, agent_id, op, snapshot_id, path) for CACHE_DAYS days, until a backup/forget run on the
+    same repository expires it.
+    """
+
+    OPS = [("snapshots", "Snapshots"), ("ls", "List a folder")]
+    STATUSES = [
+        ("pending", "Pending"),
+        ("dispatched", "Dispatched"),
+        ("done", "Done"),
+        ("error", "Error"),
+        ("expired", "Expired"),
+    ]
+    CACHE_DAYS = 7
+    MAX_ENTRIES = 5000
+
+    backend = models.ForeignKey(
+        StorageBackend, null=True, blank=True, on_delete=models.SET_NULL, related_name="browse_requests",
+    )
+    agent_id = models.CharField(max_length=255)
+    op = models.CharField(max_length=10, choices=OPS)
+    snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    path = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires = models.DateTimeField(null=True, blank=True)
+    result = models.JSONField(default=dict, blank=True)   # {"entries": [...]} | {"snapshots": [...]} | {"error": "..."}
+    truncated = models.BooleanField(default=False)
+    requested_by = models.CharField(max_length=255, blank=True, default="")
+    created_time = models.DateTimeField(auto_now_add=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_time"]
+        indexes = [models.Index(fields=["backend", "agent_id", "op", "snapshot_id"], name="backup_brow_lookup_idx")]
+
+    def __str__(self) -> str:
+        return f"browse {self.op} {self.agent_id} {self.status}"
+
+
+class RestoreJob(models.Model):
+    """One restore of files (or one image, as a file) from a snapshot back to the same host.
+
+    Never `--delete`, never an overwrite unless the operator typed the hostname; the default target
+    is a fresh directory (see logic.validate_restore). Written to the AuditLog when created.
+    """
+
+    KINDS = [("files", "Files and folders"), ("image", "Disk image (as a file)")]
+    STATUSES = [
+        ("pending", "Pending"),
+        ("dispatched", "Dispatched"),
+        ("running", "Running"),
+        ("ok", "OK"),
+        ("warn", "Warning"),
+        ("error", "Error"),
+        ("cancelled", "Cancelled"),
+    ]
+
+    backend = models.ForeignKey(
+        StorageBackend, null=True, blank=True, on_delete=models.SET_NULL, related_name="restores",
+    )
+    client = models.ForeignKey(
+        "clients.Client", null=True, blank=True, on_delete=models.SET_NULL, related_name="backup_restores",
+    )
+    site = models.ForeignKey(
+        "clients.Site", null=True, blank=True, on_delete=models.SET_NULL, related_name="backup_restores",
+    )
+    agent_id = models.CharField(max_length=255)
+    host = models.CharField(max_length=255)
+    snapshot_id = models.CharField(max_length=64)           # the full 64-hex id, never "latest"
+    snapshot_time = models.DateTimeField(null=True, blank=True)
+    kind = models.CharField(max_length=10, choices=KINDS, default="files")
+    paths = models.JSONField(default=list, blank=True)
+    target_path = models.TextField(blank=True, default="")  # empty + overwrite = the original location
+    overwrite = models.BooleanField(default=False)
+    status = models.CharField(max_length=10, choices=STATUSES, default="pending")
+    cancel_requested = models.BooleanField(default=False)
+    token = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires = models.DateTimeField(null=True, blank=True)
+    requested_by = models.CharField(max_length=255, blank=True, default="")
+    created_time = models.DateTimeField(auto_now_add=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    files_restored = models.PositiveIntegerField(default=0)
+    bytes_restored = models.BigIntegerField(default=0)
+    message = models.TextField(blank=True, default="")
+    log = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["-created_time"]
+
+    def __str__(self) -> str:
+        return f"restore {self.host} {self.status} {self.created_time:%Y-%m-%d %H:%M}"
