@@ -251,19 +251,23 @@ report_read() { # status message — the report of a list or restore run
 # ---------------------------------------------------------------- live log
 # Every 10 s (and once more before the final report) the new bytes of the log go to
 # $API/backup/agent/log/ as {token, offset, chunk}: offset = bytes already sent, chunk <= 64 KB cut at a line end.
+# Offsets are BYTES (stat / tail -c). A rejection (409 carries the `offset` the server wants) RESETS the sent-offset to
+# the server's value and the rest is resent from there; the log stays in the local file. After 3 rejections in a row the
+# runner stops posting and copies the undelivered rest to $LIVE_DIR/../rmmb-undelivered-<pid>.log (see live_giveup).
 # Best effort only: any failure here is swallowed and retried on the next tick; it never fails the run.
 # State lives on tmpfs (/run) so a frozen filesystem cannot block it; the log is only read.
 LIVE_PID=""
 LIVE_DIR=$(mktemp -d /run/rmmb-live.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null) || LIVE_DIR=""
 live_flush() { # [final]: send what is new; without "final" only complete lines
   [ -n "$LIVE_DIR" ] || return 0
-  local final=${1:-0} off size n cut tailn loops=0 c j
+  local final=${1:-0} off size n cut tailn loops=0 c j want
+  [ -e "$LIVE_DIR/gaveup" ] && return 0
   off=$(cat "$LIVE_DIR/off" 2>/dev/null); off=$(num "$off")
   while [ $loops -lt 64 ]; do
     loops=$((loops + 1))
     size=$(stat -c %s "$LOG" 2>/dev/null) || return 0
+    [ "$off" -le "$size" ] || off=$size
     [ "$off" -lt "$size" ] || return 0
-    [ $((size - off)) -gt 4194304 ] && off=$((size - 4194304))   # the server keeps 4 MB at most
     tail -c +$((off + 1)) "$LOG" 2>/dev/null | head -c 65536 > "$LIVE_DIR/buf" 2>/dev/null
     n=$(stat -c %s "$LIVE_DIR/buf" 2>/dev/null) || return 0
     [ "$n" -gt 0 ] || return 0
@@ -278,16 +282,31 @@ live_flush() { # [final]: send what is new; without "final" only complete lines
     c=$(cat "$LIVE_DIR/chunk" 2>/dev/null; printf x); c=${c%x}   # keep trailing newlines
     j=$(json_str "${c}x"); j="${j%x\"}\""
     printf '{"token":%s,"offset":%s,"chunk":%s}' "$(json_str "$TOKEN")" "$off" "$j" > "$LIVE_DIR/body"
-    live_post "$LIVE_DIR/body" || return 0
+    if ! live_post "$LIVE_DIR/body"; then
+      LIVE_FAILS=$((LIVE_FAILS + 1))
+      want=$(tr -d '\n' < "$LIVE_DIR/resp" 2>/dev/null | sed -n 's/.*"offset"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+      if [ -n "$want" ]; then [ "$want" -le "$size" ] || want=$size; printf '%s' "$want" > "$LIVE_DIR/off"; fi   # resume where the server says
+      [ "$LIVE_FAILS" -ge 3 ] && live_giveup
+      return 0
+    fi
+    LIVE_FAILS=0
     off=$((off + cut)); printf '%s' "$off" > "$LIVE_DIR/off"
   done
   return 0
 }
-live_post() { # file
+LIVE_FAILS=0
+live_giveup() { # delivery abandoned: keep the undelivered rest of the log in a local file, never fail the run
+  local o; o=$(num "$(cat "$LIVE_DIR/off" 2>/dev/null)")
+  LIVE_UNDELIVERED="/var/tmp/rmmb-undelivered-$$.log"
+  tail -c +$((o + 1)) "$LOG" > "$LIVE_UNDELIVERED" 2>/dev/null || true
+  printf '%s' "$LIVE_UNDELIVERED" > "$LIVE_DIR/gaveup"
+}
+live_post() { # file; true only on HTTP 200. The response body lands in $LIVE_DIR/resp (a 409 holds the offset to resume at)
+  : > "$LIVE_DIR/resp"
   if command -v curl >/dev/null; then
-    curl -fsS --max-time 20 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$API/backup/agent/log/" >/dev/null 2>&1
+    [ "$(curl -sS --max-time 20 -o "$LIVE_DIR/resp" -w '%{http_code}' -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$API/backup/agent/log/" 2>/dev/null)" = 200 ]
   else
-    wget -qO- -T 20 --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$1" "$API/backup/agent/log/" >/dev/null 2>&1
+    wget -qO "$LIVE_DIR/resp" -T 20 --content-on-error --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$1" "$API/backup/agent/log/" >/dev/null 2>&1
   fi
 }
 start_live_flusher() {
@@ -304,6 +323,10 @@ start_live_flusher() {
 live_final_flush() { # stop the flusher, then send the rest; call before the final report
   if [ -n "$LIVE_PID" ]; then kill "$LIVE_PID" 2>/dev/null; wait "$LIVE_PID" 2>/dev/null; LIVE_PID=""; fi
   live_flush 1 || true
+  if [ -n "$LIVE_DIR" ] && [ -e "$LIVE_DIR/gaveup" ]; then
+    live_giveup   # refresh with the final lines
+    log "the live log could not be delivered to the server (3 rejections in a row); the undelivered part is in $(cat "$LIVE_DIR/gaveup"). The backup itself was not affected."
+  fi
   return 0
 }
 live_cleanup() {

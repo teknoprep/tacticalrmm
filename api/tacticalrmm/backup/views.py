@@ -936,15 +936,26 @@ class AgentLog(APIView):
             offset = -1
         if not isinstance(chunk, str) or offset < 0:
             logger.warning("backup log chunk rejected (400 malformed): %s id=%s", type(obj).__name__, obj.pk)
+            livelog.touch(type(obj), obj.pk)
             return Response({"detail": "offset must be a non-negative integer and chunk a string"}, status=400)
         if len(chunk) > livelog.POST_MAX * 2:
             logger.warning("backup log chunk rejected (413 too large): %s id=%s", type(obj).__name__, obj.pk)
+            livelog.touch(type(obj), obj.pk)
             return Response({"detail": "chunk is larger than 64 KB"}, status=413)
         try:
             end = livelog.append(type(obj), obj.pk, offset, chunk)
         except livelog.OffsetGap as e:
             logger.warning("backup log chunk rejected (409 offset %s ahead of %s): %s id=%s", offset, e.have, type(obj).__name__, obj.pk)
-            return Response({"detail": f"offset {offset} is ahead of the stored log; resume at {e.have}", "offset": e.have}, status=409)
+            livelog.touch(type(obj), obj.pk)
+            return Response({"detail": f"offset {offset} is too far ahead of the stored log; resume at {e.have}", "offset": e.have}, status=409)
+        except Exception:   # noqa: BLE001 - never a 500 for the runner: tell it where to resume
+            logger.exception("backup log chunk failed unexpectedly: %s id=%s", type(obj).__name__, obj.pk)
+            livelog.touch(type(obj), obj.pk)
+            try:
+                have = livelog.sent_end(type(obj).objects.get(pk=obj.pk))
+            except Exception:   # noqa: BLE001
+                have = 0
+            return Response({"detail": "the log chunk could not be stored; resume at the given offset", "offset": have}, status=409)
         if end is None:
             return Response({"offset": livelog.sent_end(obj), "closed": True})
         return Response({"offset": end, "closed": False})

@@ -7,12 +7,15 @@ When the front is trimmed, MARKER is stored as the first line (once) and is not 
 """
 
 import json
+import logging
 import math
 
 from django.db import transaction
 from django.utils import timezone
 
+logger = logging.getLogger("trmm")
 LOG_CAP = 4 * 1024 * 1024     # hard cap per run
+GAP_MAX = 1024 * 1024         # a chunk may start at most this far beyond what is stored; more = 409
 POST_MAX = 65536              # what a runner may send in one post
 READ_MAX = 1024 * 1024        # what one poll returns at most
 MARKER = "…log truncated…\n"
@@ -150,6 +153,9 @@ def apply_chunk(obj, offset: int, chunk: str) -> int | None:
     end = offset + len(raw)
     if end <= have:
         return have                                  # a retry of something already stored
+    gap = max(0, offset - have)
+    gap_line = (f"[log gap: {gap} bytes were not received from the agent; resumed at offset {offset}]\n"
+                if gap else "")
     if offset < have:                                # partial overlap: only the new bytes
         raw = raw[have - offset:]
     text = mask(raw.decode("utf-8", "ignore"), obj)
@@ -161,11 +167,20 @@ def apply_chunk(obj, offset: int, chunk: str) -> int | None:
         except Exception:   # a machine line must never cost a log write
             pass
     tail, marked = _split(obj.log)
-    tail += text.encode()
+    tail += gap_line.encode() + text.encode()
     if len(tail) > LOG_CAP - len(_MARKER_B):
         tail = tail[-(LOG_CAP - len(_MARKER_B)):]
         marked = True
     obj.log = (MARKER if marked else "") + tail.decode("utf-8", "ignore")
+    if gap:
+        # the missing bytes are not stored (no padding text in the log): the stream position just jumps to the
+        # chunk's offset, so every later poll/resume is consistent. Never below the stored tail (base stays >= 0).
+        stored_before = max(offset, stored_before)
+        end_bytes = max(stored_before + len(text.encode()), len(tail))
+        obj.log_bytes = end_bytes
+        if tracked:
+            obj.log_sent = end
+        return end
     if tracked:
         obj.log_bytes = stored_before + len(text.encode())
         obj.log_sent = end
@@ -187,15 +202,19 @@ def append(model, pk: int, offset: int, chunk: str) -> int | None:
 
     The row lock is what serialises concurrent chunks: the second one waits, then sees the first one's
     `log_sent` and is treated as a retry/overlap (no duplicate bytes). A chunk ahead of the stored end
-    raises OffsetGap (the view answers 409) instead of being glued on at the wrong place.
+    by up to GAP_MAX is accepted with a "[log gap: ...]" marker line; further ahead it raises OffsetGap
+    (the view answers 409 with the offset to resume at).
 
     The locking query must never join: Postgres refuses FOR UPDATE on the nullable side of an outer join
     (NotSupportedError; SQLite does not care, which is how that shipped). `of=("self",)` plus no
     select_related; relations (backend, for masking) load lazily after the lock."""
     with transaction.atomic():
         obj = model.objects.select_for_update(of=("self",)).get(pk=pk)
-        if obj.status not in TERMINAL and offset > sent_end(obj):
+        if obj.status not in TERMINAL and offset - sent_end(obj) > GAP_MAX:
             raise OffsetGap(sent_end(obj))
+        if obj.status not in TERMINAL and offset > sent_end(obj):
+            logger.warning("backup log gap of %s bytes accepted (resumed at offset %s): %s id=%s",
+                           offset - sent_end(obj), offset, model.__name__, obj.pk)
         end = apply_chunk(obj, offset, chunk)
         if end is not None:
             obj.save(update_fields=["log", "log_bytes"] + (TRACK_FIELDS if hasattr(obj, "log_sent") else []))
@@ -236,3 +255,13 @@ def apply_final(obj, final_text: str) -> None:
         return
     obj.log = final_text
     obj.log_bytes = len(final_text.encode())
+
+
+def touch(model, pk: int) -> None:
+    """Mark the run as alive even when its chunk was rejected (UI: 'agent alive but not logging'). Never raises."""
+    if not hasattr(model, "log_sent"):
+        return
+    try:
+        model.objects.filter(pk=pk, status__in=ACTIVE).update(last_activity=timezone.now())
+    except Exception:   # noqa: BLE001
+        logger.exception("backup log touch failed: %s id=%s", model.__name__, pk)

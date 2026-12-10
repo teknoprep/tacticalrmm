@@ -57,16 +57,54 @@ class PostgresLogEndpointTests(TacticalTestCase):
         self.run_.refresh_from_db()
         self.assertEqual(self.run_.log, "first\n")
 
-    def test_out_of_order_chunk_is_409_and_nothing_is_stored(self):
+    def test_small_gap_is_accepted_with_a_marker_line(self):
         self.post(0, "first\n")
         with self.assertLogs("trmm", level="WARNING") as cm:
             r = self.post(100, "late\n")
-        self.assertEqual((r.status_code, r.data["offset"]), (409, 6))
+        self.assertEqual((r.status_code, r.data["offset"]), (200, 105))
         self.assertIn(f"id={self.run_.pk}", cm.output[0])
         self.assertNotIn(TOKEN, cm.output[0])
         self.run_.refresh_from_db()
-        self.assertEqual(self.run_.log, "first\n")
-        self.assertEqual(self.post(6, "second\n").status_code, 200)     # resuming where told works
+        self.assertEqual(self.run_.log, "first\n[log gap: 94 bytes were not received from the agent; resumed at offset 100]\nlate\n")
+        self.assertEqual(self.post(105, "next\n").status_code, 200)
+
+    def test_gap_on_an_empty_log_is_padded_to_the_offset(self):
+        r = self.post(40000, "hello\n")
+        self.assertEqual((r.status_code, r.data["offset"]), (200, 40006))
+        self.run_.refresh_from_db()
+        self.assertIn("[log gap: 40000 bytes were not received from the agent; resumed at offset 40000]", self.run_.log)
+        self.assertTrue(self.run_.log.endswith("hello\n"))
+        self.assertEqual((self.run_.log_sent, self.run_.log_bytes), (40006, 40006))   # offset + chunk
+        self.assertEqual(livelog.stream_end(self.run_), 40006)
+        self.assertTrue(livelog.poll_payload(self.run_, 0)["chunk"].startswith("[log gap"))
+        self.assertEqual(self.post(40006, "more\n").status_code, 200)
+
+    def test_gap_over_1_mib_is_409_with_the_resume_offset(self):
+        self.post(0, "first\n")
+        with self.assertLogs("trmm", level="WARNING"):
+            r = self.post(6 + 2 * 1024 * 1024, "x\n")
+        self.assertEqual((r.status_code, r.data["offset"]), (409, 6))
+        with self.assertLogs("trmm", level="WARNING"):
+            self.assertEqual(self.post(6 + livelog.GAP_MAX + 1, "x\n").status_code, 409)
+        self.assertEqual(self.post(6 + livelog.GAP_MAX, "x\n").status_code, 200)   # exactly the cap is accepted
+
+    def test_identical_overlap_is_a_duplicate(self):
+        self.post(0, "first\nsecond\n")
+        r = self.post(0, "first\n")
+        self.assertEqual((r.status_code, r.data["offset"]), (200, 13))
+        r = self.post(6, "second\nthird\n")      # overlap + new bytes: only the new ones are stored
+        self.assertEqual((r.status_code, r.data["offset"]), (200, 19))
+        self.run_.refresh_from_db()
+        self.assertEqual(self.run_.log, "first\nsecond\nthird\n")
+
+    def test_rejections_still_update_last_activity(self):
+        old = timezone.now() - timedelta(hours=1)
+        for off, chunk, code in ((2 * 1024 * 1024, "x", 409), (-1, "x", 400), (0, "x" * 140000, 413)):
+            BackupRun.objects.filter(pk=self.run_.pk).update(last_activity=old)
+            with self.assertLogs("trmm", level="WARNING"):
+                self.assertEqual(self.post(off, chunk).status_code, code)
+            self.run_.refresh_from_db()
+            self.assertGreater(self.run_.last_activity, old + timedelta(minutes=30), code)
 
     def test_malformed_and_foreign_chunks_are_4xx_never_500(self):
         with self.assertLogs("trmm", level="WARNING"):

@@ -197,30 +197,49 @@ function Report-Read([string]$status, [string]$message) {
 
 # ---------------------------------------------------------------- live log
 # Every 10 s (and once more before the final report) the new bytes of the log go to
-# /backup/agent/log/ as {token, offset, chunk}: offset = bytes already sent, chunk <= 64 KB cut at a
-# line end. The same scriptblock runs in a background job (loop) and inline (final flush). Best
-# effort: every failure is swallowed and retried on the next tick; it never fails the run.
+# /backup/agent/log/ as {token, offset, chunk}: offset = BYTES already sent (the log file is read as bytes, so
+# non-ASCII text counts right), chunk <= 64 KB cut at a line end. The same scriptblock runs in a background job
+# (loop) and inline (final flush). The whole log stays in the local file until the run ends, so on any rejection
+# (409 = the server tells us in `offset` where it wants to resume) the sent-offset is RESET to the server's value
+# and the rest is resent from there. After 3 consecutive rejections the runner stops posting, copies the
+# undelivered rest to run-<pid>-undelivered.log and says so at the end. Logging never fails or aborts a backup.
 $script:LiveJob = $null
 $LiveOffFile = Join-Path $Work "run-$PID.off"
 $script:LiveSb = {
     param([string]$api, [string]$tok, [string]$logfile, [string]$offfile, [bool]$loop)
+    # the `offset` the server put in a rejection body, or -1. $err = the ErrorRecord of Invoke-RestMethod
+    # (PowerShell 7: ErrorDetails.Message holds the body; Windows PowerShell 5.1: read the response stream)
+    function Get-RejectOffset($err) {
+        try {
+            $body = $null
+            if ($err.ErrorDetails -and $err.ErrorDetails.Message) { $body = [string]$err.ErrorDetails.Message }
+            elseif ($err.Exception -and $err.Exception.Response) {
+                $sr = New-Object IO.StreamReader($err.Exception.Response.GetResponseStream())
+                try { $body = $sr.ReadToEnd() } finally { $sr.Dispose() }
+            }
+            if ($body) {
+                $o = $body | ConvertFrom-Json -ErrorAction Stop
+                if ($null -ne $o.offset -and [int64]$o.offset -ge 0) { return [int64]$o.offset }
+            }
+        } catch { }
+        return [int64]-1
+    }
     $h = @{ 'X-Backup-Token' = $tok }
+    $gaveFile = $offfile + '.gaveup'
+    $fails = 0
     do {
         if ($loop) { Start-Sleep -Seconds 10 }
+        if (Test-Path $gaveFile) { break }   # delivery was given up: the rest is kept locally
         try {
             $off = [int64]0
             if (Test-Path $offfile) { $t = (Get-Content -Path $offfile -Raw -ErrorAction SilentlyContinue); if ($t -match '^\s*(\d+)') { $off = [int64]$Matches[1] } }
             $fs = [IO.File]::Open($logfile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
             try {
-                if ($off -eq 0 -and $fs.Length -ge 3) {   # skip the UTF-8 byte order mark
-                    $bom = New-Object byte[] 3; [void]$fs.Read($bom, 0, 3)
-                    if ($bom[0] -eq 0xEF -and $bom[1] -eq 0xBB -and $bom[2] -eq 0xBF) { $off = 3 }
-                }
-                if ($fs.Length - $off -gt 4194304) { $off = $fs.Length - 4194304 }   # the server keeps 4 MB at most
                 $loops = 0
                 while ($loops -lt 64) {
                     $loops++
                     $len = $fs.Length
+                    if ($off -gt $len) { $off = $len }
                     if ($off -ge $len) { break }
                     $want = [int][Math]::Min(65536, $len - $off)
                     $buf = New-Object byte[] $want
@@ -234,8 +253,29 @@ $script:LiveSb = {
                     }
                     $text = [Text.Encoding]::UTF8.GetString($buf, 0, $cut)
                     $body = @{ token = $tok; offset = $off; chunk = $text } | ConvertTo-Json -Compress
-                    Invoke-RestMethod -Method Post -Uri "$api/backup/agent/log/" -Headers $h -TimeoutSec 20 `
-                        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+                    try {
+                        Invoke-RestMethod -Method Post -Uri "$api/backup/agent/log/" -Headers $h -TimeoutSec 20 `
+                            -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+                    } catch {
+                        $fails++
+                        $want2 = Get-RejectOffset $_
+                        if ($want2 -ge 0) {
+                            $off = [Math]::Min($want2, $len)   # resend from where the server says it is
+                            Set-Content -Path $offfile -Value ([string]$off) -ErrorAction SilentlyContinue
+                        }
+                        if ($fails -ge 3) {
+                            $dst = $offfile -replace '\.off$', '-undelivered.log'
+                            try {
+                                $fs.Position = $off
+                                $out = [IO.File]::Open($dst, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+                                try { $fs.CopyTo($out) } finally { $out.Dispose() }
+                            } catch { }
+                            Set-Content -Path $gaveFile -Value $dst -ErrorAction SilentlyContinue
+                            $loop = $false
+                        }
+                        break   # nothing is dropped: the next tick resends from $off
+                    }
+                    $fails = 0
                     $off += $cut
                     Set-Content -Path $offfile -Value ([string]$off) -ErrorAction SilentlyContinue
                 }
@@ -263,6 +303,17 @@ function Stop-BgJob($j) {
 function Stop-LiveFlusher {   # stop the job, then send the rest inline; call before the final report
     Stop-BgJob $script:LiveJob; $script:LiveJob = $null
     if ($Mode -cne 'list' -and $Mode -cne 'media') { try { & $script:LiveSb $Api $Token $LogFile $LiveOffFile $false } catch { } }
+    $gave = $LiveOffFile + '.gaveup'
+    if (Test-Path $gave) {
+        $dst = $LiveOffFile -replace '\.off$', '-undelivered.log'
+        try {   # the final lines too: everything from the last accepted offset on
+            $o = [int64]0; $t = Get-Content -Path $LiveOffFile -Raw -ErrorAction SilentlyContinue; if ($t -match '^\s*(\d+)') { $o = [int64]$Matches[1] }
+            $fs = [IO.File]::Open($LogFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            try { if ($o -gt $fs.Length) { $o = 0 }; $fs.Position = $o; $out = [IO.File]::Create($dst); try { $fs.CopyTo($out) } finally { $out.Dispose() } } finally { $fs.Dispose() }
+        } catch { }
+        Write-Output "NOTE: the live log could not be delivered to the server (3 rejections in a row); the undelivered part of the log is in $dst. The backup itself was not affected."
+        Remove-Item $gave -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Report-Done([string]$status, [string]$message) {
