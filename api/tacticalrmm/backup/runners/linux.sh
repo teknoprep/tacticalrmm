@@ -1072,16 +1072,53 @@ run_list() {
   report_done ok "listed"
 }
 
+# Whole-server restore (J_FULL=1): every path of the snapshot, MINUS this machine's own identity and runtime files.
+# These are excluded ALWAYS, whatever the job document says (the document's list is merged in, never trusted alone):
+# restoring another server's /etc/tacticalagent would make this machine act as that server in the RMM.
+AGENT_NEVER_RESTORE=(
+  /etc/tacticalagent /etc/mesh '/etc/mesh*' /opt/tacticalmesh /opt/tacticalagent /usr/local/mesh_services
+  /usr/local/bin/tacticalagent /etc/systemd/system/tacticalagent.service '/etc/systemd/system/meshagent*'
+  '/etc/systemd/system/*.wants/tacticalagent.service' '/etc/systemd/system/*.wants/meshagent*'
+  /var/lib/rmm-backup /var/lib/rmm-validate /var/lib/rmmv-scratch /var/tmp/rmm-restore
+)
+
+restore_full_checks() { # sets FULL_EXCLUDES (array); fails unless the snapshot is a FILE snapshot with room on the target
+  local tags total avail need x
+  tags=$(r snapshots --json "$J_SNAPSHOT_ID" 2>>"$LOG") || fail "cannot read snapshot ${J_SNAPSHOT_ID:0:8}"
+  case "$tags" in *'"image"'*|*'"image-meta"'*) fail "snapshot ${J_SNAPSHOT_ID:0:8} is a disk image snapshot, not a file snapshot; a whole-server file restore needs the file snapshot of the run" ;; esac
+  FULL_EXCLUDES=("${AGENT_NEVER_RESTORE[@]}")
+  while IFS= read -r x; do [ -n "$x" ] && FULL_EXCLUDES+=("$x"); done <<< "${J_EXCLUDES:-}"
+  total=$(r stats "$J_SNAPSHOT_ID" --mode restore-size --json 2>>"$LOG" | sed -n 's/.*"total_size":\([0-9]*\).*/\1/p' | head -n 1)
+  [ -n "$total" ] && [ "$total" -gt 0 ] 2>/dev/null || fail "cannot determine the size of the snapshot; nothing was restored"
+  FULL_TOTAL=$total
+}
+
+restore_full_space() { # dir bytes overwrite — free space on the target filesystem before anything is written
+  local d=$1 total=$2 ow=$3 avail need
+  while [ ! -d "$d" ]; do d=$(dirname -- "$d"); done
+  avail=$(df -B1 --output=avail -- "$d" 2>/dev/null | tail -n 1 | tr -d ' ')
+  [ -n "$avail" ] || fail "cannot read the free space of $d"
+  if [ "$ow" = 1 ]; then need=$(( total / 20 + 1073741824 )); else need=$(( total + total / 20 + 268435456 )); fi
+  [ "$avail" -ge "$need" ] || fail "not enough free space on $d: $avail bytes free, $need needed ($total bytes in the snapshot); nothing was restored"
+  log "free space on $d: $avail bytes, needed $need"
+}
+
 restore_files() {
-  local target args p out rc summary
+  local target args p out rc summary x
   is_hex64 "${J_SNAPSHOT_ID:-}" || fail "snapshot id must be 64 hex characters"
   args=(restore "$J_SNAPSHOT_ID" --no-lock --json --verify)
+  if [ "${J_FULL:-0}" = 1 ]; then
+    restore_full_checks
+    for x in "${FULL_EXCLUDES[@]}"; do args+=(--exclude "$x"); done
+    log "whole-server restore: all paths of the snapshot; excluded: ${AGENT_NEVER_RESTORE[*]}"
+  else
   while IFS= read -r p; do
     [ -n "$p" ] || continue
     bad_path "$p" && fail "refusing a path that is not absolute or has control characters or '..'"
     [ "$p" = / ] && fail "refusing to restore '/' as a whole"
     args+=(--include "$p")
   done <<< "$J_PATHS"
+  fi
   [ "${#args[@]}" -gt 6 ] || fail "no paths to restore"
   if [ "${J_OVERWRITE:-0}" = 1 ]; then
     target=/
@@ -1099,6 +1136,7 @@ restore_files() {
     args+=(--overwrite never)
     log "restoring into $target (new folder)"
   fi
+  if [ "${J_FULL:-0}" = 1 ]; then restore_full_space "$target" "$FULL_TOTAL" "${J_OVERWRITE:-0}"; fi
   out="$BASE/work/restore.json"
   r "${args[@]}" --target "$target" > "$out" 2>>"$LOG"; rc=$?
   summary=$(grep '"message_type":"summary"' "$out" | tail -n 1)
@@ -1147,7 +1185,7 @@ restore_image() {
 if [ "$MODE" = list ]; then run_list; exit 0; fi
 if [ "$MODE" = restore ]; then
   case "${J_KIND:-}" in
-    files) restore_files ;;
+    files|server) restore_files ;;
     image) restore_image ;;
     *) fail "unknown restore kind '${J_KIND:-}'" ;;
   esac

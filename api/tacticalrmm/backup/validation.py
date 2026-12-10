@@ -53,12 +53,14 @@ REQUIRED_CHECKS = (
     "cleanup",
 )
 DB_CHECK = "db_restore"             # additionally required when the run was planned with db_checks
-KNOWN_CHECKS = REQUIRED_CHECKS + (DB_CHECK,)
+RESTORE_ONLY_CHECKS = ("identity_neutralised",)   # whole-server restore: the copy cannot register as the real agent
+KNOWN_CHECKS = REQUIRED_CHECKS + (DB_CHECK,) + RESTORE_ONLY_CHECKS
 CHECK_STATUSES = ("pass", "fail", "skip", "error")
 
 RUN_MAX_MINUTES = 120               # hard cap, enforced by the runner (timeout + trap) and here
 PENDING_EXPIRE_HOURS = 24
 NOT_STARTED_MINUTES = 30            # dispatched, but the runner never said "start"
+RESTORE_MAX_MINUTES = 360           # a whole-server restore (mode 'restore'): hard cap of 6 h
 ORPHAN_MAX_AGE_MINUTES = RUN_MAX_MINUTES + 10
 SWEEP_EVERY_HOURS = 23
 TOKEN_TTL_HOURS = 4
@@ -66,6 +68,10 @@ VM_PREFIX = "rmmv-"
 
 
 # --------------------------------------------------------------------------- verdict
+
+def run_cap_minutes(run: ValidationRun) -> int:
+    return RESTORE_MAX_MINUTES if run.mode == "restore" else RUN_MAX_MINUTES
+
 
 def required_checks(run: ValidationRun) -> list[str]:
     req = list(REQUIRED_CHECKS)
@@ -347,6 +353,9 @@ def finish(run: ValidationRun, status: str, message: str, *, verdict: bool = Tru
     if run.mode == "validate" and verdict and status != "cancelled" and run.started_at:
         evaluate_validation(run)
         fields.append("verdict")
+    if run.mode == "restore":
+        run.verdict = "pass" if status == "ok" else ("fail" if status == "error" else "")
+        fields.append("verdict")
     try:
         absorb_isolation(run)
         fields.append("iso_evidence")
@@ -358,6 +367,13 @@ def finish(run: ValidationRun, status: str, message: str, *, verdict: bool = Tru
     except Exception:  # noqa: BLE001 - the advisory AI must never cost a run its verdict
         pass
     run.save(update_fields=fields)
+    if run.mode == "restore":
+        from . import serverrestore
+
+        try:
+            serverrestore.on_run_finished(run)
+        except Exception:  # noqa: BLE001 - the run is already closed; the scheduler's cap handling covers the rest
+            pass
 
 
 def _queue_ai(run: ValidationRun) -> bool:
@@ -430,8 +446,10 @@ def job_doc(run: ValidationRun) -> dict | None:
     API response (see tests); the web API serializers do not expose this document at all.
     """
     host = ValidationHost.objects.filter(agent_id=run.pve_agent_id).first()
-    if host is None:
+    if host is None and not (run.mode == "restore" and run.pve_agent_id.startswith("aws:")):
         return None
+    if host is None:   # AWS helper: no Proxmox host; only the repository and the restore fields below
+        host = ValidationHost(name="aws", agent_id=run.pve_agent_id, node="", storage="", bridge="", cidr="", gateway="")
     plan = _plan(run)
     tpl = plan.get("template", {})
     doc = {
@@ -439,7 +457,7 @@ def job_doc(run: ValidationRun) -> dict | None:
         "mode": run.mode,
         "job": f"validate {plan.get('schedule', '')}".strip() if run.mode == "validate" else run.mode,
         "host": plan.get("source_host", ""),
-        "os": tpl.get("os", ""),
+        "os": tpl.get("os", "") or plan.get("os", ""),
         "node": host.node,
         "storage": host.storage,
         "bridge": host.bridge,
@@ -460,7 +478,7 @@ def job_doc(run: ValidationRun) -> dict | None:
         "api_url": logic.api_base_url(),
         "tools": logic.TOOLS,
     }
-    if run.mode == "validate" or run.mode == "provision":
+    if run.mode in ("validate", "provision", "restore"):
         iso = plan.get("isolation")
         if not isinstance(iso, dict) or "allow_ips" not in iso:   # a run planned before isolation existed
             try:
@@ -481,6 +499,11 @@ def job_doc(run: ValidationRun) -> dict | None:
             }
         )
     if run.mode in ("sweep", "provision"):
+        return doc
+    if run.mode == "restore" and plan.get("action") == "destroy":
+        from . import serverrestore
+
+        doc.update(serverrestore.runner_fields(run))
         return doc
     dest: StorageBackend | None = run.backend
     key = logic.existing_repo_key(dest, run.source_agent_id) if dest else None
@@ -507,6 +530,11 @@ def job_doc(run: ValidationRun) -> dict | None:
             "repo_password": key.password,
         }
     )
+    if run.mode == "restore":
+        from . import serverrestore
+
+        doc.update(serverrestore.runner_fields(run))
+        doc["paths"] = []
     return doc
 
 
@@ -539,7 +567,8 @@ def dispatch_validation(run: ValidationRun, agent=None) -> bool:
     if host is None or not host.enabled:
         finish(run, "error", "validation host was deleted or disabled before dispatch")
         return False
-    if run.mode == "validate":
+    destroy = run.mode == "restore" and _plan(run).get("action") == "destroy"
+    if run.mode in ("validate", "restore") and not destroy:
         if run.backend is None or not run.backend.enabled:
             finish(run, "error", "backup location was deleted or disabled before dispatch")
             return False
@@ -570,19 +599,19 @@ def dispatch_validation(run: ValidationRun, agent=None) -> bool:
 
     script = logic.runner_script("proxmox")
     run.token = secrets.token_hex(32)
-    run.token_expires = timezone.now() + timedelta(hours=TOKEN_TTL_HOURS)
+    run.token_expires = timezone.now() + timedelta(hours=TOKEN_TTL_HOURS if run.mode != "restore" else 8)
     run.status = "dispatched"
     run.dispatched_at = timezone.now()
     run.message = "sent to the Proxmox host"
     run.save(update_fields=["token", "token_expires", "status", "dispatched_at", "message"])
     agent.run_script(
         scriptpk=script.pk,
-        timeout=(RUN_MAX_MINUTES + 30) * 60,
+        timeout=(run_cap_minutes(run) + 30) * 60,
         wait=False,
         env_vars=[
             f"RMM_BACKUP_API={logic.api_base_url()}",
             f"RMM_BACKUP_TOKEN={run.token}",
-            f"RMM_BACKUP_MODE={run.mode if run.mode in ('sweep', 'provision') else 'validate'}",
+            f"RMM_BACKUP_MODE={run.mode if run.mode in ('sweep', 'provision', 'restore') else 'validate'}",
         ],
     )
     return True
@@ -781,9 +810,9 @@ def _preamble(doc_env: str, mode: str, script: str) -> bytes:
 
 
 def _runner_text() -> str:
-    from .logic import RUNNER_DIR, RUNNERS
+    from .logic import RUNNERS, runner_text
 
-    return (RUNNER_DIR / RUNNERS["proxmox"][2]).read_text()
+    return runner_text(RUNNERS["proxmox"][2])
 
 
 def _pid_is_ssh(pid) -> bool:
@@ -902,6 +931,10 @@ def _conclude(run: ValidationRun, done: dict | None, rc, tail: str) -> None:
         finish(run, "cancelled", message or "cancelled by an operator")
     elif run.mode in ("sweep", "provision"):
         finish(run, "ok" if reported == "ok" else "error", message)
+    elif run.mode == "restore":
+        from . import serverrestore
+
+        serverrestore.conclude(run, reported, message)
     elif evaluate_validation(run) == "pass":
         finish(run, "ok", message or "all required checks passed")
     else:
@@ -922,7 +955,7 @@ def run_direct(run: ValidationRun, host: ValidationHost | None) -> None:
         finish(run, "error", "validation host, location or repository no longer exists")
         return
     script = _runner_text()
-    payload = _preamble(_env_doc(doc), run.mode if run.mode in ("sweep", "provision") else "validate", script)
+    payload = _preamble(_env_doc(doc), run.mode if run.mode in ("sweep", "provision", "restore") else "validate", script)
     del doc
     log_buf: list[str] = []
     done: dict | None = None
@@ -961,7 +994,7 @@ def run_direct(run: ValidationRun, host: ValidationHost | None) -> None:
                                 proc.stdin.flush()
                             except OSError:
                                 pass
-                        over_cap = time.monotonic() - t0 > (RUN_MAX_MINUTES + 5) * 60
+                        over_cap = time.monotonic() - t0 > (run_cap_minutes(run) + 5) * 60
                         if over_cap or (cancel_at and time.monotonic() - cancel_at > CANCEL_GRACE_SECONDS):
                             try:
                                 os.killpg(proc.pid, signal.SIGKILL)
@@ -1087,7 +1120,12 @@ def record_probes(run: ValidationRun, raw) -> bool:
 
 def record_vm(run: ValidationRun, vmid, vm_name: str, host: ValidationHost):
     """The runner announces the VM id it picked. Out of range or taken by another active run = refused."""
-    if not vmid_ok(host, vmid):
+    if run.mode == "restore":
+        from . import serverrestore
+
+        if not serverrestore.vmid_in_restore_range(host, vmid):
+            return False, "vmid outside the host's restore range"
+    elif not vmid_ok(host, vmid):
         return False, "vmid outside the host's reserved range"
     try:
         with transaction.atomic():

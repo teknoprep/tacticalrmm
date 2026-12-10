@@ -839,16 +839,34 @@ try {
     if ($Mode -ceq 'restore') {
         $snap = [string]$J.snapshot_id
         if (-not (Test-SnapId $snap)) { Fail 'snapshot id must be 64 hex characters' }
+        $kind = [string]$J.kind
+        $full = ($kind -ceq 'server')
         $rpaths = @($J.paths | Where-Object { $_ })
-        if ($rpaths.Count -eq 0) { Fail 'no paths to restore' }
+        if (-not $full -and $rpaths.Count -eq 0) { Fail 'no paths to restore' }
         foreach ($rp in $rpaths) {
             if (-not (Test-ResticPath ([string]$rp))) { Fail 'refusing a path that is not absolute or has control characters or ..' }
             if ([string]$rp -ceq '/') { Fail "refusing to restore '/' as a whole" }
         }
-        $kind = [string]$J.kind
-        if ($kind -ceq 'files') {
+        if ($kind -ceq 'files' -or $full) {
             $inc = @()
             foreach ($rp in $rpaths) { $inc += @('--include', [string]$rp) }
+            $fullTotal = [int64]0
+            if ($full) {
+                # Whole-server restore: every path of the FILE snapshot, minus this machine's own identity and runtime
+                # files, ALWAYS (the document's list is merged in, never trusted alone): restoring another server's
+                # TacticalAgent / Mesh folders would make this machine act as that server in the RMM.
+                $never = @('/C/Program Files/TacticalAgent', '/C/ProgramData/TacticalRMM', '/C/Program Files/Mesh Agent',
+                    '/C/Program Files (x86)/Mesh Agent', '/C/ProgramData/RMMBackup', '/C/RMMRestore', '/C/RMMBackupStaging')
+                $so = R @('snapshots', '--json', $snap)
+                if ((($so -join ' ') -cmatch '"image"') -or (($so -join ' ') -cmatch '"image-meta"')) { Fail "snapshot $($snap.Substring(0, 8)) is a disk image snapshot, not a file snapshot; a whole-server file restore needs the file snapshot of the run" }
+                $ex = @($never) + @($J.excludes | Where-Object { $_ })
+                foreach ($e in $ex) { $inc += @('--exclude', [string]$e) }
+                $st = R @('stats', $snap, '--mode', 'restore-size', '--json')
+                $stm = [regex]::Match(($st -join ' '), '"total_size":\s*([0-9]+)')
+                if (-not $stm.Success) { Fail 'cannot determine the size of the snapshot; nothing was restored' }
+                $fullTotal = [int64]$stm.Groups[1].Value
+                Log "whole-server restore: all paths of the snapshot ($fullTotal bytes); excluded: $($never -join ', ')"
+            }
             $inPlace = ($J.overwrite -eq $true)
             $stagingRoot = Join-Path $env:SystemDrive ('RMMRestore\.staging-' + $J.run_id)
             if ($inPlace) {
@@ -867,6 +885,13 @@ try {
                 }
                 Log "restoring into $target (new folder); snapshot paths /C/... appear as $target\C\..."
             }
+            if ($full) {
+                $drv = (Split-Path -Qualifier $target).TrimEnd(':')
+                $free = [int64](Get-PSDrive -Name $drv -ErrorAction Stop).Free
+                $needb = $fullTotal + [int64]($fullTotal / 20) + 268435456
+                if ($free -lt $needb) { Fail "not enough free space on ${drv}: $free bytes free, $needb needed ($fullTotal bytes in the snapshot); nothing was restored" }
+                Log "free space on ${drv}: $free bytes, needed $needb"
+            }
             New-Item -ItemType Directory -Path $target -Force | Out-Null
             $rargs = @('restore', $snap, '--no-lock', '--json', '--verify', '--overwrite', 'never') + $inc + @('--target', $target)
             $o = R $rargs
@@ -875,7 +900,17 @@ try {
             $sum = $o | Where-Object { $_ -cmatch '"message_type":"summary"' } | Select-Object -Last 1
             if ($sum) { $sj = $sum | ConvertFrom-Json; $script:ResFiles = [int64]$sj.files_restored; $script:ResBytes = [int64]$sj.bytes_restored }
             if ($rrc -ne 0) { Fail "restic restore failed (exit $rrc) - see log; files already written stay in $target" }
-            if ($inPlace) {
+            if ($inPlace -and $full) {
+                foreach ($dd in @(Get-ChildItem -LiteralPath $stagingRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch '^[A-Za-z]$' })) {
+                    $dstRoot = $dd.Name.ToUpper() + ':\'
+                    if (-not (Test-Path -LiteralPath $dstRoot)) { Log "drive $dstRoot does not exist here; skipped"; continue }
+                    Copy-Item -Path (Join-Path $dd.FullName '*') -Destination $dstRoot -Recurse -Force
+                    Log "copied drive $($dd.Name) to $dstRoot"
+                }
+                Remove-Item -LiteralPath $stagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+                $where = 'the original locations'
+            }
+            elseif ($inPlace) {
                 foreach ($rp in $rpaths) {
                     $m = [regex]::Match([string]$rp, '^/([A-Za-z])(/.*)?$')
                     $dst = $m.Groups[1].Value.ToUpper() + ':' + ($m.Groups[2].Value -replace '/', '\')

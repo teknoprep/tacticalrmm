@@ -14,8 +14,10 @@ from .models import (
     BackupPolicy,
     BackupPolicyHostOverride,
     BackupRun,
+    CloudAccount,
     IsolationRule,
     RestoreJob,
+    RestoreTarget,
     StorageBackend,
     ValidationHost,
     ValidationRun,
@@ -373,8 +375,16 @@ class RestoreJobSerializer(serializers.ModelSerializer):
             "snapshot_id", "snapshot_time", "kind", "paths", "target_path", "overwrite", "status",
             "cancel_requested", "requested_by", "created_time", "dispatched_at", "started_at", "finished_at",
             "files_restored", "bytes_restored", "message", "image_session", "image_path", "extract_snapshot_id",
-            "extract_forgotten",
+            "extract_forgotten", "target_kind", "target",
         ]
+
+    target = serializers.SerializerMethodField()
+
+    def get_target(self, obj):
+        if obj.kind != "server":
+            return None
+        t = RestoreTarget.objects.select_related("validation_host", "cloud_account", "isolation_rule", "validation_run").filter(restore=obj).first()
+        return RestoreTargetSerializer(t).data if t else None
 
     def get_image_path(self, obj):
         return obj.image_session.image_path if obj.image_session_id else ""
@@ -387,6 +397,109 @@ class RestoreJobSerializer(serializers.ModelSerializer):
 
     def get_backend_name(self, obj):
         return obj.backend.name if obj.backend else None
+
+
+class RestoreTargetSerializer(serializers.ModelSerializer):
+    """Where a whole-server restore went and how it is doing. No keys, no tokens, no pre-signed URLs; the log is the
+    runner's (already scrubbed of the repository secrets)."""
+
+    host_name = serializers.SerializerMethodField()
+    account_name = serializers.SerializerMethodField()
+    rule_name = serializers.SerializerMethodField()
+    checks = serializers.SerializerMethodField()
+    can_destroy = serializers.SerializerMethodField()
+    link = serializers.SerializerMethodField()
+
+    class Meta:
+        model = RestoreTarget
+        fields = [
+            "id", "kind", "os", "source_run_id", "target_agent_id", "validation_host", "host_name", "vmid", "cores",
+            "memory_mb", "disk_gb", "keep", "isolation_mode", "isolation_rule", "rule_name", "region", "instance_type",
+            "subnet_id", "security_group_id", "cloud_account", "account_name", "created_ids", "status", "error",
+            "created_time", "started_at", "finished_at", "destroyed_at", "checks", "can_destroy", "link",
+        ]
+
+    def to_representation(self, obj):
+        out = super().to_representation(obj)
+        out["created_ids"] = {k: v for k, v in (out.get("created_ids") or {}).items() if k not in ("s3_upload",)}
+        return out
+
+    def get_host_name(self, obj):
+        return obj.validation_host.name if obj.validation_host_id else None
+
+    def get_account_name(self, obj):
+        return obj.cloud_account.name if obj.cloud_account_id else None
+
+    def get_rule_name(self, obj):
+        return obj.isolation_rule.name if obj.isolation_rule_id else None
+
+    def get_checks(self, obj):
+        return [
+            {"id": c.get("id"), "status": c.get("status"), "observed": c.get("observed", "")}
+            for c in (obj.validation_run.checks if obj.validation_run_id else [])
+        ]
+
+    def get_can_destroy(self, obj):
+        from . import serverrestore
+
+        return serverrestore.can_destroy(obj)[0]
+
+    def get_link(self, obj):
+        """Where to look at the kept machine: the AWS console page of the instance, or the Proxmox VM id."""
+        ids = obj.created_ids or {}
+        if obj.kind == "aws" and ids.get("instance") and obj.region and obj.status == "ok":
+            return f"https://{obj.region}.console.aws.amazon.com/ec2/home?region={obj.region}#InstanceDetails:instanceId={ids['instance']}"
+        return ""
+
+
+class CloudAccountSerializer(serializers.ModelSerializer):
+    """Superuser only (the view enforces it). The keys are write-only: has_keys says whether both are stored.
+    They are used by the backend alone and never reach an agent, a job document or EC2 user-data."""
+
+    has_keys = serializers.BooleanField(read_only=True)
+    access_key = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=True)
+    secret_key = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
+
+    class Meta:
+        model = CloudAccount
+        fields = [
+            "id", "name", "provider", "region", "assume_role_arn", "enabled", "has_keys", "access_key", "secret_key",
+            "created_time", "modified_time",
+        ]
+        read_only_fields = ["id", "created_time", "modified_time"]
+
+    def validate_region(self, v):
+        from .serverrestore import RE_REGION
+
+        if not RE_REGION.match(v):
+            raise serializers.ValidationError("Must look like us-east-1.")
+        return v
+
+    def validate_assume_role_arn(self, v):
+        if v and not re.match(r"^arn:aws[a-z-]*:iam::\d{12}:role/[\w+=,.@/-]+$", v):
+            raise serializers.ValidationError("Must be an IAM role ARN.")
+        return v
+
+    def create(self, validated):
+        ak, sk = validated.pop("access_key", ""), validated.pop("secret_key", "")
+        obj = CloudAccount(**validated)
+        if ak:
+            obj.access_key = ak
+        if sk:
+            obj.secret_key = sk
+        obj.save()
+        return obj
+
+    def update(self, obj, validated):
+        ak, sk = validated.pop("access_key", ""), validated.pop("secret_key", "")
+        for k, v in validated.items():
+            setattr(obj, k, v)
+        if ak:   # blank = keep what is stored
+            obj.access_key = ak
+        if sk:
+            obj.secret_key = sk
+        obj.save()
+        return obj
 
 
 EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
@@ -929,6 +1042,13 @@ class ValidationRunSerializer(serializers.ModelSerializer):
 
     def get_source_host(self, obj):
         return (obj.evidence or {}).get("plan", {}).get("source_host", "")
+
+    def to_representation(self, obj):
+        out = super().to_representation(obj)
+        plan = (out.get("evidence") or {}).get("plan")
+        if isinstance(plan, dict) and "upload_urls" in plan:   # pre-signed S3 part URLs of an AWS Windows restore
+            out["evidence"] = {**out["evidence"], "plan": {k: v for k, v in plan.items() if k != "upload_urls"}}
+        return out
 
 
 class AiValidationTemplateSerializer(serializers.ModelSerializer):

@@ -49,7 +49,21 @@ RUNNERS = {
     "proxmox": ("RMM Validation runner (Proxmox)", "shell", "proxmox-validate.sh"),
     # browse inside a disk image of a snapshot: runs as root on a Proxmox host, see imagebrowse.py
     "proxmox-image": ("RMM Image browse runner (Proxmox)", "shell", "proxmox-imount.sh"),
+    # whole-server restore onto an EC2 helper instance; fetched by the instance with its one-time token, never a TRMM Script
+    "aws-helper": ("RMM AWS restore helper", "shell", "aws-helper.sh"),
 }
+_INCLUDE = re.compile(r"^#@include (\S+\.sh)\s*$", re.M)
+
+
+def runner_text(filename: str, _depth: int = 0) -> str:
+    """The text of a runner, with `#@include <file>.sh` lines replaced by that file (from the same folder).
+
+    The shared restore engine and the Proxmox restore flow are separate files so they can be read and tested alone;
+    the script that goes out to a host is always ONE self-contained text (nothing is fetched at run time)."""
+    text = (RUNNER_DIR / filename).read_text()
+    if _depth > 3:
+        raise ValueError("runner includes nested too deeply")
+    return _INCLUDE.sub(lambda m: runner_text(m.group(1), _depth + 1), text)
 TOKEN_TTL_HOURS = 30
 PENDING_GIVE_UP_HOURS = 20  # an agent offline this long after its slot = the night is missed
 # the runners wait up to this long for another backup on the same host (runners/*: 7200 s)
@@ -339,6 +353,8 @@ def repo_agent_id(obj, agent: "Agent") -> str | None:
     image restores on the TARGET agent from the extract snapshot, which lives in the SOURCE host's repository."""
     if isinstance(obj, RestoreJob) and obj.kind == "imagefiles":
         return obj.image_session.source_agent_id if obj.image_session_id else None
+    if isinstance(obj, RestoreJob) and obj.kind == "server":
+        return obj.agent_id   # the SOURCE server's repository, even when another agent runs the restore
     return agent.agent_id
 
 
@@ -365,6 +381,17 @@ def read_document(obj, agent: "Agent") -> dict | None:
     }
     if isinstance(obj, BrowseRequest):
         doc.update({"mode": "list", "job": f"browse {obj.op}", "op": obj.op, "path": obj.path})
+    elif obj.kind == "server":
+        from . import serverrestore
+
+        doc.update(
+            {
+                "mode": "restore",
+                "target_path": obj.target_path,
+                "overwrite": bool(obj.overwrite),
+                **serverrestore.job_fields_for_agent(obj, agent_os(agent)),
+            }
+        )
     elif obj.kind == "imagefiles":
         # the ordinary files restore, from the extract snapshot (paths below the host's staging folder)
         from . import imagebrowse
@@ -421,7 +448,7 @@ def runner_script(os_: str):
     from scripts.models import Script
 
     name, shell, filename = RUNNERS[os_]
-    body = (RUNNER_DIR / filename).read_text()
+    body = runner_text(filename)
     script = Script.objects.filter(name=name, hidden=True).first()
     if script is None:
         script = Script.objects.create(
@@ -783,6 +810,10 @@ def finish_restore(job: RestoreJob, status: str, message: str) -> None:
     job.finished_at = timezone.now()
     job.token = None
     job.save(update_fields=["status", "message", "finished_at", "token"])
+    if job.kind == "server":
+        from . import serverrestore
+
+        serverrestore.on_agent_job_finished(job)
 
 
 def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None, image_session=None) -> RestoreJob:

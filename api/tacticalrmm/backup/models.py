@@ -406,6 +406,7 @@ class RestoreJob(models.Model):
         ("files", "Files and folders"),
         ("image", "Disk image (as a file)"),
         ("imagefiles", "Files and folders from inside an image"),
+        ("server", "Whole server"),
     ]
     STATUSES = [
         ("extracting", "Copying files out of the image"),
@@ -432,6 +433,8 @@ class RestoreJob(models.Model):
     snapshot_id = models.CharField(max_length=64)           # the full 64-hex id, never "latest"
     snapshot_time = models.DateTimeField(null=True, blank=True)
     kind = models.CharField(max_length=12, choices=KINDS, default="files")
+    # kind 'server': copied from RestoreTarget.kind so the list can be filtered without a join
+    target_kind = models.CharField(max_length=14, blank=True, default="", db_index=True)
     paths = models.JSONField(default=list, blank=True)
     # kind 'imagefiles': the files are copied out of the mounted image by the Proxmox host into an extract
     # snapshot (tag rmm-extract); the target agent restores from that, then it is forgotten
@@ -710,7 +713,10 @@ class ValidationRun(models.Model):
         ("cancelled", "Cancelled"),
     ]
     VERDICTS = [("pass", "Pass"), ("fail", "Fail")]
-    MODES = [("validate", "Validate"), ("sweep", "Sweep"), ("provision", "Provision isolation network")]
+    MODES = [
+        ("validate", "Validate"), ("sweep", "Sweep"), ("provision", "Provision isolation network"),
+        ("restore", "Whole-server restore"),   # driven by a RestoreTarget (backup/serverrestore.py)
+    ]
 
     schedule = models.ForeignKey(
         ValidationSchedule, null=True, blank=True, on_delete=models.SET_NULL, related_name="runs",
@@ -773,3 +779,123 @@ class ValidationRun(models.Model):
 
     def __str__(self) -> str:
         return f"validation {self.id} {self.status} {self.verdict}"
+
+
+# --------------------------------------------------------------------------- whole-server restore
+# A restore of a whole server to (a) the original agent, (b) another agent, (c) a kept Proxmox VM or (d) an AWS
+# EC2 instance. RestoreJob is the request; RestoreTarget is where it goes. A restored COPY must never register as the
+# real agent: backup/serverrestore.py documents and enforces how (offline neutralisation + read-back, no rmm.* / mesh.*
+# in the copy's allow-list, no 'none' isolation).
+
+
+class CloudAccount(models.Model):
+    """Credentials for a cloud a restore may create machines in. Superuser only.
+
+    The keys are Fernet-encrypted with the same helper as StorageBackend.secret_enc, are write-only in the API
+    (the serializer returns has_keys) and are used ONLY by the backend (boto3). They are never put in a job document,
+    an environment variable, EC2 user-data or an agent script."""
+
+    PROVIDERS = [("aws", "Amazon Web Services")]
+
+    name = models.CharField(max_length=100, unique=True)
+    provider = models.CharField(max_length=10, choices=PROVIDERS, default="aws")
+    access_key_enc = models.TextField(blank=True, default="")
+    secret_key_enc = models.TextField(blank=True, default="")
+    region = models.CharField(max_length=30, default="us-east-1")
+    assume_role_arn = models.CharField(max_length=255, blank=True, default="")
+    enabled = models.BooleanField(default=True)
+    created_time = models.DateTimeField(auto_now_add=True)
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.provider})"
+
+    @property
+    def access_key(self) -> str:
+        return decrypt(self.access_key_enc)
+
+    @access_key.setter
+    def access_key(self, value: str) -> None:
+        self.access_key_enc = encrypt(value)
+
+    @property
+    def secret_key(self) -> str:
+        return decrypt(self.secret_key_enc)
+
+    @secret_key.setter
+    def secret_key(self, value: str) -> None:
+        self.secret_key_enc = encrypt(value)
+
+    @property
+    def has_keys(self) -> bool:
+        return bool(self.access_key_enc and self.secret_key_enc)
+
+
+class RestoreTarget(models.Model):
+    """Where one whole-server RestoreJob goes, and what became of it."""
+
+    KINDS = [
+        ("agent-original", "The original agent, in place"),
+        ("agent-other", "Another existing agent"),
+        ("proxmox", "A Proxmox VM (kept)"),
+        ("aws", "An AWS EC2 instance"),
+    ]
+    STATUSES = [
+        ("pending", "Pending"),
+        ("running", "Running"),
+        ("ok", "OK"),
+        ("error", "Error"),
+        ("cancelled", "Cancelled"),
+        ("destroying", "Destroying"),
+        ("destroyed", "Destroyed"),
+    ]
+    ISOLATION_MODES = [("no-network", "No network"), ("rule", "Rule")]   # never 'none' for a restored copy
+    ACTIVE = ("pending", "running")
+
+    restore = models.OneToOneField(RestoreJob, on_delete=models.CASCADE, related_name="target")
+    kind = models.CharField(max_length=16, choices=KINDS)
+    os = models.CharField(max_length=10, blank=True, default="")
+    source_run_id = models.PositiveIntegerField(null=True, blank=True)   # the BackupRun whose snapshots are restored
+    target_agent_id = models.CharField(max_length=255, blank=True, default="")
+    # proxmox
+    validation_host = models.ForeignKey(
+        ValidationHost, null=True, blank=True, on_delete=models.SET_NULL, related_name="restore_targets",
+    )
+    vmid = models.PositiveIntegerField(null=True, blank=True)
+    cores = models.PositiveIntegerField(default=2)
+    memory_mb = models.PositiveIntegerField(default=4096)
+    disk_gb = models.PositiveIntegerField(default=0, help_text="0 = sized from the image")
+    keep = models.BooleanField(default=True)
+    isolation_mode = models.CharField(max_length=12, choices=ISOLATION_MODES, blank=True, default="")
+    isolation_rule = models.ForeignKey(
+        IsolationRule, null=True, blank=True, on_delete=models.SET_NULL, related_name="restore_targets",
+    )
+    # aws
+    region = models.CharField(max_length=30, blank=True, default="")
+    instance_type = models.CharField(max_length=30, blank=True, default="")
+    subnet_id = models.CharField(max_length=40, blank=True, default="")
+    security_group_id = models.CharField(max_length=40, blank=True, default="")
+    cloud_account = models.ForeignKey(
+        CloudAccount, null=True, blank=True, on_delete=models.SET_NULL, related_name="restore_targets",
+    )
+    created_ids = models.JSONField(default=dict, blank=True)   # {"instance": "i-..", "ami": "ami-..", ...}: all tagged rmm-restore=<id>
+    # the Proxmox runner / the AWS helper report through this run (events, cancel, log)
+    validation_run = models.ForeignKey(
+        ValidationRun, null=True, blank=True, on_delete=models.SET_NULL, related_name="restore_targets",
+    )
+    status = models.CharField(max_length=12, choices=STATUSES, default="pending")
+    error = models.TextField(blank=True, default="")
+    log = models.TextField(blank=True, default="")
+    created_time = models.DateTimeField(auto_now_add=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    destroyed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_time"]
+
+    def __str__(self) -> str:
+        return f"restore target {self.restore_id} {self.kind} {self.status}"

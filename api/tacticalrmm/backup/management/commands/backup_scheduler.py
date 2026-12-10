@@ -22,17 +22,19 @@ from zoneinfo import ZoneInfo
 
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from agents.models import Agent
 from tacticalrmm.constants import AGENT_STATUS_ONLINE
-from backup import ai_validation, imagebrowse, logic, notify, validation
+from backup import ai_validation, imagebrowse, logic, notify, serverrestore, validation
 from backup.models import (
     BackupPolicy,
     BackupRun,
     BrowseRequest,
     ImageSession,
     RestoreJob,
+    RestoreTarget,
     ValidationHost,
     ValidationRun,
     ValidationSchedule,
@@ -84,6 +86,10 @@ class Command(BaseCommand):
             self.validation_tick(now)
         except Exception as e:  # validation must never stop backups
             self.stderr.write(f"validation failed: {e!r}")
+        try:
+            self.server_restore_tick(now)
+        except Exception as e:  # whole-server restores must never stop backups
+            self.stderr.write(f"server restores failed: {e!r}")
         try:
             self.image_tick(now)
         except Exception as e:  # image browsing must never stop backups
@@ -171,8 +177,11 @@ class Command(BaseCommand):
             qs = model.objects.select_related("backend").filter(status="pending")
             if model is BrowseRequest:
                 qs = qs.exclude(op="ils")
+            else:   # whole-server restores to Proxmox / AWS are run by the validation transport / the AWS worker
+                qs = qs.exclude(kind="server", target_kind__in=serverrestore.EXTERNAL_KINDS)
             for obj in qs:
-                agent = Agent.objects.select_related("site", "site__client").filter(agent_id=obj.agent_id).first()
+                exec_id = serverrestore.exec_agent_id(obj) if model is RestoreJob else obj.agent_id
+                agent = Agent.objects.select_related("site", "site__client").filter(agent_id=exec_id).first()
                 if agent is None:
                     fin(obj, "error", "agent no longer exists")
                     continue
@@ -194,20 +203,21 @@ class Command(BaseCommand):
         for br in BrowseRequest.objects.exclude(op="ils").filter(status="dispatched", dispatched_at__lt=now - timedelta(minutes=15)):
             logic.finish_browse(br, "error", "the agent did not answer (runner never reported)")
         # restore: a pending restore waits up to 24 h for its agent, then errors
-        for job in RestoreJob.objects.filter(
+        ext = Q(kind="server", target_kind__in=serverrestore.EXTERNAL_KINDS)   # their own expiry: expire_server_restores
+        for job in RestoreJob.objects.exclude(ext).filter(
             status="pending", created_time__lt=now - timedelta(hours=logic.PENDING_RESTORE_GIVE_UP_HOURS)
         ):
             logic.finish_restore(
                 job, "error", f"agent offline for {logic.PENDING_RESTORE_GIVE_UP_HOURS} h; restore not started"
             )
-        for job in RestoreJob.objects.filter(status__in=["dispatched", "running"], cancel_requested=True):
-            agent = Agent.objects.filter(agent_id=job.agent_id).first()
+        for job in RestoreJob.objects.exclude(ext).filter(status__in=["dispatched", "running"], cancel_requested=True):
+            agent = Agent.objects.filter(agent_id=serverrestore.exec_agent_id(job)).first()
             if agent is None or agent.status != AGENT_STATUS_ONLINE:
                 logic.finish_restore(job, "cancelled", "cancelled by an operator; the agent is offline")
-        for job in RestoreJob.objects.filter(status="dispatched", dispatched_at__lt=now - NOT_STARTED):
+        for job in RestoreJob.objects.exclude(ext).filter(status="dispatched", dispatched_at__lt=now - NOT_STARTED):
             logic.finish_restore(job, "error", "runner never started (agent did not run the script, or cannot reach the API)")
         limit = timedelta(minutes=logic.RESTORE_TIMEOUT_MINUTES + logic.LOCK_WAIT_MINUTES) + NO_REPORT_GRACE
-        for job in RestoreJob.objects.filter(status="running"):
+        for job in RestoreJob.objects.exclude(ext).filter(status="running"):
             if job.started_at and now - job.started_at > limit:
                 logic.finish_restore(job, "error", "no result reported before the restore timeout")
 
@@ -226,6 +236,44 @@ class Command(BaseCommand):
             limit = timedelta(minutes=minutes) + NO_REPORT_GRACE
             if run.started_at and now - run.started_at > limit:
                 logic.finish(run, "error", "no result reported before the job timeout")
+
+    # 3a' ----------------------------------------------------------------
+    def server_restore_tick(self, now):
+        """Whole-server restores. The 6 h cap applies to every kind. AWS restores and destroys run as worker threads of
+        THIS process (never celery); a worker that died with the scheduler is replaced by a cleanup of its tagged resources."""
+        if self.dry:
+            return
+        cap = timedelta(hours=serverrestore.HARD_CAP_HOURS)
+        for t in RestoreTarget.objects.select_related("restore", "validation_run").filter(status__in=RestoreTarget.ACTIVE, created_time__lt=now - cap):
+            job = t.restore
+            if t.kind in ("agent-original", "agent-other"):
+                logic.finish_restore(job, "error", f"hard cap of {serverrestore.HARD_CAP_HOURS} h reached")
+            elif t.kind == "proxmox" and t.validation_run is not None and t.validation_run.status not in validation.FINISHED:
+                run = t.validation_run
+                if run.status == "pending":
+                    validation.finish(run, "error", f"hard cap of {serverrestore.HARD_CAP_HOURS} h reached before it started")
+                elif not run.cancel_requested:
+                    run.cancel_requested = True
+                    run.message = f"hard cap of {serverrestore.HARD_CAP_HOURS} h reached; stopping and cleaning up"
+                    run.save(update_fields=["cancel_requested", "message"])
+            elif t.kind == "aws" and t.id not in serverrestore.LIVE_AWS:
+                serverrestore.set_target(t, "error", f"hard cap of {serverrestore.HARD_CAP_HOURS} h reached")
+        if not validation.DIRECT_WORKERS:
+            return
+        for t in RestoreTarget.objects.select_related("restore", "cloud_account").filter(kind="aws"):
+            if t.id in serverrestore.LIVE_AWS:
+                continue
+            if t.status == "pending":
+                if serverrestore.start_aws_worker(t.id, "restore"):
+                    self.log(f"AWS restore {t.restore_id}: worker started")
+            elif t.status == "destroying":
+                if serverrestore.start_aws_worker(t.id, "destroy"):
+                    self.log(f"AWS restore {t.restore_id}: destroy worker started")
+            elif t.status == "running":
+                # its worker thread is gone (the scheduler restarted): remove what it had created, tagged rmm-restore=<id>
+                serverrestore.set_target(t, "error", "the scheduler restarted during this restore; its AWS resources are being destroyed")
+                t.status = "destroying"
+                t.save(update_fields=["status"])
 
     # 3a -----------------------------------------------------------------
     def image_tick(self, now):
@@ -342,17 +390,18 @@ class Command(BaseCommand):
                     )
         for run in ValidationRun.objects.filter(status__in=validation.RUNNING, cancel_requested=True).exclude(
             pve_agent_id__in=direct_ids
-        ):
+        ).exclude(pve_agent_id__startswith="aws:"):
             agent = Agent.objects.filter(agent_id=run.pve_agent_id).first()
             if agent is None or agent.status != AGENT_STATUS_ONLINE:
                 validation.finish(run, "cancelled", "cancelled by an operator; the Proxmox host is offline")
         for run in ValidationRun.objects.filter(
             status="dispatched", dispatched_at__lt=now - timedelta(minutes=validation.NOT_STARTED_MINUTES)
-        ).exclude(pve_agent_id__in=direct_ids):
+        ).exclude(pve_agent_id__in=direct_ids).exclude(pve_agent_id__startswith="aws:"):
             validation.finish(run, "error", "runner never started (agent did not run the script, or cannot reach the API)")
-        for run in ValidationRun.objects.filter(status="running").exclude(pve_agent_id__in=direct_ids):
-            if run.started_at and now - run.started_at > timedelta(minutes=validation.RUN_MAX_MINUTES):
+        for run in ValidationRun.objects.filter(status="running").exclude(pve_agent_id__in=direct_ids).exclude(pve_agent_id__startswith="aws:"):
+            cap = validation.run_cap_minutes(run)
+            if run.started_at and now - run.started_at > timedelta(minutes=cap):
                 validation.finish(
                     run, "error",
-                    f"no result within {validation.RUN_MAX_MINUTES} min; the VM, if any, is removed by the next sweep",
+                    f"no result within {cap} min; the VM, if any, is removed by the next sweep",
                 )

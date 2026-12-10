@@ -2,6 +2,7 @@ import base64
 import json
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 
 from django.db import transaction
 from django.db.models import Q
@@ -17,7 +18,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import ai_validation, imagebrowse, livelog, logic, notify, report, validation
+from . import ai_validation, imagebrowse, livelog, logic, notify, report, serverrestore, validation
 from .models import (
     AiValidationTemplate,
     BackupNotify,
@@ -26,22 +27,25 @@ from .models import (
     BackupRepoKey,
     BackupRun,
     BrowseRequest,
+    CloudAccount,
     ImageSession,
     IsolationRule,
     RestoreJob,
+    RestoreTarget,
     StorageBackend,
     ValidationHost,
     ValidationRun,
     ValidationSchedule,
     ValidationTemplate,
 )
-from .permissions import BackupBrowsePerms, BackupPerms, ValidationHostPerms
+from .permissions import BackupBrowsePerms, BackupPerms, SuperuserOnly, ValidationHostPerms
 from .serializers import (
     AiValidationTemplateSerializer,
     BackupNotifySerializer,
     BackupPolicyHostOverrideSerializer,
     BackupPolicySerializer,
     BackupRunSerializer,
+    CloudAccountSerializer,
     RestoreJobSerializer,
     StorageBackendSerializer,
     IsolationRuleSerializer,
@@ -636,7 +640,8 @@ class AgentJob(APIView):
         run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
-        agent = Agent.objects.select_related("site", "site__client").filter(agent_id=run.agent_id).first()
+        exec_id = serverrestore.exec_agent_id(run) if isinstance(run, RestoreJob) else run.agent_id
+        agent = Agent.objects.select_related("site", "site__client").filter(agent_id=exec_id).first()
         if not isinstance(run, BackupRun):
             doc = logic.read_document(run, agent) if agent else None
             if doc is None:
@@ -790,6 +795,8 @@ class AgentReport(APIView):
             job.started_at = timezone.now()
             job.message = str(d.get("message", "running"))[:2000]
             job.save(update_fields=["status", "started_at", "message"])
+            if job.kind == "server":
+                RestoreTarget.objects.filter(restore=job, status="pending").update(status="running", started_at=timezone.now())
             return Response("ok")
         if phase != "done":
             return Response({"detail": "phase must be start or done"}, status=400)
@@ -1410,6 +1417,10 @@ def _scoped_restores(request):
         qs = qs.filter(status__in=["dispatched", "running"])
     elif status:
         qs = qs.filter(status=status)
+    if request.query_params.get("kind") in ("files", "image", "imagefiles", "server"):
+        qs = qs.filter(kind=request.query_params["kind"])
+    if request.query_params.get("target_kind") in ("agent-original", "agent-other", "proxmox", "aws"):
+        qs = qs.filter(target_kind=request.query_params["target_kind"])
     return qs
 
 
@@ -1456,6 +1467,78 @@ class GetAddRestores(APIView):
         imagebrowse.touch(session)
         return Response(RestoreJobSerializer(job).data, status=201)
 
+    def _post_server(self, request, backend, agent):
+        """kind 'server': {backend, agent_id, snapshot_id, kind: 'server', confirm, target: {kind, ...}}."""
+        d = request.data
+        t = d.get("target")
+        if not isinstance(t, dict):
+            raise ValidationError({"target": "is required"})
+        os_ = logic.agent_os(agent)
+        if logic.existing_repo_key(backend, agent.agent_id) is None:
+            return Response({"detail": "This host has no repository on this location."}, status=404)
+        sid = d.get("snapshot_id")
+        if not isinstance(sid, str) or not logic.HEX64.match(sid):
+            raise ValidationError({"snapshot_id": "must be the full 64-character snapshot id"})
+        run = BackupRun.objects.filter(agent_id=agent.agent_id, backend=backend, snapshot_id=sid, status__in=["ok", "warn"]).order_by("-id").first()
+        source = SimpleNamespace(agent_id=agent.agent_id, hostname=agent.hostname, os=os_, client_id=agent.site.client_id)
+        target_agent = host = rule = account = None
+        taken = set()
+
+        def pk(name):
+            v = t.get(name)
+            if v in (None, ""):
+                return None
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                raise ValidationError({"target": {name: "must be an id"}})
+
+        if t.get("kind") == "agent-other":
+            aid = t.get("agent_id")
+            ta = Agent.objects.select_related("site", "site__client").filter(agent_id=aid).first() if isinstance(aid, str) else None
+            if ta is not None:
+                if not _scoped_agents(request).filter(agent_id=aid).exists() or not _has_perm_on_agent(request.user, ta.agent_id):
+                    return Response({"detail": "No access to the target agent."}, status=403)
+                if not logic.dispatch_allowed(ta.agent_id):
+                    return Response({"detail": "The target agent is not on this server's backup allowlist."}, status=400)
+                if backend.provider == "nfs" and logic.agent_os(ta) == "windows":
+                    return Response({"detail": "NFS locations are Linux-only."}, status=400)
+                target_agent = SimpleNamespace(agent_id=ta.agent_id, hostname=ta.hostname, os=logic.agent_os(ta), client_id=ta.site.client_id)
+        elif t.get("kind") == "proxmox":
+            if pk("validation_host"):
+                host = ValidationHost.objects.filter(pk=pk("validation_host")).first()
+            if pk("isolation_rule"):
+                rule = _scoped_isolation_rules(request).filter(pk=pk("isolation_rule")).first()
+            if host is not None:
+                taken = set(RestoreTarget.objects.filter(validation_host=host, kind="proxmox").exclude(
+                    status__in=["destroyed", "error", "cancelled"]).values_list("vmid", flat=True))
+        elif t.get("kind") == "aws":
+            if pk("cloud_account"):
+                account = CloudAccount.objects.filter(pk=pk("cloud_account")).first()
+        try:
+            clean = serverrestore.validate_target(
+                t, source=source, run=run, backend=backend, is_superuser=_is_superuser(request.user), confirm=d.get("confirm"),
+                target_agent=target_agent, host=host, rule=rule, account=account, taken_vmids=taken,
+            )
+        except logic.RestoreValidationError as e:
+            return Response({"detail": str(e)}, status=400)
+        if backend.provider == "nfs" and os_ == "windows" and clean["kind"] in ("agent-original",):
+            return Response({"detail": "NFS locations are Linux-only."}, status=400)
+        if clean["kind"] in ("agent-original", "agent-other"):
+            exec_id = clean.get("target_agent_id") or agent.agent_id
+            if not logic.dispatch_allowed(exec_id):
+                return Response({"detail": "The agent is not on this server's backup allowlist."}, status=400)
+        job = serverrestore.create_server_restore(
+            backend=backend, source_agent=agent, snapshot_id=sid, snapshot_time=logic.cached_snapshot_time(backend.id, agent.agent_id, sid),
+            clean=clean, user=request.user.username,
+        )
+        if clean["kind"] in ("agent-original", "agent-other"):
+            ex = Agent.objects.select_related("site", "site__client").filter(agent_id=serverrestore.exec_agent_id(job)).first()
+            if ex is not None:
+                logic.dispatch_read(job, ex)   # offline: the scheduler sends it when the agent is back
+            job.refresh_from_db()
+        return Response(RestoreJobSerializer(job).data, status=201)
+
     def post(self, request):
         d = request.data
         try:
@@ -1473,6 +1556,8 @@ class GetAddRestores(APIView):
             return Response({"detail": "This location belongs to another client."}, status=400)
         if d.get("kind") == "imagefiles":
             return self._post_imagefiles(request, backend, agent)
+        if d.get("kind") == "server":
+            return self._post_server(request, backend, agent)
         if logic.existing_repo_key(backend, agent.agent_id) is None:
             return Response({"detail": "This host has no repository on this location."}, status=404)
         snapshot_id = d.get("snapshot_id")
@@ -1540,6 +1625,21 @@ class CancelRestore(APIView):
         job = get_object_or_404(_scoped_restores(request), pk=pk)
         if job.status in ("ok", "warn", "error", "cancelled"):
             return Response({"detail": f"This restore is already {job.status}."}, status=409)
+        t = RestoreTarget.objects.filter(restore=job, kind__in=serverrestore.EXTERNAL_KINDS).first()
+        if t is not None:   # proxmox / aws: the run (or the AWS worker, which watches it) does the stopping and the cleanup
+            run = t.validation_run
+            if run is None or t.status == "pending" and (t.kind == "aws" or run.status == "pending"):
+                if run is not None and run.status == "pending":
+                    validation.finish(run, "cancelled", "cancelled by an operator before it started")
+                serverrestore.set_target(t, "cancelled", "cancelled by an operator before it started")
+                code = 200
+            else:
+                run.cancel_requested = True
+                run.message = "stop requested; the VM / AWS resources of this restore are removed"
+                run.save(update_fields=["cancel_requested", "message"])
+                code = 202
+            job.refresh_from_db()
+            return Response(RestoreJobSerializer(job).data, status=code)
         if job.status in ("pending", "extracting"):
             logic.finish_restore(job, "cancelled", "cancelled by an operator before it started")
             code = 200
@@ -1550,6 +1650,75 @@ class CancelRestore(APIView):
             code = 202
         job.refresh_from_db()
         return Response(RestoreJobSerializer(job).data, status=code)
+
+
+class DestroyRestore(APIView):
+    """POST restores/<id>/destroy/ {confirm} — destroy a KEPT Proxmox VM or the tagged AWS resources of a whole-server
+    restore. Superuser only; confirm must equal the host name of the restored server."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        job = get_object_or_404(_scoped_restores(request), pk=pk)
+        if not _is_superuser(request.user):
+            return Response({"detail": "Only a superuser can destroy a restored machine."}, status=403)
+        t = get_object_or_404(RestoreTarget, restore=job)
+        if request.data.get("confirm") != job.host:
+            return Response({"detail": f"Type the host name ({job.host}) to confirm."}, status=400)
+        ok, why = serverrestore.can_destroy(t)
+        if not ok:
+            return Response({"detail": why}, status=409)
+        serverrestore.start_destroy(t, request.user.username)
+        job.refresh_from_db()
+        return Response(RestoreJobSerializer(job).data, status=202)
+
+
+class AgentRestoreRunner(APIView):
+    """GET agent/restore/runner/ — the AWS helper's script, to the holder of an AWS restore run's token (EC2 user-data
+    carries only the API URL and that token). The script has no secret in it."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        run = _validation_run_for_token(request)
+        if run is None or run.mode != "restore" or not run.pve_agent_id.startswith("aws:"):
+            return Response({"detail": "invalid or expired token"}, status=403)
+        return HttpResponse(logic.runner_text(logic.RUNNERS["aws-helper"][2]), content_type="text/plain")
+
+
+# --------------------------------------------------------------------------- cloud accounts (superuser only)
+
+class GetAddCloudAccounts(APIView):
+    permission_classes = [IsAuthenticated, SuperuserOnly]
+
+    def get(self, request):
+        # keys are never returned: has_keys only
+        return Response(CloudAccountSerializer(CloudAccount.objects.all(), many=True).data)
+
+    def post(self, request):
+        s = CloudAccountSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        return Response(CloudAccountSerializer(s.save()).data, status=201)
+
+
+class GetUpdateDeleteCloudAccount(APIView):
+    permission_classes = [IsAuthenticated, SuperuserOnly]
+
+    def get(self, request, pk):
+        return Response(CloudAccountSerializer(get_object_or_404(CloudAccount, pk=pk)).data)
+
+    def patch(self, request, pk):
+        s = CloudAccountSerializer(get_object_or_404(CloudAccount, pk=pk), data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        return Response(CloudAccountSerializer(s.save()).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(CloudAccount, pk=pk)
+        if RestoreTarget.objects.filter(cloud_account=obj, status__in=["pending", "running", "destroying", "ok"], kind="aws").exists():
+            return Response({"detail": "Restored AWS machines still use this account; destroy them first."}, status=409)
+        obj.delete()
+        return Response("ok")
 
 
 # --------------------------------------------------------------------------- restore validation (Proxmox VMs)
@@ -1599,8 +1768,10 @@ def _scoped_validation_runs(request):
         qs = qs.filter(status__in=["dispatched", "running"])
     elif status:
         qs = qs.filter(status=status)
-    if request.query_params.get("mode") in ("validate", "sweep", "provision"):
+    if request.query_params.get("mode") in ("validate", "sweep", "provision", "restore"):
         qs = qs.filter(mode=request.query_params["mode"])
+    else:
+        qs = qs.exclude(mode="restore")   # whole-server restores are shown on the Restores tab
     return qs
 
 
@@ -2132,6 +2303,9 @@ class AgentValidateReport(APIView):
         run.save(update_fields=["log", "log_bytes", "evidence"])
         reported = d.get("status")
         message = validation.scrub(str(d.get("message", "")), run)
+        if run.mode == "restore":
+            serverrestore.conclude(run, reported, message)
+            return Response("ok")
         if reported == "cancelled" and run.cancel_requested:
             validation.finish(run, "cancelled", message or "cancelled by an operator")
             return Response("ok")

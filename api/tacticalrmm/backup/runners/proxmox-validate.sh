@@ -7,7 +7,7 @@
 # memory, are never written to the log, and are never given to the guest VM: restic runs HERE.
 #
 #   RMM_BACKUP_API    base URL of the RMM API         RMM_BACKUP_TOKEN  one-run token (64 hex)
-#   RMM_BACKUP_MODE   validate | sweep | provision
+#   RMM_BACKUP_MODE   validate | sweep | provision | restore
 #
 # validate: clone the template into an isolated VM, prove its firewall (self-test, BEFORE any data),
 #           restore the selected paths from the repository into a fresh zvol, attach it, boot, check
@@ -15,17 +15,20 @@
 # provision: build and prove the isolation network on this host (bridge rmmiso0 + nftables table
 #           inet rmm_iso) without creating a VM, so an admin can set it up without waiting for a backup.
 #           validate does the same automatically (ensure_isolation) before it creates a VM.
+# restore:  WHOLE-SERVER restore into a new, empty VM (rmmr-*, its own vmid range, tag rmm-restore=<id>) that is KEPT
+#           when it succeeded and the job says keep; destroyed on any failure. See runners/restore-engine.sh (included below).
 # sweep:    destroy orphaned rmmv-* VMs (name prefix + vmid range + description tag + age must all
 #           match), their leftover zvols and firewall files, and stale mounts.
 #
 # The runner reports OBSERVATIONS (check id, status, expected, observed). The verdict (pass/fail)
 # is decided by the server from the list of checks alone.
 
-# hard cap: the whole runner (lock wait included) is killed after 120 min; the EXIT trap still cleans up
+# hard cap: the whole runner (lock wait included) is killed after 120 min (6 h for a whole-server restore); the EXIT trap still cleans up
 if [ -z "${RMMV_CAPPED:-}" ]; then
   [ -r "$0" ] || { echo "cannot re-execute $0 under the time cap"; exit 2; }
   export RMMV_CAPPED=1
-  exec timeout --signal=TERM --kill-after=300 7200 bash "$0" "$@"
+  CAP=7200; [ "${RMM_BACKUP_MODE:-}" = restore ] && CAP=21600   # a whole-server restore: 6 h hard cap
+  exec timeout --signal=TERM --kill-after=300 "$CAP" bash "$0" "$@"
 fi
 
 set -u -o pipefail
@@ -42,7 +45,7 @@ if [ "$DIRECT" = 1 ]; then
   exec 8<&0 0</dev/null   # keep stdin for the cancel watcher only; commands must not read it
 fi
 MODE="${RMM_BACKUP_MODE:-validate}"
-case "$MODE" in validate|sweep|provision) ;; *) echo "RMM_BACKUP_MODE must be validate, sweep or provision"; exit 2 ;; esac
+case "$MODE" in validate|sweep|provision|restore) ;; *) echo "RMM_BACKUP_MODE must be validate, sweep, provision or restore"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "must run as root on the Proxmox host"; exit 2; }
 umask 077
 
@@ -133,6 +136,24 @@ safe_destroy() { # vmid expected_run_id|"" -> 0 gone / destroyed, 1 refused or f
   return 0
 }
 
+# destroy a RESTORE VM: only an rmmr- name, inside the restore range, carrying this job's rmm-restore=<id> tag.
+# (the validation sweep and safe_destroy above never touch these: other prefix, other range, other tag)
+in_restore_range() { [[ ${J_RESTORE_VMID_MIN:-} =~ ^[0-9]+$ && ${J_RESTORE_VMID_MAX:-} =~ ^[0-9]+$ && $1 =~ ^[0-9]+$ ]] && [ "$1" -ge "$J_RESTORE_VMID_MIN" ] && [ "$1" -le "$J_RESTORE_VMID_MAX" ]; }
+safe_destroy_restore() { # vmid -> 0 gone / destroyed, 1 refused or failed
+  local v=$1 cfg name desc
+  [[ $v =~ ^[0-9]+$ ]] || return 1
+  in_restore_range "$v" || { log "refusing to destroy $v: outside the restore range ${J_RESTORE_VMID_MIN:-?}-${J_RESTORE_VMID_MAX:-?}"; return 1; }
+  if ! cfg=$(qm config "$v" 2>/dev/null); then return 0; fi
+  name=$(printf '%s\n' "$cfg" | sed -n 's/^name: //p')
+  desc=$(printf '%s\n' "$cfg" | sed -n 's/^description: //p' | sed 's/%3D/=/g;s/%3B/;/g;s/%20/ /g')
+  [[ $name == rmmr-* ]] || { log "refusing to destroy $v: name '$name' lacks the rmmr- prefix"; return 1; }
+  [[ $desc == "rmm-restore=${J_RESTORE_ID:-x}" || $desc == "rmm-restore=${J_RESTORE_ID:-x};"* ]] || { log "refusing to destroy $v: description tag is not rmm-restore=${J_RESTORE_ID:-?}"; return 1; }
+  qm stop "$v" --timeout 30 >>"$LOG" 2>&1 || true
+  qm destroy "$v" --purge --destroy-unreferenced-disks 1 >>"$LOG" 2>&1 || { log "qm destroy $v failed"; return 1; }
+  rm -f "/etc/pve/firewall/$v.fw" 2>/dev/null || true
+  return 0
+}
+
 vm_gone() { # vmid
   [ ! -e "/etc/pve/qemu-server/$1.conf" ] || return 1
   [ ! -e "/etc/pve/nodes/$J_NODE/qemu-server/$1.conf" ] || return 1
@@ -156,6 +177,25 @@ final_cleanup() {
   [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
   unmount_data
   if [ -n "${NFS_MNT:-}" ] && mountpoint -q "$NFS_MNT" 2>/dev/null; then umount "$NFS_MNT" >>"$LOG" 2>&1 || umount -l "$NFS_MNT" >>"$LOG" 2>&1; rmdir "$NFS_MNT" 2>/dev/null; fi
+  if [ "$MODE" = restore ]; then
+    command -v rs_release >/dev/null && rs_release
+    if [ -n "$VMID" ]; then
+      if [ "$RESULT_STATUS" = ok ] && [ "${J_KEEP:-1}" = 1 ]; then
+        log "restore succeeded: VM $VMID is KEPT (stopped, onboot 0)"
+        ev_add "kept=1"
+      else
+        local ok=1 i
+        safe_destroy_restore "$VMID" || ok=0
+        for i in 1 2 3 4 5; do vm_gone "$VMID" && break; sleep 2; done
+        if [ "$ok" = 1 ] && vm_gone "$VMID"; then
+          chk cleanup pass "a failed or non-kept restore leaves nothing behind" "vm $VMID, its disks and its firewall file are gone"
+        else
+          chk cleanup fail "a failed or non-kept restore leaves nothing behind" "vm $VMID is still present or could not be destroyed (tag rmm-restore=${J_RESTORE_ID:-?}); destroy it from the restore page"
+        fi
+        [ -n "${RS_SCRATCH:-}" ] && rm -rf "$RS_SCRATCH"
+      fi
+    fi
+  fi
   if [ "$MODE" = validate ]; then
     if [ -n "$VMID" ]; then
       local ok=1 i
@@ -586,8 +626,10 @@ sweep_orphans() {
   while read -r v _; do
     [[ $v =~ ^[0-9]+$ ]] || continue
     in_range "$v" || continue
+    in_restore_range "$v" && continue   # kept restore VMs live in their own range; never swept (also if an admin overlaps the ranges)
     cfg=$(qm config "$v" 2>/dev/null) || continue
     name=$(printf '%s\n' "$cfg" | sed -n 's/^name: //p')
+    [[ $name == rmmr-* ]] && continue   # a restore VM is never an orphan of a validation run
     [[ $name == rmmv-* ]] || continue
     desc=$(printf '%s\n' "$cfg" | sed -n 's/^description: //p' | sed 's/%3D/=/g;s/%3B/;/g;s/%20/ /g')
     t=$(epoch_of_tag "$desc")
@@ -602,6 +644,7 @@ sweep_orphans() {
     [[ $vol =~ :vm-([0-9]+)-disk- ]] || continue
     id=${BASH_REMATCH[1]}
     in_range "$id" || continue
+    in_restore_range "$id" && continue
     [ -e "/etc/pve/qemu-server/$id.conf" ] && continue
     log "sweep: freeing orphan volume $vol"
     pvesm free "$vol" >>"$LOG" 2>&1 && n_vol=$((n_vol+1))
@@ -611,6 +654,7 @@ sweep_orphans() {
     [ -e "$f" ] || continue
     id=$(basename "$f" .fw)
     in_range "$id" || continue
+    in_restore_range "$id" && continue
     [ -e "/etc/pve/qemu-server/$id.conf" ] && continue
     rm -f "$f" && n_fw=$((n_fw+1))
   done
@@ -637,23 +681,38 @@ if [ "$MODE" = provision ]; then
   RESULT_STATUS=ok; RESULT_MSG="isolation network ready: ${ISO_SUBNET:-no host network needed}"; exit 0
 fi
 
+# destroy a KEPT restore VM (the Destroy button): same guards as the failure path of a restore
+if [ "$MODE" = restore ] && [ "${J_ACTION:-}" = destroy ]; then
+  need_go
+  [[ ${J_VMID:-} =~ ^[0-9]+$ ]] || die "the job names no VM to destroy"
+  [[ ${J_RESTORE_ID:-} =~ ^[0-9]+$ ]] || die "the job has no restore id"
+  if safe_destroy_restore "$J_VMID" && { for i in 1 2 3 4 5; do vm_gone "$J_VMID" && break; sleep 2; done; vm_gone "$J_VMID"; }; then
+    chk cleanup pass "the kept restore VM is destroyed" "vm $J_VMID, its disks and its firewall file are gone"
+    RESULT_STATUS=ok; RESULT_MSG="VM $J_VMID destroyed"; exit 0
+  fi
+  chk cleanup fail "the kept restore VM is destroyed" "vm $J_VMID could not be destroyed (refused or failed; see the log)"
+  die "destroy failed"
+fi
+
 sweep_orphans
 if [ "$MODE" = sweep ]; then RESULT_STATUS=ok; RESULT_MSG="sweep finished: $EVID"; exit 0; fi
 
-# ================================================================= validate
+# ================================================================= validate / restore (shared: tools, restic, repository)
 need_go
-[[ ${J_SNAPSHOT_ID:-} =~ ^[0-9a-f]{64}$ ]] || die "the job document has no full snapshot id"
-[ -n "${J_PATHS:-}" ] || die "the job document has no paths"
-[[ ${J_TEMPLATE_VMID:-} =~ ^[0-9]+$ ]] || die "bad template id"
-J_OS=${J_OS:-linux}; case "$J_OS" in linux|windows) ;; *) die "bad os" ;; esac
-mapfile -t PATHS <<< "$J_PATHS"
-for p in "${PATHS[@]}"; do [[ $p == /* && $p != *$'\n'* && $p != */../* && $p != */.. ]] || die "bad path in the job"; done
-SAMPLE_N=${J_SAMPLE_FILES:-20}; SAMPLE_MB=${J_SAMPLE_MAX_MB:-200}
-[[ $SAMPLE_N =~ ^[0-9]+$ && $SAMPLE_MB =~ ^[0-9]+$ ]] || die "bad sample settings"
-MAXGB=${J_MAX_RESTORE_GB:-0}; [[ $MAXGB =~ ^[0-9]+$ ]] && [ "$MAXGB" -gt 0 ] || die "bad max_restore_gb"
-FREEPCT=${J_MIN_FREE_PCT:-25}
-if [ "$J_OS" = windows ]; then FS=ntfs; command -v mkfs.ntfs >/dev/null && command -v ntfs-3g >/dev/null || die "Windows validation needs ntfs-3g and ntfsprogs on the Proxmox host"
-else FS=ext4; command -v mkfs.ext4 >/dev/null || die "mkfs.ext4 missing"; fi
+if [ "$MODE" = validate ]; then
+  [[ ${J_SNAPSHOT_ID:-} =~ ^[0-9a-f]{64}$ ]] || die "the job document has no full snapshot id"
+  [ -n "${J_PATHS:-}" ] || die "the job document has no paths"
+  [[ ${J_TEMPLATE_VMID:-} =~ ^[0-9]+$ ]] || die "bad template id"
+  J_OS=${J_OS:-linux}; case "$J_OS" in linux|windows) ;; *) die "bad os" ;; esac
+  mapfile -t PATHS <<< "$J_PATHS"
+  for p in "${PATHS[@]}"; do [[ $p == /* && $p != *$'\n'* && $p != */../* && $p != */.. ]] || die "bad path in the job"; done
+  SAMPLE_N=${J_SAMPLE_FILES:-20}; SAMPLE_MB=${J_SAMPLE_MAX_MB:-200}
+  [[ $SAMPLE_N =~ ^[0-9]+$ && $SAMPLE_MB =~ ^[0-9]+$ ]] || die "bad sample settings"
+  MAXGB=${J_MAX_RESTORE_GB:-0}; [[ $MAXGB =~ ^[0-9]+$ ]] && [ "$MAXGB" -gt 0 ] || die "bad max_restore_gb"
+  FREEPCT=${J_MIN_FREE_PCT:-25}
+  if [ "$J_OS" = windows ]; then FS=ntfs; command -v mkfs.ntfs >/dev/null && command -v ntfs-3g >/dev/null || die "Windows validation needs ntfs-3g and ntfsprogs on the Proxmox host"
+  else FS=ext4; command -v mkfs.ext4 >/dev/null || die "mkfs.ext4 missing"; fi
+fi
 
 # ---- restic (pinned + verified, same as the backup runner)
 case "$(uname -m)" in x86_64|amd64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
@@ -717,7 +776,10 @@ unset J_D_SECRET J_REPO_PASSWORD
 log "repository: ${RESTIC_REPOSITORY%%@*}"
 r() { "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} "$@"; }
 r cat config >/dev/null 2>>"$LOG" || die "cannot open the repository (read only; nothing was created)"
-r snapshots --json "$J_SNAPSHOT_ID" >/dev/null 2>>"$LOG" || die "snapshot ${J_SNAPSHOT_ID:0:8} not found in the repository"
+[ "$MODE" = restore ] || r snapshots --json "$J_SNAPSHOT_ID" >/dev/null 2>>"$LOG" || die "snapshot ${J_SNAPSHOT_ID:0:8} not found in the repository"
+
+#@include restore-engine.sh
+#@include proxmox-restore-flow.sh
 
 # ---- size and the sample, from the repository listing (no data is read yet)
 need_go

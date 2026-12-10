@@ -37,3 +37,12 @@ class ValidationHostPerms(permissions.BasePermission):
         user = r.user
         role = getattr(user, "role", None)
         return bool(user.is_superuser or (role and getattr(role, "is_superuser", False)))
+
+
+class SuperuserOnly(permissions.BasePermission):
+    """Cloud accounts hold cloud keys: every method, read included, is for a superuser."""
+
+    def has_permission(self, r, view) -> bool:
+        user = r.user
+        role = getattr(user, "role", None)
+        return bool(user.is_authenticated and (user.is_superuser or (role and getattr(role, "is_superuser", False))))
