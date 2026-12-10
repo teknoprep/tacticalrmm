@@ -108,6 +108,13 @@ class BackupPolicy(models.Model):
     TARGET_MODES = [("servers", "All servers in scope"), ("selected", "Selected agents")]
     CONSISTENCY = [("none", "none"), ("crash", "crash-consistent snapshot"), ("app", "app-consistent (DB hooks)")]
     IMAGE_MODES = [("off", "file only"), ("image", "image only"), ("both", "file and image")]
+    BACKUP_TYPES = [
+        ("files", "Files"),
+        ("image", "Image"),
+        ("both", "Files and image"),
+        ("systemstate", "System state (Windows)"),
+    ]
+    NOTIFY_MODES = [("none", "No email"), ("fail", "Failures only"), ("always", "Failures and successes")]
     OS_TARGETS = [("any", "Linux and Windows"), ("linux", "Linux only"), ("windows", "Windows only")]
 
     name = models.CharField(max_length=100)
@@ -136,7 +143,11 @@ class BackupPolicy(models.Model):
     timeout_minutes = models.PositiveIntegerField(default=360)
     # consistency / image
     consistency = models.CharField(max_length=10, choices=CONSISTENCY, default="none")
+    # image_mode is superseded by backuptype (migration 0009 copies it over); nothing reads it any more
     image_mode = models.CharField(max_length=10, choices=IMAGE_MODES, default="off")
+    backuptype = models.CharField(max_length=12, choices=BACKUP_TYPES, default="files")
+    include_systemstate = models.BooleanField(default=False)     # Windows: also a wbadmin system state (files / both)
+    all_drives = models.BooleanField(default=False)              # every local drive instead of the path list
     db_hooks = models.JSONField(default=list, blank=True)         # [{"type": "postgres", "database": "x"}, ...]
     freeze_max_seconds = models.PositiveIntegerField(default=10)
     cow_percent = models.PositiveIntegerField(default=15)
@@ -152,6 +163,9 @@ class BackupPolicy(models.Model):
     keep_daily = models.PositiveIntegerField(default=14)
     keep_weekly = models.PositiveIntegerField(default=8)
     keep_monthly = models.PositiveIntegerField(default=12)
+    # email results of this job (separate from the company-wide BackupNotify rules)
+    notify_mode = models.CharField(max_length=10, choices=NOTIFY_MODES, default="none")
+    notify_recipients = models.JSONField(default=list, blank=True)
     enabled = models.BooleanField(default=True)
     created_time = models.DateTimeField(auto_now_add=True)
     modified_time = models.DateTimeField(auto_now=True)
@@ -162,6 +176,31 @@ class BackupPolicy(models.Model):
 
     def __str__(self) -> str:
         return self.name
+
+
+class BackupPolicyHostOverride(models.Model):
+    """Per-host changes to one job. A null field inherits the job's value (see logic.effective_settings)."""
+
+    policy = models.ForeignKey(BackupPolicy, on_delete=models.CASCADE, related_name="host_overrides")
+    agent_id = models.CharField(max_length=255)
+    scheduled = models.BooleanField(null=True, blank=True)
+    backuptype = models.CharField(max_length=12, choices=BackupPolicy.BACKUP_TYPES, null=True, blank=True)
+    include_systemstate = models.BooleanField(null=True, blank=True)
+    all_drives = models.BooleanField(null=True, blank=True)
+    paths = models.JSONField(null=True, blank=True)      # drives / paths for this host (its own OS)
+    excludes = models.JSONField(null=True, blank=True)
+    consistency = models.CharField(max_length=10, choices=BackupPolicy.CONSISTENCY, null=True, blank=True)
+    db_hooks = models.JSONField(null=True, blank=True)
+    include_docker_config = models.BooleanField(null=True, blank=True)
+    notify_mode = models.CharField(max_length=10, choices=BackupPolicy.NOTIFY_MODES, null=True, blank=True)
+    modified_by = models.CharField(max_length=255, blank=True, default="")
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = [("policy", "agent_id")]
+
+    def __str__(self) -> str:
+        return f"{self.policy_id}/{self.agent_id}"
 
 
 class BackupRun(models.Model):
@@ -224,11 +263,13 @@ class BackupRun(models.Model):
     docker_seen_at = models.DateTimeField(null=True, blank=True)  # set when the runner saw Docker
     docker_projects = models.JSONField(default=list, blank=True)  # compose working dirs, max 50, no secrets
     docker_containers = models.PositiveIntegerField(default=0)
+    volumes_seen = models.JSONField(default=list, blank=True)     # [{"path","fstype","size"}] local drives the runner found
     duration_seconds = models.PositiveIntegerField(default=0)
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    notified_at = models.DateTimeField(null=True, blank=True)     # per-job result email handled (set before sending)
     created_time = models.DateTimeField(auto_now_add=True)
 
     class Meta:

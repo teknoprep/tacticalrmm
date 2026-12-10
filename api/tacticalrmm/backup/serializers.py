@@ -9,6 +9,7 @@ from tacticalrmm.permissions import _has_perm_on_client
 from .models import (
     BackupNotify,
     BackupPolicy,
+    BackupPolicyHostOverride,
     BackupRun,
     RestoreJob,
     StorageBackend,
@@ -38,6 +39,26 @@ def _str_list(value, field):
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise serializers.ValidationError({field: "Must be a list of strings."})
     return [v.strip() for v in value if v.strip()]
+
+
+EMAIL_RE = re.compile(r"^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$")
+
+
+def _clean_recipients(value) -> list:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise serializers.ValidationError({"notify_recipients": "Must be a list of email addresses."})
+    out = []
+    for v in value:
+        v = v.strip().lower()
+        if not v:
+            continue
+        if len(v) > 254 or not EMAIL_RE.match(v):
+            raise serializers.ValidationError({"notify_recipients": f"Not an email address: {v[:80]}"})
+        if v not in out:
+            out.append(v)
+    if len(out) > 20:
+        raise serializers.ValidationError({"notify_recipients": "At most 20 recipients."})
+    return out
 
 
 DB_HOOK_TYPES = ("postgres", "mariadb", "sqlite", "sqlserver")
@@ -166,8 +187,9 @@ class BackupPolicySerializer(serializers.ModelSerializer):
             "paths", "excludes", "windows_paths", "windows_excludes",
             "os_target", "target_mode", "target_agents", "exclude_agents",
             "schedule_time", "schedule_days", "timezone", "jitter_seconds", "timeout_minutes",
-            "consistency", "image_mode", "db_hooks", "freeze_max_seconds", "cow_percent",
-            "include_docker_config",
+            "consistency", "backuptype", "include_systemstate", "all_drives",
+            "db_hooks", "freeze_max_seconds", "cow_percent",
+            "include_docker_config", "notify_mode", "notify_recipients",
             "keep_daily", "keep_weekly", "keep_monthly", "enabled", "modified_time",
         ]
         read_only_fields = ["modified_time"]
@@ -216,8 +238,12 @@ class BackupPolicySerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"timezone": "Unknown time zone."})
         if "consistency" in data and data["consistency"] not in ("none", "crash", "app"):
             raise serializers.ValidationError({"consistency": "Use none, crash or app."})
-        if "image_mode" in data and data["image_mode"] not in ("off", "image", "both"):
-            raise serializers.ValidationError({"image_mode": "Use off, image or both."})
+        if "backuptype" in data and data["backuptype"] not in ("files", "image", "both", "systemstate"):
+            raise serializers.ValidationError({"backuptype": "Use files, image, both or systemstate."})
+        if "notify_mode" in data and data["notify_mode"] not in ("none", "fail", "always"):
+            raise serializers.ValidationError({"notify_mode": "Use none, fail or always."})
+        if "notify_recipients" in data:
+            data["notify_recipients"] = _clean_recipients(data["notify_recipients"])
         if "db_hooks" in data:
             data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
         if "freeze_max_seconds" in data and not 1 <= data["freeze_max_seconds"] <= 60:
@@ -225,20 +251,58 @@ class BackupPolicySerializer(serializers.ModelSerializer):
         if "cow_percent" in data and not 5 <= data["cow_percent"] <= 50:
             raise serializers.ValidationError({"cow_percent": "Between 5 and 50 percent."})
         consistency = data.get("consistency", getattr(inst, "consistency", "none"))
-        image_mode = data.get("image_mode", getattr(inst, "image_mode", "off"))
-        if image_mode in ("image", "both") and consistency not in ("crash", "app"):
+        backuptype = data.get("backuptype", getattr(inst, "backuptype", "files"))
+        systemstate = data.get("include_systemstate", getattr(inst, "include_systemstate", False))
+        all_drives = data.get("all_drives", getattr(inst, "all_drives", False))
+        if backuptype in ("image", "both") and consistency not in ("crash", "app"):
             raise serializers.ValidationError(
-                {"image_mode": "Image backups need a snapshot: set consistency to crash or app."}
+                {"backuptype": "Image backups need a snapshot: set consistency to crash or app."}
             )
         os_target = data.get("os_target", getattr(inst, "os_target", "any"))
+        if (backuptype == "systemstate" or systemstate) and os_target != "windows":
+            raise serializers.ValidationError(
+                {"backuptype": "System state is Windows-only: set the job to Windows only."}
+            )
         lp = data.get("paths", getattr(inst, "paths", []))
         wp = data.get("windows_paths", getattr(inst, "windows_paths", []))
-        if os_target in ("any", "linux") and not lp:
-            raise serializers.ValidationError({"paths": "Add at least one Linux path (or set the job to Windows only)."})
-        if os_target in ("any", "windows") and not wp:
-            raise serializers.ValidationError({"windows_paths": "Add at least one Windows path (or set the job to Linux only)."})
+        needs_paths = not all_drives and backuptype != "systemstate"
+        if needs_paths and os_target in ("any", "linux") and not lp:
+            raise serializers.ValidationError({"paths": "Add at least one Linux path (or choose all drives, or set the job to Windows only)."})
+        if needs_paths and os_target in ("any", "windows") and not wp:
+            raise serializers.ValidationError({"windows_paths": "Add at least one Windows path (or choose all drives, or set the job to Linux only)."})
+        notify_mode = data.get("notify_mode", getattr(inst, "notify_mode", "none"))
+        recipients = data.get("notify_recipients", getattr(inst, "notify_recipients", []))
+        if notify_mode != "none" and not recipients:
+            raise serializers.ValidationError({"notify_recipients": "Add at least one recipient, or set Email results to No email."})
         if backend.provider == "nfs" and os_target != "linux":
             raise serializers.ValidationError({"backend": "NFS locations are Linux-only. Set the job to Linux only, or use SMB."})
+        return data
+
+
+class BackupPolicyHostOverrideSerializer(serializers.ModelSerializer):
+    """Per-host override of a job. null = inherit. `policy` and `agent_id` come from the URL."""
+
+    class Meta:
+        model = BackupPolicyHostOverride
+        fields = [
+            "scheduled", "backuptype", "include_systemstate", "all_drives", "paths", "excludes",
+            "consistency", "db_hooks", "include_docker_config", "notify_mode",
+            "modified_by", "modified_time",
+        ]
+        read_only_fields = ["modified_by", "modified_time"]
+
+    def validate(self, data):
+        for f in ("paths", "excludes"):
+            if data.get(f) is not None:
+                data[f] = _str_list(data[f], f)
+        if data.get("db_hooks") is not None:
+            data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
+        if data.get("backuptype") is not None and data["backuptype"] not in ("files", "image", "both", "systemstate"):
+            raise serializers.ValidationError({"backuptype": "Use files, image, both or systemstate."})
+        if data.get("consistency") is not None and data["consistency"] not in ("none", "crash", "app"):
+            raise serializers.ValidationError({"consistency": "Use none, crash or app."})
+        if data.get("notify_mode") is not None and data["notify_mode"] not in ("none", "fail", "always"):
+            raise serializers.ValidationError({"notify_mode": "Use none, fail or always."})
         return data
 
 
@@ -255,7 +319,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "id", "host", "agent_id", "os", "client", "client_name", "site", "site_name",
             "policy", "policy_name", "backend", "backend_name", "status",
             "trigger", "bytes_added", "total_bytes", "files_new", "snapshots", "snapshot_id",
-            "duration_seconds", "message", "dispatch_after", "dispatched_at",
+            "duration_seconds", "message", "dispatch_after", "dispatched_at", "volumes_seen",
             "started_at", "finished_at", "created_time", "age_hours",
         ]
 

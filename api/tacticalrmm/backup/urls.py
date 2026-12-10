@@ -10,6 +10,7 @@ urlpatterns = [
     # "policies" in the API, "Jobs" in the UI
     path("policies/", views.GetAddJobs.as_view()),
     path("policies/<int:pk>/", views.GetUpdateDeleteJob.as_view()),
+    path("policies/<int:pk>/hosts/<str:agent_id>/override/", views.HostJobOverride.as_view()),
     # "storage" in the API, "Locations" in the UI
     path("storage/", views.GetAddStorage.as_view()),
     path("storage/<int:pk>/", views.GetUpdateDeleteStorage.as_view()),

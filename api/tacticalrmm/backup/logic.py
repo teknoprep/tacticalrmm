@@ -28,7 +28,15 @@ from django.conf import settings
 from django.utils import timezone
 
 from .crypto import encrypt
-from .models import BackupPolicy, BackupRepoKey, BackupRun, BrowseRequest, RestoreJob, StorageBackend
+from .models import (
+    BackupPolicy,
+    BackupPolicyHostOverride,
+    BackupRepoKey,
+    BackupRun,
+    BrowseRequest,
+    RestoreJob,
+    StorageBackend,
+)
 
 if TYPE_CHECKING:
     from agents.models import Agent
@@ -163,20 +171,127 @@ def _dest_doc(dest: StorageBackend) -> dict:
     }
 
 
+# --------------------------------------------------------------------------- effective settings
+
+class EffectiveSettingsError(ValueError):
+    """The merged job + host settings are not something a runner may be given; the message is shown to the operator."""
+
+
+# code defaults: the bottom layer of the merge
+SETTING_DEFAULTS = {
+    "scheduled": True,
+    "backuptype": "files",
+    "include_systemstate": False,
+    "all_drives": False,
+    "paths": [],
+    "excludes": [],
+    "consistency": "none",
+    "db_hooks": [],
+    "include_docker_config": False,
+    "notify_mode": "none",
+}
+OVERRIDE_FIELDS = tuple(SETTING_DEFAULTS)
+
+
+def policy_settings(job: BackupPolicy, os_: str) -> dict:
+    """The job's own values for one agent OS (paths and excludes are per OS)."""
+    win = os_ == "windows"
+    return {
+        "scheduled": True,
+        "backuptype": job.backuptype,
+        "include_systemstate": bool(job.include_systemstate),
+        "all_drives": bool(job.all_drives),
+        "paths": list(job.windows_paths if win else job.paths) or [],
+        "excludes": list(job.windows_excludes if win else job.excludes) or [],
+        "consistency": job.consistency,
+        "db_hooks": list(job.db_hooks or []),
+        "include_docker_config": bool(job.include_docker_config),
+        "notify_mode": job.notify_mode,
+    }
+
+
+def validate_effective(eff: dict, job: BackupPolicy, os_: str) -> None:
+    """Server-side rules for the merged result (the serializer applies the same ones to the job itself)."""
+    bt = eff["backuptype"]
+    if bt == "systemstate" and os_ != "windows":
+        raise EffectiveSettingsError("System state backups are Windows-only; this host is not a Windows host.")
+    if bt in ("image", "both") and eff["consistency"] not in ("crash", "app"):
+        raise EffectiveSettingsError("Image backups need a snapshot: set consistency to crash or app.")
+    if bt != "systemstate" and not eff["all_drives"] and not eff["paths"]:
+        raise EffectiveSettingsError("No paths to back up: add a path or choose all drives.")
+    if eff["notify_mode"] not in ("none", "fail", "always"):
+        raise EffectiveSettingsError("notify_mode must be none, fail or always.")
+
+
+def effective_settings(
+    job: BackupPolicy,
+    agent_id: str,
+    *,
+    os_: str | None = None,
+    override=None,
+    validate: bool = True,
+) -> dict:
+    """The settings one host runs one job with.
+
+    Merge order, lowest to highest:
+      1. code defaults (SETTING_DEFAULTS)
+      2. the job (paths / excludes taken for the agent's OS)
+      3. the host's BackupPolicyHostOverride, every field that is not null. When the override sets
+         paths, all_drives becomes False for that host (the picked drives are the list), unless the
+         override itself sets all_drives.
+      4. server-side validation of the merged result (EffectiveSettingsError)
+      5. BREAK-GLASS, applied by the runner on the agent, not here: an RMM_BACKUP_* variable in the
+         agent's own environment still wins over everything the document says.
+    """
+    if os_ is None:
+        from agents.models import Agent
+
+        plat = Agent.objects.filter(agent_id=agent_id).values_list("plat", flat=True).first()
+        os_ = plat if plat in ("linux", "windows") else ""
+    if override is None:
+        override = BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent_id).first()
+    eff = dict(SETTING_DEFAULTS)
+    eff.update(policy_settings(job, os_))
+    if override is not None:
+        for f in OVERRIDE_FIELDS:
+            v = getattr(override, f)
+            if v is not None:
+                eff[f] = v
+        if override.paths is not None and override.all_drives is None:
+            eff["all_drives"] = False
+    if os_ != "windows":
+        eff["include_systemstate"] = False   # a Windows-only feature; never an error for a mixed-OS job
+    if validate:
+        validate_effective(eff, job, os_)
+    return eff
+
+
+def unscheduled_agent_ids(job: BackupPolicy) -> set[str]:
+    """Hosts whose effective `scheduled` is False for this job (the scheduler skips them; run-now still works)."""
+    return set(
+        BackupPolicyHostOverride.objects.filter(policy=job, scheduled=False).values_list("agent_id", flat=True)
+    )
+
+
 def job_document(run: BackupRun, agent: "Agent") -> dict:
-    """Everything the runner needs. Only ever served to the holder of this run's token."""
+    """Everything the runner needs. Only ever served to the holder of this run's token.
+
+    The job-specific settings are the EFFECTIVE ones for this host (job + host override); raises
+    EffectiveSettingsError when the merged result is invalid.
+    """
     job: BackupPolicy = run.policy
     dest: StorageBackend = run.backend
     key = repo_key_for(dest, agent)
     os_ = agent_os(agent)
+    eff = effective_settings(job, agent.agent_id, os_=os_)
     weekday = timezone.now().astimezone(ZoneInfo(job.timezone or "UTC")).weekday()
     return {
         "run_id": run.id,
         "host": agent.hostname,
         "os": os_,
         "job": job.name,
-        "paths": job.windows_paths if os_ == "windows" else job.paths,
-        "excludes": job.windows_excludes if os_ == "windows" else job.excludes,
+        "paths": eff["paths"],
+        "excludes": eff["excludes"],
         "keep_daily": job.keep_daily,
         "keep_weekly": job.keep_weekly,
         "keep_monthly": job.keep_monthly,
@@ -184,13 +299,15 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "prune": weekday == 6,
         "check_subset": "1/30" if weekday == 6 else "",
         "limit_upload_kib": dest.bandwidth_kbps,
-        # consistency / image settings; the env doc turns these into RMM_BACKUP_* style keys
-        "rmm_backup_consistency": job.consistency,
-        "rmm_backup_image_mode": job.image_mode,
-        "rmm_backup_db_hooks": json.dumps(job.db_hooks or [], separators=(",", ":")),
+        # effective settings; the env doc turns these into RMM_BACKUP_* style keys (J_RMM_BACKUP_* in the shell)
+        "rmm_backup_consistency": eff["consistency"],
+        "rmm_backup_backuptype": eff["backuptype"],
+        "rmm_backup_systemstate": eff["include_systemstate"],
+        "rmm_backup_all_drives": eff["all_drives"],
+        "rmm_backup_db_hooks": json.dumps(eff["db_hooks"] or [], separators=(",", ":")),
         "rmm_backup_freeze_max": job.freeze_max_seconds,
         "rmm_backup_cow_percent": job.cow_percent,
-        "rmm_backup_include_docker": job.include_docker_config,
+        "rmm_backup_include_docker": eff["include_docker_config"],
         "dest": _dest_doc(dest),
         "repo_path": key.repo_path,
         "repo_password": key.password,

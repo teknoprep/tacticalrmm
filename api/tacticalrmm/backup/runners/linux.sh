@@ -11,7 +11,16 @@
 # Consistent backups (all optional; default = a plain live backup, exactly as before).
 # Env, set by the dispatcher (or the job document as J_CONSISTENCY, J_IMAGE_MODE, ...):
 #   RMM_BACKUP_CONSISTENCY  none|crash|app     (default none)
-#   RMM_BACKUP_IMAGE_MODE   off|image|both     (default off; image = image only)
+#   RMM_BACKUP_BACKUPTYPE   files|image|both|systemstate   (job document default: files; systemstate is
+#                           Windows-only and fails here with a clear message; image/both need consistency)
+#   RMM_BACKUP_ALL_DRIVES   1 = back up every local filesystem found with findmnt instead of the job's paths
+#                           (also when the path list is empty). Local types only (ext4 xfs btrfs vfat ntfs3 ntfs
+#                           zfs f2fs); never /dev /proc /sys /run /tmp /var/tmp, this runner's dirs or the repository.
+#   RMM_BACKUP_IMAGE_MODE   off|image|both     (legacy local override of BACKUPTYPE; the server no longer sends it)
+# The job document carries the EFFECTIVE settings for this host (job + the host's override); a variable
+# set here in the agent's own environment still wins over it (break-glass).
+# HARD RULE: raw devices and pseudo filesystems are never read. Every path is backed up with restic
+# --one-file-system and /dev /proc /sys /run /tmp /var/tmp plus the runner's work dirs are always excluded.
 #   RMM_BACKUP_DB_HOOKS     JSON list, e.g. [{"type":"postgres","database":"odoo"},
 #                           {"type":"mariadb","database":"shop"},{"type":"sqlite","path":"/srv/x.db"}]
 #                           (needs jq; sqlserver hooks belong to the Windows runner and are skipped)
@@ -33,7 +42,8 @@
 # PostgreSQL hooks run a CHECKPOINT before the freeze (no backup mode, no backup_label): the result is
 # crash-consistent ("crash"); "app" needs a MariaDB (FTWRL held over the snapshot) or sqlite (.backup) hook.
 # Result keys added to the report: consistency_achieved (none|crash|app|inconsistent),
-# snapshot_backend (lvm|unsupported|none), freeze_ms, hook_results ({"postgres:db":"ok|failed"}).
+# snapshot_backend (lvm|unsupported|none), freeze_ms, hook_results ({"postgres:db":"ok|failed"}),
+# volumes_seen ([{"path":"/","fstype":"ext4","size":bytes}] — the local filesystems found, for the host drive picker).
 set -uo pipefail
 umask 077
 
@@ -63,7 +73,7 @@ declare -A HOOK_RES=(); HOOK_ORDER=()
 FREEZE_ACTIVE=0; LOGBUF=""
 # docker state (reported on every run)
 DOCKER_DETECTED=false; DOCKER_CONTAINERS=0; DOCKER_PROJECTS=(); DOCKER_FILES=()
-DOCKER_EXPORT="$BASE/work/docker-export"
+DOCKER_EXPORT="$BASE/export"   # not under work/: work/ is excluded from every backup, this is backed up
 
 # Inside the freeze window nothing may be written to a (possibly frozen) filesystem, so log lines
 # are kept in a variable and flushed after the thaw.
@@ -152,6 +162,7 @@ report_read() { # status message — the report of a list or restore run
   rm -f "$LIST_BODY"
 }
 
+VOLUMES_JSON='[]'
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
@@ -166,6 +177,7 @@ report_done() { # status message
   body+="\"consistency_achieved\":$(json_str "$ACHIEVED"),\"snapshot_backend\":$(json_str "$SNAP_BACKEND"),"
   body+="\"freeze_ms\":$(num "$FREEZE_MS"),\"hook_results\":$(hook_results_json),"
   body+="\"docker_detected\":$DOCKER_DETECTED,\"docker_projects\":$(docker_projects_json),\"docker_containers\":$(num "$DOCKER_CONTAINERS"),"
+  body+="\"volumes_seen\":${VOLUMES_JSON:-[]},"
   body+="\"log\":$(json_str "$(tail -n 300 "$LOG")")}"
   http_post_json "$API/backup/agent/report/" "$body" || echo "could not post the result to $API"
   REPORTED=1
@@ -619,7 +631,7 @@ meta_backup() {
   cp -p /etc/fstab "$md/fstab" 2>/dev/null
   { lvs -a -o+devices,lv_uuid; echo; vgs; echo; pvs; } > "$md/lvm.txt" 2>&1
   { findmnt; echo; cat /proc/mounts; } > "$md/mounts.txt" 2>&1
-  r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image-meta "$md" > "$BASE/work/meta.json" 2>>"$LOG" \
+  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image-meta "$md" > "$BASE/work/meta.json" 2>>"$LOG" \
     || { log "metadata backup failed"; return 1; }
   log "metadata backed up"
   return 0
@@ -777,12 +789,29 @@ detect_docker() {
 # ---------------------------------------------------------------- consistency settings
 cfg() { local e="RMM_BACKUP_$1" j="J_RMM_BACKUP_$1" o="J_$1"; printf '%s' "${!e:-${!j:-${!o:-$2}}}"; }
 CONSISTENCY=$(cfg CONSISTENCY none | tr A-Z a-z)
-IMAGE_MODE=$(cfg IMAGE_MODE off | tr A-Z a-z)
+BACKUPTYPE=$(cfg BACKUPTYPE '' | tr A-Z a-z)
+ALL_DRIVES=$(cfg ALL_DRIVES 0)
+if [ -z "$BACKUPTYPE" ]; then   # only a local RMM_BACKUP_IMAGE_MODE (break-glass) or a document without BACKUPTYPE gets here
+  case "$(printf '%s' "${RMM_BACKUP_IMAGE_MODE:-off}" | tr A-Z a-z)" in
+    off) BACKUPTYPE=files ;; image) BACKUPTYPE=image ;; both) BACKUPTYPE=both ;;
+    *) fail "RMM_BACKUP_IMAGE_MODE must be off, image or both (got '$RMM_BACKUP_IMAGE_MODE')" ;;
+  esac
+elif [ -n "${RMM_BACKUP_IMAGE_MODE:-}" ] && [ -z "${RMM_BACKUP_BACKUPTYPE:-}" ]; then
+  case "$(printf '%s' "$RMM_BACKUP_IMAGE_MODE" | tr A-Z a-z)" in
+    off) BACKUPTYPE=files ;; image) BACKUPTYPE=image ;; both) BACKUPTYPE=both ;;
+    *) fail "RMM_BACKUP_IMAGE_MODE must be off, image or both (got '$RMM_BACKUP_IMAGE_MODE')" ;;
+  esac
+fi
+case $BACKUPTYPE in
+  files) IMAGE_MODE=off ;; image) IMAGE_MODE=image ;; both) IMAGE_MODE=both ;;
+  systemstate) fail "backup type 'System state' is Windows-only; this host runs Linux. Set the host's backup type to Files (Hosts > Customize)" ;;
+  *) fail "backup type must be files, image or both (got '$BACKUPTYPE')" ;;
+esac
+case $ALL_DRIVES in 1|true|yes|on) ALL_DRIVES=1 ;; *) ALL_DRIVES=0 ;; esac
 DB_HOOKS=$(cfg DB_HOOKS '')
 FREEZE_MAX=$(cfg FREEZE_MAX 10)
 COW_PERCENT=$(cfg COW_PERCENT 15)
 case $CONSISTENCY in none|crash|app) ;; *) fail "RMM_BACKUP_CONSISTENCY must be none, crash or app (got '$CONSISTENCY')" ;; esac
-case $IMAGE_MODE in off|image|both) ;; *) fail "RMM_BACKUP_IMAGE_MODE must be off, image or both (got '$IMAGE_MODE')" ;; esac
 case $FREEZE_MAX in ''|*[!0-9]*|0) fail "RMM_BACKUP_FREEZE_MAX must be a whole number of seconds (got '$FREEZE_MAX')" ;; esac
 case $COW_PERCENT in ''|*[!0-9]*|0) fail "RMM_BACKUP_COW_PERCENT must be a whole number 1-100 (got '$COW_PERCENT')" ;; esac
 [ "$COW_PERCENT" -le 100 ] || COW_PERCENT=100
@@ -1037,14 +1066,64 @@ if [ "$MODE" = restore ]; then
 fi
 
 # ---------------------------------------------------------------- backup
+# Paths that are NEVER backed up: devices, pseudo filesystems, scratch space, this runner's own dirs
+# and the repository itself. The same list filters the all-drives discovery and the job's explicit
+# paths, and goes into restic's exclude file. (hooks/ meta/ export/ under $BASE stay: they are staged to be backed up.)
+HARD_EXCL=(/dev /proc /sys /run /tmp /var/tmp "$BASE/work" "$BASE/bin" "$BASE/cache" "$BASE/mnt")
+case "${RESTIC_REPOSITORY:-}" in /*) HARD_EXCL+=("${RESTIC_REPOSITORY%/}") ;; esac
+path_excluded() { # path -> 0 when it is, or is below, a never-backed-up path
+  local p="${1%/}" e; [ -n "$p" ] || p=/
+  for e in "${HARD_EXCL[@]}"; do
+    case "$p" in "$e"|"$e"/*) return 0 ;; esac
+  done
+  return 1
+}
+VOLS=()   # "path<TAB>fstype<TAB>sizebytes"
+discover_volumes() { # local filesystems only: findmnt, then a whitelist of fs types
+  local target fstype source t size seen=$'\n'
+  command -v findmnt >/dev/null || { log "findmnt not found: cannot discover drives"; return 1; }
+  while read -r target fstype source; do
+    case $fstype in ext4|xfs|btrfs|vfat|ntfs3|ntfs|zfs|f2fs) ;; *) continue ;; esac
+    case $source in /dev/loop*|loop*) continue ;; esac            # loop / snap images
+    t=$(printf '%b' "$target")                                    # findmnt -r escapes spaces as \x20
+    case $t in /*) ;; *) continue ;; esac
+    case $t in /snap|/snap/*|/var/snap|/var/snap/*|/var/lib/snapd/snap|/var/lib/snapd/snap/*|/dev|/dev/*) continue ;; esac
+    path_excluded "$t" && continue
+    case "$seen" in *$'\n'"$t"$'\n'*) continue ;; esac
+    seen+="$t"$'\n'
+    size=$(num "$(df -B1 --output=size "$t" 2>/dev/null | tail -n 1 | tr -d ' ')")
+    VOLS+=("$t"$'\t'"$fstype"$'\t'"$size")
+  done < <(findmnt -rn -o TARGET,FSTYPE,SOURCE 2>/dev/null)
+  return 0
+}
+volumes_json() {
+  local out="[" v first=1 t f z
+  for v in ${VOLS[@]+"${VOLS[@]}"}; do
+    IFS=$'\t' read -r t f z <<< "$v"
+    [ "$first" = 1 ] || out+=","; first=0
+    out+="{\"path\":$(json_str "$t"),\"fstype\":$(json_str "$f"),\"size\":$(num "$z")}"
+  done
+  printf '%s]' "$out"
+}
+discover_volumes || true
+VOLUMES_JSON=$(volumes_json)
+[ "$MODE" = backup ] && log "volumes seen: ${#VOLS[@]} local filesystem(s)"
+
 : > "$BASE/work/paths"; : > "$BASE/work/excludes"
 missing=()
-while IFS= read -r p; do
-  [ -z "$p" ] && continue
-  if [ -e "$p" ]; then printf '%s\n' "$p" >> "$BASE/work/paths"; else missing+=("$p"); fi
-done <<< "$J_PATHS"
-printf '%s\n' "$J_EXCLUDES" | sed '/^$/d' > "$BASE/work/excludes"
-[ -s "$BASE/work/paths" ] || fail "none of the job's paths exist on this host: $(echo "$J_PATHS" | tr '\n' ' ')"
+if [ "$ALL_DRIVES" = 1 ] || ! printf '%s' "$J_PATHS" | grep -q '[^[:space:]]'; then
+  log "all drives: backing up every local filesystem found (each one separately, never crossing into another)"
+  for v in ${VOLS[@]+"${VOLS[@]}"}; do printf '%s\n' "${v%%$'\t'*}" >> "$BASE/work/paths"; done
+  [ -s "$BASE/work/paths" ] || fail "all drives: no local filesystem was found to back up (findmnt saw none of ext4/xfs/btrfs/vfat/ntfs/zfs/f2fs)"
+else
+  while IFS= read -r p; do
+    [ -z "$p" ] && continue
+    if path_excluded "$p"; then log "skipping $p: device, pseudo-filesystem, scratch and runner paths are never backed up"; continue; fi
+    if [ -e "$p" ]; then printf '%s\n' "$p" >> "$BASE/work/paths"; else missing+=("$p"); fi
+  done <<< "$J_PATHS"
+fi
+{ printf '%s\n' "${HARD_EXCL[@]}"; printf '%s\n' "$J_EXCLUDES" | sed '/^$/d'; } > "$BASE/work/excludes"
+[ -s "$BASE/work/paths" ] || fail "none of the job's paths exist on this host (or all are excluded system paths): $(echo "$J_PATHS" | tr '\n' ' ')"
 [ ${#missing[@]} -gt 0 ] && log "skipping paths that do not exist: ${missing[*]}"
 
 # ---------------------------------------------------------------- optional: Docker configs
@@ -1105,12 +1184,12 @@ if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then prepare_snapshot
 [ "$HOOKS_STAGED" = 1 ] && [ -d "$BASE/hooks" ] && printf '%s\n' "$BASE/hooks" >> "$BASE/work/paths"
 
 live_backup() {
-  r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${LIMIT[@]+"${LIMIT[@]}"} \
+  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${LIMIT[@]+"${LIMIT[@]}"} \
     --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
     > "$BASE/work/backup.json" 2>>"$LOG"
 }
 snapshot_backup() { # restic inside the namespace that shows the snapshots at the original mount points
-  local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
+  local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
     ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
   build_ns_plan
   mkdir -p "$BASE/work/tmp"

@@ -21,6 +21,7 @@ from . import logic, notify, report, validation
 from .models import (
     BackupNotify,
     BackupPolicy,
+    BackupPolicyHostOverride,
     BackupRepoKey,
     BackupRun,
     BrowseRequest,
@@ -34,6 +35,7 @@ from .models import (
 from .permissions import BackupBrowsePerms, BackupPerms, ValidationHostPerms
 from .serializers import (
     BackupNotifySerializer,
+    BackupPolicyHostOverrideSerializer,
     BackupPolicySerializer,
     BackupRunSerializer,
     RestoreJobSerializer,
@@ -310,6 +312,96 @@ class GetUpdateDeleteJob(APIView):
         return Response("ok")
 
 
+# --------------------------------------------------------------------------- per-host overrides
+
+class HostJobOverride(APIView):
+    """GET / PUT / DELETE /backup/policies/<id>/hosts/<agent_id>/override/
+
+    A null field of the override means "inherit the job's value". Every answer carries `effective`
+    (the merged values the runner would get, logic.effective_settings) and `inherited` (the job's
+    own values for this host's OS) so the UI can show where each value comes from.
+    Writes follow BackupPerms (manage permission); reads need the list permission.
+    """
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def _objs(self, request, pk, agent_id):
+        job = get_object_or_404(_scoped_jobs(request), pk=pk)
+        agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
+        if not logic.job_in_scope_for(job, agent):
+            raise Http404()
+        return job, agent
+
+    def _payload(self, job, agent, ov):
+        os_ = logic.agent_os(agent)
+        eff = logic.effective_settings(job, agent.agent_id, os_=os_, override=ov, validate=False)
+        problem = ""
+        try:
+            logic.validate_effective(eff, job, os_)
+        except logic.EffectiveSettingsError as e:
+            problem = str(e)
+        data = BackupPolicyHostOverrideSerializer(ov).data if ov else {
+            f: None for f in BackupPolicyHostOverrideSerializer.Meta.fields
+        }
+        last = (
+            BackupRun.objects.filter(agent_id=agent.agent_id, policy=job).exclude(volumes_seen=[])
+            .order_by("-created_time").only("volumes_seen").first()
+        ) or (
+            BackupRun.objects.filter(agent_id=agent.agent_id).exclude(volumes_seen=[])
+            .order_by("-created_time").only("volumes_seen").first()
+        )
+        disks = [
+            {k: d.get(k) for k in ("device", "fstype", "total", "free", "percent")}
+            for d in (agent.disks or []) if isinstance(d, dict)
+        ]
+        return {
+            **data,
+            "exists": ov is not None,
+            "job": job.id,
+            "agent_id": agent.agent_id,
+            "host": agent.hostname,
+            "os": os_,
+            "effective": eff,
+            "inherited": logic.policy_settings(job, os_),
+            "problem": problem,
+            "volumes_seen": last.volumes_seen if last else [],
+            "disks": disks,
+        }
+
+    def get(self, request, pk, agent_id):
+        job, agent = self._objs(request, pk, agent_id)
+        ov = BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).first()
+        return Response(self._payload(job, agent, ov))
+
+    def put(self, request, pk, agent_id):
+        job, agent = self._objs(request, pk, agent_id)
+        ov = BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).first()
+        s = BackupPolicyHostOverrideSerializer(ov, data=request.data, partial=True)
+        s.is_valid(raise_exception=True)
+        fields = {f: s.validated_data.get(f) for f in logic.OVERRIDE_FIELDS if f in s.validated_data}
+        # PUT replaces the whole override: a field that is not sent goes back to inherit
+        values = {f: fields.get(f) for f in logic.OVERRIDE_FIELDS}
+        probe = BackupPolicyHostOverride(policy=job, agent_id=agent.agent_id, **values)
+        eff = logic.effective_settings(job, agent.agent_id, os_=logic.agent_os(agent), override=probe, validate=False)
+        try:
+            logic.validate_effective(eff, job, logic.agent_os(agent))
+        except logic.EffectiveSettingsError as e:
+            raise ValidationError({"detail": str(e)})
+        if all(v is None for v in values.values()):
+            BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).delete()
+            return Response(self._payload(job, agent, None))
+        ov, _ = BackupPolicyHostOverride.objects.update_or_create(
+            policy=job, agent_id=agent.agent_id,
+            defaults={**values, "modified_by": request.user.username},
+        )
+        return Response(self._payload(job, agent, ov))
+
+    def delete(self, request, pk, agent_id):
+        job, agent = self._objs(request, pk, agent_id)
+        BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).delete()
+        return Response("ok")
+
+
 # --------------------------------------------------------------------------- hosts
 
 class GetBackupHosts(APIView):
@@ -552,7 +644,11 @@ class AgentJob(APIView):
             logic.finish(run, "error", "agent, job or location no longer exists")
             return Response({"detail": "gone"}, status=410)
         else:
-            doc = logic.job_document(run, agent)
+            try:
+                doc = logic.job_document(run, agent)
+            except logic.EffectiveSettingsError as e:
+                logic.finish(run, "error", f"invalid settings for this host: {e}")
+                return Response({"detail": "invalid settings for this host"}, status=410)
         # not "?format=": DRF reserves that for renderer negotiation and answers 404
         if request.query_params.get("as") == "env":
             return HttpResponse(_env_doc(doc), content_type="text/plain")
@@ -588,6 +684,25 @@ class AgentReport(APIView):
         for name, res in list(value.items())[:50]:
             if isinstance(res, str) and res in ("ok", "failed"):
                 out[str(name)[:100]] = res
+        return out
+
+    @staticmethod
+    def _volumes_seen(value) -> list:
+        """The local drives the runner found: path, filesystem, size. Whitelisted and capped."""
+        if not isinstance(value, list):
+            return []
+        out = []
+        for v in value[:64]:
+            if not isinstance(v, dict) or not isinstance(v.get("path"), str) or not v["path"]:
+                continue
+            size = v.get("size")
+            out.append(
+                {
+                    "path": v["path"][:500],
+                    "fstype": str(v.get("fstype") or "")[:20],
+                    "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0,
+                }
+            )
         return out
 
     @staticmethod
@@ -692,10 +807,11 @@ class AgentReport(APIView):
         run.docker_projects = self._docker_projects(d.get("docker_projects"))
         run.docker_containers = self._docker_containers(d.get("docker_containers"))
         run.docker_seen_at = timezone.now() if run.docker_detected else None
+        run.volumes_seen = self._volumes_seen(d.get("volumes_seen"))
         run.save(update_fields=[
             *self.INT_FIELDS, "snapshot_id", "log",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
-            "docker_detected", "docker_projects", "docker_containers", "docker_seen_at",
+            "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen",
         ])
         if status == "cancelled" and not run.cancel_requested:
             status = "error"   # only an operator's Stop can end a run as cancelled

@@ -7,7 +7,8 @@ about: every TICK seconds it
   3. gives up on runs that never started or never reported,
   3b. restore validation: dispatches due ValidationSchedules (Proxmox VMs), expires stale validation runs
       and queues a daily orphan sweep per validation host,
-  4. sends failure alerts and the scheduled digest email (backup/notify.py).
+  4. sends failure alerts and the scheduled digest email (backup/notify.py), and the per-job result
+     emails (notify.send_run_results).
 
     python manage.py backup_scheduler            # loop
     python manage.py backup_scheduler --once     # one pass (tests)
@@ -83,6 +84,10 @@ class Command(BaseCommand):
             notify.tick(now, log=self.log, dry=self.dry)
         except Exception as e:  # mail trouble must never stop backups
             self.stderr.write(f"notify failed: {e!r}")
+        try:
+            notify.send_run_results(now, log=self.log, dry=self.dry)
+        except Exception as e:
+            self.stderr.write(f"job result mail failed: {e!r}")
 
     # 1 ------------------------------------------------------------------
     def expand_due_jobs(self, now):
@@ -105,6 +110,11 @@ class Command(BaseCommand):
             if len(allowed) != len(covered):
                 self.log(f"job {job.id}: {len(covered) - len(allowed)} host(s) skipped by RMM_BACKUP_AGENT_ALLOWLIST")
             covered = allowed
+            # a host whose effective `scheduled` is False (host override) is skipped here; run-now still works
+            off = logic.unscheduled_agent_ids(job)
+            if off:
+                self.log(f"job {job.id}: {len([a for a in covered if a.agent_id in off])} host(s) skipped (not scheduled for this host)")
+                covered = [a for a in covered if a.agent_id not in off]
             self.log(f"job {job.id} '{job.name}': due, {len(covered)} host(s)")
             if self.dry:
                 for a in covered:

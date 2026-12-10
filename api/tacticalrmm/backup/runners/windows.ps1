@@ -7,11 +7,22 @@
 # Destinations: S3 (native), SMB / FTP / SFTP (through rclone, no drive mapping), local path.
 # NFS is Linux-only. Open files are read from a VSS shadow copy (restic --use-fs-snapshot).
 #
-# Optional env (set by the dispatcher; the same contract as the Linux runner):
+# Settings come from the job document the server sends (keys rmm_backup_consistency, rmm_backup_backuptype,
+# rmm_backup_systemstate, rmm_backup_all_drives, rmm_backup_db_hooks, rmm_backup_include_docker; paths and
+# excludes). The same names as RMM_BACKUP_* in the agent's own environment override the document
+# (break-glass, the same contract as the Linux runner):
 #   RMM_BACKUP_CONSISTENCY  none | crash | app   (default none = plain VSS file backup)
-#   RMM_BACKUP_IMAGE_MODE   off | image | both   (default off; image and both add wbadmin
-#                           system state + bare-metal image uploaded through restic. The file
-#                           backup always runs too.)
+#   RMM_BACKUP_BACKUPTYPE   files | systemstate | image | both   (default files)
+#                           files        the VSS file pass (the job's paths, or every drive with ALL_DRIVES)
+#                           systemstate  wbadmin system state into the staging folder, restic of that folder,
+#                                        no file pass
+#                           image, both  the file pass + wbadmin system state + bare-metal image (as before)
+#   RMM_BACKUP_SYSTEMSTATE  1 = also take the wbadmin system state after the file pass (files / both)
+#   RMM_BACKUP_ALL_DRIVES   1 = back up every local fixed volume with a drive letter (DriveType 3), not the paths
+#   RMM_BACKUP_IMAGE_MODE   off | image | both   legacy local override of BACKUPTYPE (no longer sent by the server)
+# HARD RULE: raw device or pseudo content is never backed up. Only DriveType=3 volumes with a drive letter;
+# the staging and repository volumes are left out; C:\Windows\Temp, pagefile.sys, hiberfil.sys and swapfile.sys
+# are always excluded, and so are this runner's own folders.
 #   RMM_BACKUP_DB_HOOKS     JSON list; type sqlserver entries: {type, database, optional instance}
 #   RMM_BACKUP_FREEZE_MAX, RMM_BACKUP_COW_PERCENT  Linux only, read and ignored here
 # The report adds consistency_achieved, snapshot_backend, freeze_ms and hook_results.
@@ -73,7 +84,9 @@ $script:DockerDetected = $false
 $script:DockerContainers = 0
 $script:DockerProjects = @()
 $script:DockerFiles = @()
-$script:DockerExport = Join-Path $Work 'docker-export'
+$script:DockerExport = Join-Path $Base 'export'   # not under work: work is excluded from every backup
+$script:VolumesSeen = @()
+$script:NeverDirs = @()
 # Go-template format strings, built so the script text holds no double braces (the RMM script engine reads those)
 $script:FmtNames = '{' + '.Names}'
 $script:FmtImages = '{' + '.Repository}:' + '{' + '.Tag}'
@@ -131,8 +144,9 @@ function Report-Done([string]$status, [string]$message) {
         docker_detected  = [bool]$script:DockerDetected
         docker_projects  = @($script:DockerProjects)
         docker_containers = [int]$script:DockerContainers
+        volumes_seen     = @($script:VolumesSeen)
         log              = $tail
-    } | ConvertTo-Json -Compress
+    } | ConvertTo-Json -Compress -Depth 5
     try {
         Invoke-RestMethod -Method Post -Uri "$Api/backup/agent/report/" -Headers $Headers `
             -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
@@ -204,15 +218,42 @@ function Invoke-Tool([string]$exe, [string[]]$arguments) {
 }
 
 # ---------------------------------------------------------------- consistency inputs
-$ConsMode = ([string]$env:RMM_BACKUP_CONSISTENCY).Trim().ToLower()
-if ($ConsMode -cnotin @('none', 'crash', 'app')) { $ConsMode = 'none' }
-$ImgMode = ([string]$env:RMM_BACKUP_IMAGE_MODE).Trim().ToLower()
-if ($ImgMode -cnotin @('off', 'image', 'both')) { $ImgMode = 'off' }
+# Resolved from the job document once it is fetched (Resolve-Settings, below). Defaults until then.
+$ConsMode = 'none'
+$BackupType = 'files'
+$IncludeState = $false
+$AllDrives = $false
 $SqlHooks = @()
-if ($env:RMM_BACKUP_DB_HOOKS) {
-    try {
-        $SqlHooks = @(@($env:RMM_BACKUP_DB_HOOKS | ConvertFrom-Json) | Where-Object { $_ -and $_.type -ceq 'sqlserver' })
-    } catch { $SqlHooks = @(); Log "RMM_BACKUP_DB_HOOKS is not valid JSON, ignored: $($_.Exception.Message)" }
+
+# One setting: the agent's own environment (break-glass) wins, then the job document, then the default.
+function Get-Setting([string]$name, [string]$default) {
+    $e = [Environment]::GetEnvironmentVariable('RMM_BACKUP_' + $name.ToUpper())
+    if ($e -and $e.Trim()) { return $e.Trim() }
+    $prop = $J.PSObject.Properties['rmm_backup_' + $name.ToLower()]
+    if ($prop -and $null -ne $prop.Value -and ([string]$prop.Value).Trim()) { return ([string]$prop.Value).Trim() }
+    return $default
+}
+function Test-On([string]$v) { return (([string]$v).Trim().ToLower() -cin @('1', 'true', 'yes', 'on')) }
+
+function Resolve-Settings {
+    $script:ConsMode = (Get-Setting 'consistency' 'none').ToLower()
+    if ($script:ConsMode -cnotin @('none', 'crash', 'app')) { $script:ConsMode = 'none' }
+    $legacy = ([string]$env:RMM_BACKUP_IMAGE_MODE).Trim().ToLower()
+    $map = @{ 'off' = 'files'; 'image' = 'image'; 'both' = 'both' }
+    $bt = (Get-Setting 'backuptype' '').ToLower()
+    if ($legacy -and $map.ContainsKey($legacy) -and -not ([string]$env:RMM_BACKUP_BACKUPTYPE).Trim()) { $bt = $map[$legacy] }
+    if (-not $bt) { $bt = 'files' }
+    if ($bt -cnotin @('files', 'systemstate', 'image', 'both')) { Fail "backup type must be files, systemstate, image or both (got '$bt')" }
+    $script:BackupType = $bt
+    $script:IncludeState = Test-On (Get-Setting 'systemstate' '0')
+    $script:AllDrives = Test-On (Get-Setting 'all_drives' '0')
+    $script:SqlHooks = @()
+    $hooks = Get-Setting 'db_hooks' ''
+    if ($hooks) {
+        try {
+            $script:SqlHooks = @(@($hooks | ConvertFrom-Json) | Where-Object { $_ -and $_.type -ceq 'sqlserver' })
+        } catch { $script:SqlHooks = @(); Log "RMM_BACKUP_DB_HOOKS is not valid JSON, ignored: $($_.Exception.Message)" }
+    }
 }
 
 # Run an external tool with stderr merged, under 'Continue' (PS 5.1 raises errors on native stderr).
@@ -298,9 +339,22 @@ function Remove-DockerExport {
 
 # Local fixed volumes as objects (Drive like 'E:', Free and Size in bytes).
 function Get-LocalVolumes {
-    foreach ($d in @(Get-CimInstance -ClassName Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 })) {
-        [pscustomobject]@{ Drive = [string]$d.DeviceID; Free = [int64]$d.FreeSpace; Size = [int64]$d.Size }
+    # DriveType 3 = local fixed disk; a drive letter is required (no UNC, no optical, removable or network drive)
+    foreach ($d in @(Get-CimInstance -ClassName Win32_LogicalDisk | Where-Object { $_.DriveType -eq 3 -and ([string]$_.DeviceID) -cmatch '^[A-Za-z]:$' })) {
+        [pscustomobject]@{ Drive = [string]$d.DeviceID; Free = [int64]$d.FreeSpace; Size = [int64]$d.Size; Fs = [string]$d.FileSystem }
     }
+}
+
+# True for a path that is never backed up: this runner's folders, the repository, Windows\Temp, the
+# page / hibernation / swap files. The same list goes into restic's exclude file.
+function Test-NeverPath([string]$p) {
+    $n = ([string]$p).TrimEnd('\').ToLower()
+    foreach ($e in @($script:NeverDirs)) {
+        $el = ([string]$e).TrimEnd('\').ToLower()
+        if ($el -and ($n -ceq $el -or $n.StartsWith($el + '\'))) { return $true }
+    }
+    $leaf = [IO.Path]::GetFileName($n)
+    return ($leaf -cin @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys'))
 }
 
 # Source volumes of the job paths (drive letters like 'C:').
@@ -468,6 +522,7 @@ function Send-Folder([string]$dir, [string]$kind) {
         $add = $x.data_added; if ($null -ne $x.data_added_packed) { $add = $x.data_added_packed }
         $script:Stats.bytes_added = [int64]$script:Stats.bytes_added + [int64]$add
         $script:Stats.total_bytes = [int64]$script:Stats.total_bytes + [int64]$x.total_bytes_processed
+        if ($x.snapshot_id -and -not $script:Stats.snapshot_id) { $script:Stats.snapshot_id = ([string]$x.snapshot_id).Substring(0, 8) }
     }
     return ($rc -eq 0 -or $rc -eq 3)
 }
@@ -546,6 +601,7 @@ try {
     if ($jobMode -cne $Mode) { Fail "the job document is for mode '$jobMode' but this runner was started in mode '$Mode'" }
     Start-CancelPoller
     $D = $J.dest
+    Resolve-Settings
     Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider) (mode $Mode)"
     if ($Mode -cne 'backup') { [Console]::OutputEncoding = [Text.Encoding]::UTF8 }   # file names in restic's JSON are UTF-8
     if ($Mode -ceq 'backup') { try { Find-Docker } catch { Log 'docker detection failed' } }
@@ -806,86 +862,123 @@ try {
     }
 
     # ------------------------------------------------------------ backup
-    $paths = @(); $missing = @()
-    foreach ($p in @($J.paths)) {
-        if (-not $p) { continue }
-        if (Test-Path -LiteralPath $p) { $paths += $p } else { $missing += $p }
-    }
-    if ($paths.Count -eq 0) { Fail ("none of the job's paths exist on this host: " + (@($J.paths) -join ', ')) }
-    if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
-    $srcDrives = Get-SourceDrives $paths
+    $DoFiles = ($BackupType -cne 'systemstate')
+    $DoImage = ($BackupType -cin @('image', 'both'))
+    $DoState = ($BackupType -ceq 'systemstate' -or $IncludeState -or $DoImage)
+    $sysDrive = ([string]$env:SystemDrive).ToUpper()
+    $vols = @(Get-LocalVolumes)
+    $script:VolumesSeen = @($vols | ForEach-Object { @{ path = ($_.Drive + '\'); fstype = [string]$_.Fs; size = [int64]$_.Size } })
+    Log "backup type: $BackupType, system state: $DoState, all drives: $AllDrives, volumes seen: $(@($vols).Count)"
 
-    # optional: Docker configs (never docker runtime data)
-    $incDocker = ([string]$env:RMM_BACKUP_INCLUDE_DOCKER).Trim()
-    if (-not $incDocker) { $incDocker = [string]$J.rmm_backup_include_docker }
-    if ($incDocker -in @('1', 'True', 'true')) {
-        if ($script:DockerDetected) {
-            Log 'including Docker configs in this backup'
-            try {
-                Export-Docker
-                foreach ($dp in (@('C:\docker', (Join-Path $env:ProgramData 'Docker\config')) + @($script:DockerProjects))) {
-                    if ($dp -and (Test-Path -LiteralPath $dp) -and ($paths -notcontains $dp)) { $paths += $dp }
-                }
-                $paths += $script:DockerExport
-            } catch { Log 'docker export failed; Docker configs skipped'; Remove-DockerExport }
-        } else { Log 'Docker configs requested but Docker was not detected on this host; skipped' }
+    # never backed up: this runner's folders, Windows\Temp, the repository (when it is a local folder)
+    $script:NeverDirs = @($Work, $Bin, (Join-Path $Base 'cache'), (Join-Path ([string]$env:SystemRoot) 'Temp'))
+    $excludeDrives = @()
+    if ($D.provider -ceq 'local' -and ([string]$env:RESTIC_REPOSITORY) -cmatch '^[A-Za-z]:') {
+        $script:NeverDirs += [string]$env:RESTIC_REPOSITORY
+        $excludeDrives += ([string]$env:RESTIC_REPOSITORY).Substring(0, 2).ToUpper()
     }
-
-    # consistency: the file snapshot is always a VSS shadow copy (crash consistent at least)
-    Log "consistency mode: $ConsMode, image mode: $ImgMode"
-    if ($ConsMode -cne 'none') {
-        $script:Consistency = 'crash'
-        if (Test-VssWriters) {
-            # still back up: the shadow copy is taken anyway, but the result is flagged
-            $script:Consistency = 'inconsistent'
-            Log 'a VSS writer is in a failed state: this backup is marked inconsistent'
+    $paths = @(); $missing = @(); $srcDrives = @()
+    $status = 'ok'; $msg = ''
+    if ($DoFiles) {
+        if ($AllDrives -or @($J.paths | Where-Object { $_ }).Count -eq 0) {
+            # one volume at a time, never the staging or repository volume
+            $needStage = ($DoState -or ($ConsMode -ceq 'app' -and @($SqlHooks).Count -gt 0))
+            if ($needStage) {
+                $stg = Find-Staging 0 (@($sysDrive) + $excludeDrives) $true
+                if ($stg) { $excludeDrives += $stg.Drive.ToUpper(); Log "all drives: $($stg.Drive) is kept for staging (system state / SQL dumps) and is not backed up as a source" }
+            }
+            foreach ($v in $vols) {
+                if ($excludeDrives -contains $v.Drive.ToUpper()) { Log "all drives: skipping $($v.Drive) (staging or repository volume)"; continue }
+                $paths += ($v.Drive + '\')
+            }
+            Log ('all drives: ' + ($paths -join ', '))
+            if ($paths.Count -eq 0) { Fail 'all drives: no local fixed volume with a drive letter is left to back up' }
+        } else {
+            foreach ($p in @($J.paths)) {
+                if (-not $p) { continue }
+                if (Test-NeverPath $p) { Log "skipping ${p}: runner folders, the repository, Windows\Temp and paging/hibernation files are never backed up"; continue }
+                if (Test-Path -LiteralPath $p) { $paths += $p } else { $missing += $p }
+            }
+            if ($paths.Count -eq 0) { Fail ("none of the job's paths exist on this host (or all are excluded system paths): " + (@($J.paths) -join ', ')) }
+            if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
         }
-    }
-    if ($ConsMode -ceq 'app') {
-        foreach ($h in $SqlHooks) { Invoke-SqlHook $h $srcDrives }
-        if ($script:SqlStageDir -and (@(Get-ChildItem -LiteralPath $script:SqlStageDir -Filter '*.bak' -File -ErrorAction SilentlyContinue).Count -gt 0)) {
-            $paths += (Split-Path -Parent $script:SqlStageDir)
-            Log "SQL dumps in $script:SqlStageDir are part of this backup"
-        }
-        if ($script:Consistency -ceq 'crash' -and -not ($script:HookResults.Values -contains 'failed')) { $script:Consistency = 'app' }
-    }
-    $pathsFile = Join-Path $Work 'paths.txt'; $exclFile = Join-Path $Work 'excludes.txt'
-    [IO.File]::WriteAllLines($pathsFile, [string[]]$paths)
-    [IO.File]::WriteAllLines($exclFile, [string[]]@($J.excludes | Where-Object { $_ }))
+        $srcDrives = Get-SourceDrives $paths
 
-    $bargs = @('backup', '--json', '--use-fs-snapshot', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)",
-        '--files-from', $pathsFile, '--exclude-file', $exclFile)
-    if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
-    Log 'backup starting (VSS)'
-    $out = R $bargs
-    $rc = $script:LastExit
-    $summary = $out | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
-    $out | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
-    if ($summary) {
-        $s = $summary | ConvertFrom-Json
-        # data_added_packed = actual repository growth (after compression)
-        $script:Stats.bytes_added = if ($null -ne $s.data_added_packed) { $s.data_added_packed } else { $s.data_added }
-        $script:Stats.total_bytes = $s.total_bytes_processed
-        $script:Stats.files_new = $s.files_new
-        if ($s.snapshot_id) { $script:Stats.snapshot_id = $s.snapshot_id.Substring(0, 8) }
+        # optional: Docker configs (never docker runtime data)
+        $incDocker = ([string]$env:RMM_BACKUP_INCLUDE_DOCKER).Trim()
+        if (-not $incDocker) { $incDocker = Get-Setting 'include_docker' '0' }
+        if (Test-On $incDocker) {
+            if ($script:DockerDetected) {
+                Log 'including Docker configs in this backup'
+                try {
+                    Export-Docker
+                    foreach ($dp in (@('C:\docker', (Join-Path $env:ProgramData 'Docker\config')) + @($script:DockerProjects))) {
+                        if ($dp -and (Test-Path -LiteralPath $dp) -and ($paths -notcontains $dp)) { $paths += $dp }
+                    }
+                    $paths += $script:DockerExport
+                } catch { Log 'docker export failed; Docker configs skipped'; Remove-DockerExport }
+            } else { Log 'Docker configs requested but Docker was not detected on this host; skipped' }
+        }
+
+        # consistency: the file snapshot is always a VSS shadow copy (crash consistent at least)
+        Log "consistency mode: $ConsMode"
+        if ($ConsMode -cne 'none') {
+            $script:Consistency = 'crash'
+            if (Test-VssWriters) {
+                # still back up: the shadow copy is taken anyway, but the result is flagged
+                $script:Consistency = 'inconsistent'
+                Log 'a VSS writer is in a failed state: this backup is marked inconsistent'
+            }
+        }
+        if ($ConsMode -ceq 'app') {
+            foreach ($h in $SqlHooks) { Invoke-SqlHook $h $srcDrives }
+            if ($script:SqlStageDir -and (@(Get-ChildItem -LiteralPath $script:SqlStageDir -Filter '*.bak' -File -ErrorAction SilentlyContinue).Count -gt 0)) {
+                $paths += (Split-Path -Parent $script:SqlStageDir)
+                Log "SQL dumps in $script:SqlStageDir are part of this backup"
+            }
+            if ($script:Consistency -ceq 'crash' -and -not ($script:HookResults.Values -contains 'failed')) { $script:Consistency = 'app' }
+        }
+        $pathsFile = Join-Path $Work 'paths.txt'; $exclFile = Join-Path $Work 'excludes.txt'
+        [IO.File]::WriteAllLines($pathsFile, [string[]]$paths)
+        $never = @($script:NeverDirs) + @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'System Volume Information')
+        [IO.File]::WriteAllLines($exclFile, [string[]](@($never) + @($J.excludes | Where-Object { $_ })))
+
+        $bargs = @('backup', '--json', '--use-fs-snapshot', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)",
+            '--files-from', $pathsFile, '--exclude-file', $exclFile)
+        if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
+        Log 'backup starting (VSS)'
+        $out = R $bargs
+        $rc = $script:LastExit
+        $summary = $out | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
+        $out | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+        if ($summary) {
+            $s = $summary | ConvertFrom-Json
+            # data_added_packed = actual repository growth (after compression)
+            $script:Stats.bytes_added = if ($null -ne $s.data_added_packed) { $s.data_added_packed } else { $s.data_added }
+            $script:Stats.total_bytes = $s.total_bytes_processed
+            $script:Stats.files_new = $s.files_new
+            if ($s.snapshot_id) { $script:Stats.snapshot_id = $s.snapshot_id.Substring(0, 8) }
+        }
+        $msg = "snapshot $($script:Stats.snapshot_id)"
+        if ($rc -eq 3) { $status = 'warn'; $msg += ', but some files could not be read (see log)' }
+        elseif ($rc -ne 0) { Fail "restic backup failed (exit $rc) - see log" }
+        if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', ') }
+        # the dumps are in the repository now
+        Remove-SqlStaging
+        Remove-DockerExport
+        $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
+        if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', ') }
+        if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state' }
     }
-    $status = 'ok'; $msg = "snapshot $($script:Stats.snapshot_id)"
-    if ($rc -eq 3) { $status = 'warn'; $msg += ', but some files could not be read (see log)' }
-    elseif ($rc -ne 0) { Fail "restic backup failed (exit $rc) - see log" }
-    if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', ') }
-    # the dumps are in the repository now
-    Remove-SqlStaging
-    Remove-DockerExport
-    $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
-    if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', ') }
-    if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state' }
 
     # ------------------------------------------------------------ system state + bare-metal image
-    if ($ImgMode -cne 'off') {
+    # systemstate type: this is the whole backup (wbadmin into the staging folder, then restic of that folder)
+    if ($DoState) {
         Invoke-Wbadmin 'systemstate' $srcDrives
-        Invoke-Wbadmin 'image' $srcDrives
-        if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
+        if ($BackupType -ceq 'systemstate' -and $script:HookResults['wbadmin:systemstate'] -ceq 'ok') { $msg = "system state snapshot $($script:Stats.snapshot_id)" }
     }
+    if ($DoImage) { Invoke-Wbadmin 'image' $srcDrives }
+    if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
 
     # ------------------------------------------------------------ retention + validation
     $forget = @('forget', '--host', $J.host, '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,
