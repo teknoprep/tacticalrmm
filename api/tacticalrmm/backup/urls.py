@@ -43,6 +43,7 @@ urlpatterns = [
     # called by the runner on the agent, authenticated by the run's one-time token
     path("agent/job/", views.AgentJob.as_view()),
     path("agent/report/", views.AgentReport.as_view()),
+    path("agent/log/", views.AgentLog.as_view()),
     path("agent/cancel/", views.AgentCancel.as_view()),
     path("agent/validate/job/", views.AgentValidateJob.as_view()),
     path("agent/validate/report/", views.AgentValidateReport.as_view()),

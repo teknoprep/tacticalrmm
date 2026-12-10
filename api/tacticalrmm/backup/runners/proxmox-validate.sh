@@ -171,6 +171,7 @@ on_exit() {
   local rc=$?
   trap - EXIT TERM INT HUP
   final_cleanup
+  [ "$DIRECT" = 1 ] || live_final_flush   # the whole log reaches the live view before the result is posted
   if cancelled && [ "$RESULT_STATUS" != ok ]; then RESULT_STATUS=cancelled; fi
   python3 - "$RESULT_STATUS" "$RESULT_MSG" "$LOG" "$EVID" "${VMID:-}" > "$W/done.json" <<'PY'
 import json, sys
@@ -183,9 +184,75 @@ print(json.dumps({"phase": "done", "status": st, "message": msg[:1500], "log": l
                   "evidence": {"summary": evid[:4000], "vmid": vmid}}))
 PY
   post_file "$W/done.json" || echo "could not post the final report"
+  live_cleanup
   rm -rf "$W"
   exit "$rc"
 }
+# ---------------------------------------------------------------- live log
+# Every 10 s (and once more before the final report) the new bytes of the log go to
+# $API/backup/agent/log/ as {token, offset, chunk}: offset = bytes already sent, chunk <= 64 KB cut at a line end.
+# Best effort only: any failure here is swallowed and retried on the next tick; it never fails the run.
+# State lives on tmpfs (/run) so a frozen filesystem cannot block it; the log is only read.
+num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+LIVE_PID=""
+LIVE_DIR=$(mktemp -d /run/rmmb-live.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null) || LIVE_DIR=""
+live_flush() { # [final]: send what is new; without "final" only complete lines
+  [ -n "$LIVE_DIR" ] || return 0
+  local final=${1:-0} off size n cut tailn loops=0 c j
+  off=$(cat "$LIVE_DIR/off" 2>/dev/null); off=$(num "$off")
+  while [ $loops -lt 64 ]; do
+    loops=$((loops + 1))
+    size=$(stat -c %s "$LOG" 2>/dev/null) || return 0
+    [ "$off" -lt "$size" ] || return 0
+    [ $((size - off)) -gt 4194304 ] && off=$((size - 4194304))   # the server keeps 4 MB at most
+    tail -c +$((off + 1)) "$LOG" 2>/dev/null | head -c 65536 > "$LIVE_DIR/buf" 2>/dev/null
+    n=$(stat -c %s "$LIVE_DIR/buf" 2>/dev/null) || return 0
+    [ "$n" -gt 0 ] || return 0
+    cut=$n
+    if [ "$(tail -c 1 "$LIVE_DIR/buf" | od -An -tx1 | tr -d ' \n')" != 0a ] && { [ "$final" != 1 ] || [ "$n" -ge 65536 ]; }; then
+      if [ "$(wc -l < "$LIVE_DIR/buf")" -gt 0 ]; then
+        tailn=$(tail -n 1 "$LIVE_DIR/buf" | wc -c); cut=$((n - tailn))
+      elif [ "$final" != 1 ]; then return 0; fi   # one unfinished line: wait for its end
+    fi
+    head -c "$cut" "$LIVE_DIR/buf" > "$LIVE_DIR/chunk"
+    if command -v iconv >/dev/null; then iconv -c -f UTF-8 -t UTF-8 < "$LIVE_DIR/chunk" > "$LIVE_DIR/clean" 2>/dev/null && mv -f "$LIVE_DIR/clean" "$LIVE_DIR/chunk"; fi
+    c=$(cat "$LIVE_DIR/chunk" 2>/dev/null; printf x); c=${c%x}   # keep trailing newlines
+    j=$(json_str "${c}x"); j="${j%x\"}\""
+    printf '{"token":%s,"offset":%s,"chunk":%s}' "$(json_str "$TOKEN")" "$off" "$j" > "$LIVE_DIR/body"
+    live_post "$LIVE_DIR/body" || return 0
+    off=$((off + cut)); printf '%s' "$off" > "$LIVE_DIR/off"
+  done
+  return 0
+}
+live_post() { # file
+  if command -v curl >/dev/null; then
+    curl -fsS --max-time 20 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$API/backup/agent/log/" >/dev/null 2>&1
+  else
+    wget -qO- -T 20 --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$1" "$API/backup/agent/log/" >/dev/null 2>&1
+  fi
+}
+start_live_flusher() {
+  [ -n "$LIVE_DIR" ] || return 0
+  (
+    trap 'exit 0' TERM
+    while :; do
+      sleep 10 & wait $!
+      live_flush 0 || true
+    done
+  ) 9>&- >/dev/null 2>&1 &
+  LIVE_PID=$!
+}
+live_final_flush() { # stop the flusher, then send the rest; call before the final report
+  if [ -n "$LIVE_PID" ]; then kill "$LIVE_PID" 2>/dev/null; wait "$LIVE_PID" 2>/dev/null; LIVE_PID=""; fi
+  live_flush 1 || true
+  return 0
+}
+live_cleanup() {
+  if [ -n "$LIVE_PID" ]; then kill "$LIVE_PID" 2>/dev/null; LIVE_PID=""; fi
+  [ -n "$LIVE_DIR" ] && rm -rf "$LIVE_DIR"
+  return 0
+}
+
 trap on_exit EXIT
 trap 'exit 143' TERM INT HUP
 
@@ -243,6 +310,7 @@ start_cancel_poller() {
   POLL_PID=$!
 }
 start_cancel_poller
+[ "$DIRECT" = 1 ] || start_live_flusher
 
 # one validation at a time per Proxmox host
 exec 9>"$BASE/lock"

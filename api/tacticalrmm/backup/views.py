@@ -17,7 +17,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import logic, notify, report, validation
+from . import livelog, logic, notify, report, validation
 from .models import (
     BackupNotify,
     BackupPolicy,
@@ -566,7 +566,7 @@ class SendNotify(GetAddNotify):
 # --------------------------------------------------------------------------- agent side
 
 def _token(request) -> str:
-    token = request.headers.get("X-Backup-Token", "")
+    token = request.headers.get("X-Backup-Token", "") or getattr(request, "_body_token", "")
     return token if len(token) == 64 else ""
 
 
@@ -795,8 +795,8 @@ class AgentReport(APIView):
             status = "error"
         job.files_restored = self._count(d.get("files_restored"), 2_000_000_000)
         job.bytes_restored = self._count(d.get("bytes_restored"))
-        job.log = str(d.get("log", ""))[-65536:]
-        job.save(update_fields=["files_restored", "bytes_restored", "log"])
+        livelog.apply_final(job, livelog.mask(str(d.get("log", ""))[-65536:], job))
+        job.save(update_fields=["files_restored", "bytes_restored", "log", "log_bytes"])
         logic.finish_restore(job, status, str(d.get("message", "")))
         return Response("ok")
 
@@ -834,7 +834,7 @@ class AgentReport(APIView):
         run.diff_parent = parent if logic.HEX64.match(parent) else ""
         run.warnings = self._warnings(d.get("warnings"))
         run.skipped = self._skipped(d.get("skipped"))
-        run.log = str(d.get("log", ""))[-65536:]
+        livelog.apply_final(run, livelog.mask(str(d.get("log", ""))[-65536:], run))
         run.consistency_achieved = self._choice(d.get("consistency_achieved"), self.CONSISTENCY_VALUES)
         run.snapshot_backend = self._choice(d.get("snapshot_backend"), self.SNAPSHOT_BACKENDS)
         run.freeze_ms = self._freeze_ms(d.get("freeze_ms"))
@@ -845,7 +845,7 @@ class AgentReport(APIView):
         run.docker_seen_at = timezone.now() if run.docker_detected else None
         run.volumes_seen = self._volumes_seen(d.get("volumes_seen"))
         run.save(update_fields=[
-            *self.INT_FIELDS, "snapshot_id", "log", "job_id", "files_changed", "files_unmodified", "files_deleted",
+            *self.INT_FIELDS, "snapshot_id", "log", "log_bytes", "job_id", "files_changed", "files_unmodified", "files_deleted",
             "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
             "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen",
@@ -854,6 +854,36 @@ class AgentReport(APIView):
             status = "error"   # only an operator's Stop can end a run as cancelled
         logic.finish(run, status, str(d.get("message", "")))
         return Response("ok")
+
+
+class AgentLog(APIView):
+    """POST {token, offset, chunk}: the runner's live log. Appends to the run, restore or validation
+    that holds the token (header X-Backup-Token, or `token` in the body) and to no other."""
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request):
+        d = request.data if isinstance(request.data, dict) else {}
+        if isinstance(d.get("token"), str):
+            request._body_token = d["token"]   # the header wins; the body token is the fallback
+        obj = _obj_for_token(request) or _validation_run_for_token(request)
+        if obj is None:
+            return Response({"detail": "invalid or expired token"}, status=403)
+        if isinstance(obj, BrowseRequest):
+            return Response({"offset": 0, "closed": True})   # a listing has no log
+        chunk = d.get("chunk", "")
+        try:
+            offset = int(d.get("offset", 0))
+        except (TypeError, ValueError):
+            offset = -1
+        if not isinstance(chunk, str) or offset < 0:
+            return Response({"detail": "offset must be a non-negative integer and chunk a string"}, status=400)
+        if len(chunk) > livelog.POST_MAX * 2:
+            return Response({"detail": "chunk is larger than 64 KB"}, status=413)
+        end = livelog.append(type(obj), obj.pk, offset, chunk)
+        if end is None:
+            return Response({"offset": livelog.stream_end(obj), "closed": True})
+        return Response({"offset": end, "closed": False})
 
 
 class AgentCancel(APIView):
@@ -887,6 +917,13 @@ class CancelRun(APIView):
         return Response(BackupRunSerializer(run).data, status=code)
 
 
+def _offset(request) -> int:
+    try:
+        return max(0, int(request.query_params.get("offset", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 class GetRunLog(APIView):
     permission_classes = [IsAuthenticated, BackupPerms]
 
@@ -894,6 +931,10 @@ class GetRunLog(APIView):
         run = get_object_or_404(_scoped_runs(request), pk=pk)
         from . import report
 
+        if "offset" in request.query_params:
+            out = livelog.poll_payload(run, _offset(request))
+            out["summary"] = report.run_summary(run)
+            return Response(out)
         return Response({"id": run.id, "log": run.log, "message": run.message, "status": run.status,
                          "summary": report.run_summary(run)})
 
@@ -1159,6 +1200,10 @@ class GetRestoreLog(APIView):
 
     def get(self, request, pk):
         job = get_object_or_404(_scoped_restores(request), pk=pk)
+        if "offset" in request.query_params:
+            out = livelog.poll_payload(job, _offset(request))
+            out["summary"] = None
+            return Response(out)
         return Response({"id": job.id, "log": job.log, "message": job.message})
 
 
@@ -1458,6 +1503,10 @@ class GetValidationRunLog(APIView):
 
     def get(self, request, pk):
         run = get_object_or_404(_scoped_validation_runs(request), pk=pk)
+        if "offset" in request.query_params:
+            out = livelog.poll_payload(run, _offset(request))
+            out["summary"] = None
+            return Response(out)
         return Response({"id": run.id, "log": run.log, "message": run.message})
 
 
@@ -1565,7 +1614,7 @@ class AgentValidateReport(APIView):
 
     @staticmethod
     def _done(run, d):
-        run.log = validation.scrub(str(d.get("log", ""))[-65536:], run)
+        livelog.apply_final(run, validation.scrub(str(d.get("log", ""))[-65536:], run))
         ev = d.get("evidence")
         evidence = dict(run.evidence or {})
         if isinstance(ev, dict):
@@ -1575,7 +1624,7 @@ class AgentValidateReport(APIView):
             except ValueError:
                 evidence["runner"] = {"truncated": text[:2000]}
         run.evidence = evidence
-        run.save(update_fields=["log", "evidence"])
+        run.save(update_fields=["log", "log_bytes", "evidence"])
         reported = d.get("status")
         message = validation.scrub(str(d.get("message", "")), run)
         if reported == "cancelled" and run.cancel_requested:

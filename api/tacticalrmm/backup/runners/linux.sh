@@ -181,12 +181,77 @@ report_read() { # status message — the report of a list or restore run
   rm -f "$LIST_BODY"
 }
 
+# ---------------------------------------------------------------- live log
+# Every 10 s (and once more before the final report) the new bytes of the log go to
+# $API/backup/agent/log/ as {token, offset, chunk}: offset = bytes already sent, chunk <= 64 KB cut at a line end.
+# Best effort only: any failure here is swallowed and retried on the next tick; it never fails the run.
+# State lives on tmpfs (/run) so a frozen filesystem cannot block it; the log is only read.
+LIVE_PID=""
+LIVE_DIR=$(mktemp -d /run/rmmb-live.XXXXXX 2>/dev/null || mktemp -d 2>/dev/null) || LIVE_DIR=""
+live_flush() { # [final]: send what is new; without "final" only complete lines
+  [ -n "$LIVE_DIR" ] || return 0
+  local final=${1:-0} off size n cut tailn loops=0 c j
+  off=$(cat "$LIVE_DIR/off" 2>/dev/null); off=$(num "$off")
+  while [ $loops -lt 64 ]; do
+    loops=$((loops + 1))
+    size=$(stat -c %s "$LOG" 2>/dev/null) || return 0
+    [ "$off" -lt "$size" ] || return 0
+    [ $((size - off)) -gt 4194304 ] && off=$((size - 4194304))   # the server keeps 4 MB at most
+    tail -c +$((off + 1)) "$LOG" 2>/dev/null | head -c 65536 > "$LIVE_DIR/buf" 2>/dev/null
+    n=$(stat -c %s "$LIVE_DIR/buf" 2>/dev/null) || return 0
+    [ "$n" -gt 0 ] || return 0
+    cut=$n
+    if [ "$(tail -c 1 "$LIVE_DIR/buf" | od -An -tx1 | tr -d ' \n')" != 0a ] && { [ "$final" != 1 ] || [ "$n" -ge 65536 ]; }; then
+      if [ "$(wc -l < "$LIVE_DIR/buf")" -gt 0 ]; then
+        tailn=$(tail -n 1 "$LIVE_DIR/buf" | wc -c); cut=$((n - tailn))
+      elif [ "$final" != 1 ]; then return 0; fi   # one unfinished line: wait for its end
+    fi
+    head -c "$cut" "$LIVE_DIR/buf" > "$LIVE_DIR/chunk"
+    if command -v iconv >/dev/null; then iconv -c -f UTF-8 -t UTF-8 < "$LIVE_DIR/chunk" > "$LIVE_DIR/clean" 2>/dev/null && mv -f "$LIVE_DIR/clean" "$LIVE_DIR/chunk"; fi
+    c=$(cat "$LIVE_DIR/chunk" 2>/dev/null; printf x); c=${c%x}   # keep trailing newlines
+    j=$(json_str "${c}x"); j="${j%x\"}\""
+    printf '{"token":%s,"offset":%s,"chunk":%s}' "$(json_str "$TOKEN")" "$off" "$j" > "$LIVE_DIR/body"
+    live_post "$LIVE_DIR/body" || return 0
+    off=$((off + cut)); printf '%s' "$off" > "$LIVE_DIR/off"
+  done
+  return 0
+}
+live_post() { # file
+  if command -v curl >/dev/null; then
+    curl -fsS --max-time 20 -H "X-Backup-Token: $TOKEN" -H "Content-Type: application/json" --data-binary @"$1" "$API/backup/agent/log/" >/dev/null 2>&1
+  else
+    wget -qO- -T 20 --header="X-Backup-Token: $TOKEN" --header="Content-Type: application/json" --post-file="$1" "$API/backup/agent/log/" >/dev/null 2>&1
+  fi
+}
+start_live_flusher() {
+  [ -n "$LIVE_DIR" ] || return 0
+  (
+    trap 'exit 0' TERM
+    while :; do
+      sleep 10 & wait $!
+      live_flush 0 || true
+    done
+  ) 9>&- >/dev/null 2>&1 &
+  LIVE_PID=$!
+}
+live_final_flush() { # stop the flusher, then send the rest; call before the final report
+  if [ -n "$LIVE_PID" ]; then kill "$LIVE_PID" 2>/dev/null; wait "$LIVE_PID" 2>/dev/null; LIVE_PID=""; fi
+  live_flush 1 || true
+  return 0
+}
+live_cleanup() {
+  if [ -n "$LIVE_PID" ]; then kill "$LIVE_PID" 2>/dev/null; LIVE_PID=""; fi
+  [ -n "$LIVE_DIR" ] && rm -rf "$LIVE_DIR"
+  return 0
+}
+
 VOLUMES_JSON='[]'
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
   if [ -e "$CANCEL_FLAG" ]; then status=cancelled; msg="cancelled by the operator (restic stopped, snapshots and mounts cleaned up)"; fi
   log "result: $status — $msg"
+  live_final_flush   # everything up to and including the result line reaches the live log before the report
   if [ "$MODE" != backup ]; then report_read "$status" "$msg"; REPORTED=1; return 0; fi
   local body
   body="{\"phase\":\"done\",\"status\":$(json_str "$status"),\"message\":$(json_str "$msg"),"
@@ -718,6 +783,7 @@ cleanup() {
   [ -n "$RESTORE_PARTIAL" ] && rm -f -- "$RESTORE_PARTIAL"   # a half-written image is never left looking like a good one
   rm -f "$LIST_NODES" "$LIST_SNAPS" "$LIST_BODY" "$BASE/work/restore.json"
   rm -f "$BASE/work/paths" "$BASE/work/excludes" "$BASE/work/backup.json" "$BASE"/work/image-*.json "$BASE/work/meta.json" "$LOG" "$CANCEL_FLAG"
+  live_cleanup
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -782,6 +848,7 @@ unset DOC
 http_post_json "$API/backup/agent/report/" '{"phase":"start","message":"running"}' || true
 log "job '$J_JOB' run $J_RUN_ID on $J_HOST -> $J_D_PROVIDER (mode $MODE)"
 start_cancel_poller
+[ "$MODE" = list ] || start_live_flusher   # a browse listing has no log to stream
 
 # ---------------------------------------------------------------- docker detection
 # detected = docker CLI present AND (/var/lib/docker exists OR `docker compose ls` works).

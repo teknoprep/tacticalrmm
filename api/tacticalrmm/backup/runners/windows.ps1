@@ -132,9 +132,67 @@ function Report-Read([string]$status, [string]$message) {
     } catch { Write-Output "could not post the result to ${Api}: $($_.Exception.Message)" }
 }
 
+# ---------------------------------------------------------------- live log
+# Every 10 s (and once more before the final report) the new bytes of the log go to
+# /backup/agent/log/ as {token, offset, chunk}: offset = bytes already sent, chunk <= 64 KB cut at a
+# line end. The same scriptblock runs in a background job (loop) and inline (final flush). Best
+# effort: every failure is swallowed and retried on the next tick; it never fails the run.
+$script:LiveJob = $null
+$LiveOffFile = Join-Path $Work "run-$PID.off"
+$script:LiveSb = {
+    param([string]$api, [string]$tok, [string]$logfile, [string]$offfile, [bool]$loop)
+    $h = @{ 'X-Backup-Token' = $tok }
+    do {
+        if ($loop) { Start-Sleep -Seconds 10 }
+        try {
+            $off = [int64]0
+            if (Test-Path $offfile) { $t = (Get-Content -Path $offfile -Raw -ErrorAction SilentlyContinue); if ($t -match '^\s*(\d+)') { $off = [int64]$Matches[1] } }
+            $fs = [IO.File]::Open($logfile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            try {
+                if ($off -eq 0 -and $fs.Length -ge 3) {   # skip the UTF-8 byte order mark
+                    $bom = New-Object byte[] 3; [void]$fs.Read($bom, 0, 3)
+                    if ($bom[0] -eq 0xEF -and $bom[1] -eq 0xBB -and $bom[2] -eq 0xBF) { $off = 3 }
+                }
+                if ($fs.Length - $off -gt 4194304) { $off = $fs.Length - 4194304 }   # the server keeps 4 MB at most
+                $loops = 0
+                while ($loops -lt 64) {
+                    $loops++
+                    $len = $fs.Length
+                    if ($off -ge $len) { break }
+                    $want = [int][Math]::Min(65536, $len - $off)
+                    $buf = New-Object byte[] $want
+                    $fs.Position = $off
+                    $got = $fs.Read($buf, 0, $want)
+                    if ($got -le 0) { break }
+                    $cut = $got
+                    if ($loop -or $got -ge 65536) {
+                        $nl = [Array]::LastIndexOf($buf, [byte]10, $got - 1)
+                        if ($nl -ge 0) { $cut = $nl + 1 } elseif ($loop) { break }   # one unfinished line: wait for its end
+                    }
+                    $text = [Text.Encoding]::UTF8.GetString($buf, 0, $cut)
+                    $body = @{ token = $tok; offset = $off; chunk = $text } | ConvertTo-Json -Compress
+                    Invoke-RestMethod -Method Post -Uri "$api/backup/agent/log/" -Headers $h -TimeoutSec 20 `
+                        -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+                    $off += $cut
+                    Set-Content -Path $offfile -Value ([string]$off) -ErrorAction SilentlyContinue
+                }
+            } finally { $fs.Dispose() }
+        } catch { }
+    } while ($loop)
+}
+function Start-LiveFlusher {
+    if ($Mode -ceq 'list') { return }   # a browse listing has no log to stream
+    try { $script:LiveJob = Start-Job -ScriptBlock $script:LiveSb -ArgumentList $Api, $Token, $LogFile, $LiveOffFile, $true } catch { }
+}
+function Stop-LiveFlusher {   # stop the job, then send the rest inline; call before the final report
+    if ($script:LiveJob) { try { Stop-Job $script:LiveJob -ErrorAction SilentlyContinue; Remove-Job $script:LiveJob -Force -ErrorAction SilentlyContinue } catch { }; $script:LiveJob = $null }
+    if ($Mode -cne 'list') { try { & $script:LiveSb $Api $Token $LogFile $LiveOffFile $false } catch { } }
+}
+
 function Report-Done([string]$status, [string]$message) {
     if (Test-Path $CancelFlag) { $status = 'cancelled'; $message = 'cancelled by the operator (restic stopped, staging cleaned up)' }
     Log "result: $status - $message"
+    Stop-LiveFlusher
     if ($Mode -cne 'backup') { Report-Read $status $message; $script:Reported = $true; return }
     $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
     $body = @{
@@ -624,6 +682,7 @@ try {
     $jobMode = [string]$J.mode; if (-not $jobMode) { $jobMode = 'backup' }
     if ($jobMode -cne $Mode) { Fail "the job document is for mode '$jobMode' but this runner was started in mode '$Mode'" }
     Start-CancelPoller
+    Start-LiveFlusher
     $D = $J.dest
     Resolve-Settings
     Log "job '$($J.job)' run $($J.run_id) on $($J.host) -> $($D.provider) (mode $Mode)"
@@ -1100,6 +1159,8 @@ finally {
     try { Remove-DockerExport } catch { }
     try { Remove-WsbDir } catch { }
     try { $mutex.ReleaseMutex() } catch { }
+    if ($script:LiveJob) { try { Stop-Job $script:LiveJob -ErrorAction SilentlyContinue; Remove-Job $script:LiveJob -Force -ErrorAction SilentlyContinue } catch { } }
+    Remove-Item $LiveOffFile -Force -ErrorAction SilentlyContinue
     Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
     Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
 }

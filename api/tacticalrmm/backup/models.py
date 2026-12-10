@@ -278,6 +278,7 @@ class BackupRun(models.Model):
     skipped = models.JSONField(default=list, blank=True)                    # max 200 {path, reason}
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
+    log_bytes = models.BigIntegerField(default=0)   # absolute stream position of the end of `log` (live log)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     notified_at = models.DateTimeField(null=True, blank=True)     # per-job result email handled (set before sending)
@@ -438,6 +439,7 @@ class RestoreJob(models.Model):
     bytes_restored = models.BigIntegerField(default=0)
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
+    log_bytes = models.BigIntegerField(default=0)   # absolute stream position of the end of `log` (live log)
 
     class Meta:
         ordering = ["-created_time"]
@@ -593,6 +595,7 @@ class ValidationRun(models.Model):
     local_pid = models.IntegerField(null=True, blank=True)   # direct runs: pid of the local ssh child
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
+    log_bytes = models.BigIntegerField(default=0)   # absolute stream position of the end of `log` (live log)
     created_time = models.DateTimeField(auto_now_add=True)
 
     class Meta:
