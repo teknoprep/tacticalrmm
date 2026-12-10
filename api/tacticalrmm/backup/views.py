@@ -25,6 +25,7 @@ from .models import (
     BackupRepoKey,
     BackupRun,
     BrowseRequest,
+    IsolationRule,
     RestoreJob,
     StorageBackend,
     ValidationHost,
@@ -40,6 +41,7 @@ from .serializers import (
     BackupRunSerializer,
     RestoreJobSerializer,
     StorageBackendSerializer,
+    IsolationRuleSerializer,
     ValidationHostSerializer,
     ValidationRunSerializer,
     ValidationScheduleSerializer,
@@ -1275,7 +1277,7 @@ def _scoped_validation_runs(request):
         qs = qs.filter(status__in=["dispatched", "running"])
     elif status:
         qs = qs.filter(status=status)
-    if request.query_params.get("mode") in ("validate", "sweep"):
+    if request.query_params.get("mode") in ("validate", "sweep", "provision"):
         qs = qs.filter(mode=request.query_params["mode"])
     return qs
 
@@ -1365,6 +1367,102 @@ class TestValidationHost(APIView):
         if host.mode != "direct":
             return Response({"ok": False, "output": "", "error": "This host uses the agent, not SSH."}, status=400)
         return Response(validation.check_direct(host))
+
+
+class ProvisionValidationHost(APIView):
+    """POST /backup/validation/hosts/<pk>/provision/ — a provision-only run: the runner builds the isolation bridge
+    and firewall table on the Proxmox host and proves them. No VM, no restore. Body: optional {"rule": <id>}."""
+
+    permission_classes = [IsAuthenticated, BackupPerms, ValidationHostPerms]
+
+    def post(self, request, pk):
+        host = get_object_or_404(ValidationHost, pk=pk)
+        if not host.enabled:
+            return Response({"detail": "This host is disabled."}, status=409)
+        if ValidationRun.objects.filter(pve_agent_id=host.agent_id, mode="provision", status__in=validation.ACTIVE).exists():
+            return Response({"detail": "A provisioning run is already queued or running on this host."}, status=409)
+        rule = None
+        if request.data.get("rule") not in (None, ""):
+            try:
+                rule = IsolationRule.objects.get(pk=int(request.data["rule"]))
+            except (TypeError, ValueError, IsolationRule.DoesNotExist):
+                raise ValidationError({"rule": "unknown isolation rule"})
+        run = validation.new_provision(host, rule)
+        _audit_validation(
+            request.user.username,
+            f"{request.user.username} started isolation provisioning run #{run.id} on validation host '{host.name}'",
+            debug={"run_id": run.id, "host": host.name, "rule": run.isolation_rule_name},
+        )
+        if run.status == "pending":
+            validation.dispatch_validation(run)
+        run.refresh_from_db()
+        return Response(ValidationRunSerializer(run).data, status=201)
+
+
+def _scoped_isolation_rules(request):
+    qs = IsolationRule.objects.select_related("client")
+    if not _is_superuser(request.user):
+        qs = qs.filter(Q(client__in=_allowed_clients(request)) | Q(client__isnull=True))
+    client = _qint(request, "client")
+    if client:
+        qs = qs.filter(Q(client_id=client) | Q(client__isnull=True))
+    return qs
+
+
+class GetAddIsolationRules(APIView):
+    """GET (read) / POST (can_manage_sites; a global rule: superuser only) /backup/validation/isolation-rules/"""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request):
+        return Response(IsolationRuleSerializer(_scoped_isolation_rules(request), many=True).data)
+
+    def post(self, request):
+        s = IsolationRuleSerializer(data=request.data, context={"request": request})
+        s.is_valid(raise_exception=True)
+        obj = s.save()
+        _audit_validation(
+            request.user.username,
+            f"{request.user.username} created isolation rule #{obj.id} '{obj.name}' "
+            f"({'global' if obj.client_id is None else 'client ' + obj.client.name})",
+            debug={"rule_id": obj.id, "allow_ips": obj.allow_ips, "allow_hosts": obj.allow_hosts},
+        )
+        return Response(IsolationRuleSerializer(obj).data, status=201)
+
+
+class GetUpdateDeleteIsolationRule(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    @staticmethod
+    def _writable(request, obj) -> bool:
+        return _can_write_validation(request, obj.client)   # global: superuser; client: access to that client
+
+    def get(self, request, pk):
+        return Response(IsolationRuleSerializer(get_object_or_404(_scoped_isolation_rules(request), pk=pk)).data)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(_scoped_isolation_rules(request), pk=pk)
+        if not self._writable(request, obj):
+            return Response({"detail": "No access to this rule."}, status=403)
+        s = IsolationRuleSerializer(obj, data=request.data, partial=True, context={"request": request})
+        s.is_valid(raise_exception=True)
+        obj = s.save()
+        _audit_validation(
+            request.user.username, f"{request.user.username} changed isolation rule #{obj.id} '{obj.name}'",
+            debug={"rule_id": obj.id, "allow_ips": obj.allow_ips, "allow_hosts": obj.allow_hosts},
+        )
+        return Response(IsolationRuleSerializer(obj).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(_scoped_isolation_rules(request), pk=pk)
+        if not self._writable(request, obj):
+            return Response({"detail": "No access to this rule."}, status=403)
+        if obj.schedules.exists():
+            return Response({"detail": "Schedules still use this rule."}, status=409)
+        name = obj.name
+        obj.delete()
+        _audit_validation(request.user.username, f"{request.user.username} deleted isolation rule '{name}'")
+        return Response("ok")
 
 
 class GetAddValidationTemplates(APIView):
@@ -1630,7 +1728,7 @@ class AgentValidateReport(APIView):
         if reported == "cancelled" and run.cancel_requested:
             validation.finish(run, "cancelled", message or "cancelled by an operator")
             return Response("ok")
-        if run.mode == "sweep":
+        if run.mode in ("sweep", "provision"):
             validation.finish(run, "ok" if reported == "ok" else "error", message)
             return Response("ok")
         verdict = validation.evaluate_validation(run)

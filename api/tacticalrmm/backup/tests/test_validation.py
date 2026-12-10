@@ -21,6 +21,7 @@ from backup import logic, validation
 from backup.crypto import encrypt
 from backup.models import (
     BackupRepoKey,
+    IsolationRule,
     BackupRun,
     StorageBackend,
     ValidationHost,
@@ -145,9 +146,13 @@ class ValidationBase(TacticalTestCase):
         BackupRepoKey.objects.create(
             backend=self.backend, agent_id=SRC, host="web1", repo_path="c/web1", password_enc=encrypt(PW)
         )
+        self.rule, _ = IsolationRule.objects.get_or_create(
+            name="Default (DNS + RMM)", defaults={"allow_ips": ["8.8.8.8"], "allow_hosts": ["api.blueuc.com"]},
+        )
         self.sched = ValidationSchedule.objects.create(
             name="monthly", client=self.company, backend=self.backend, source_agent_id=SRC, source_host="web1",
             template=self.tpl, paths=["/etc", "/srv/data"], max_restore_gb=50,
+            isolation_mode="rule", isolation_rule=self.rule,
         )
         self.good = BackupRun.objects.create(
             host="web1", agent_id=SRC, backend=self.backend, status="ok", snapshot_id=SNAP, finished_at=timezone.now()
@@ -371,8 +376,8 @@ class PermissionTests(ValidationBase):
 
     def test_host_values_that_reach_shell_commands_are_validated(self):
         bad = [
-            {"node": "pve; rm -rf /"}, {"storage": "a b"}, {"bridge": "vmbr9 x"}, {"cidr": "10.0.0.5/24"},
-            {"gateway": "192.168.5.1"}, {"rmm_hosts": ["a;b"]}, {"rmm_hosts": []}, {"dns_allow": ["dns.example"]},
+            {"node": "pve; rm -rf /"}, {"storage": "a b"}, {"scratch_dir": "/var/../etc"}, {"scratch_dir": "rel"},
+            {"restore_vmid_min": 9910, "restore_vmid_max": 9930}, {"rmm_hosts": ["a;b"]}, {"rmm_hosts": []}, {"dns_allow": ["dns.example"]},
             {"vmid_min": 50}, {"vmid_max": 9500}, {"max_concurrent": 0},
         ]
         for patch in bad:

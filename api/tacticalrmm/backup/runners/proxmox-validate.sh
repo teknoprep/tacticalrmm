@@ -7,11 +7,14 @@
 # memory, are never written to the log, and are never given to the guest VM: restic runs HERE.
 #
 #   RMM_BACKUP_API    base URL of the RMM API         RMM_BACKUP_TOKEN  one-run token (64 hex)
-#   RMM_BACKUP_MODE   validate | sweep
+#   RMM_BACKUP_MODE   validate | sweep | provision
 #
 # validate: clone the template into an isolated VM, prove its firewall (self-test, BEFORE any data),
 #           restore the selected paths from the repository into a fresh zvol, attach it, boot, check
 #           files + sample hashes (+ database load), then destroy the VM and the zvol and confirm.
+# provision: build and prove the isolation network on this host (bridge rmmiso0 + nftables table
+#           inet rmm_iso) without creating a VM, so an admin can set it up without waiting for a backup.
+#           validate does the same automatically (ensure_isolation) before it creates a VM.
 # sweep:    destroy orphaned rmmv-* VMs (name prefix + vmid range + description tag + age must all
 #           match), their leftover zvols and firewall files, and stale mounts.
 #
@@ -39,7 +42,7 @@ if [ "$DIRECT" = 1 ]; then
   exec 8<&0 0</dev/null   # keep stdin for the cancel watcher only; commands must not read it
 fi
 MODE="${RMM_BACKUP_MODE:-validate}"
-case "$MODE" in validate|sweep) ;; *) echo "RMM_BACKUP_MODE must be validate or sweep"; exit 2 ;; esac
+case "$MODE" in validate|sweep|provision) ;; *) echo "RMM_BACKUP_MODE must be validate, sweep or provision"; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "must run as root on the Proxmox host"; exit 2; }
 umask 077
 
@@ -65,6 +68,7 @@ log() {
   fi
 }
 ev_add() { EVID+="${EVID:+; }$*"; }
+ISO_RB=""; iso_rollback() { :; }   # real definition further down; keeps an early exit from calling nothing
 
 # ---------------------------------------------------------------- HTTP
 http_get() {
@@ -147,6 +151,7 @@ unmount_data() {
 final_cleanup() {
   [ "$CLEAN_DONE" = 1 ] && return 0
   CLEAN_DONE=1
+  iso_rollback   # an isolation change that never passed its post-check is undone, whatever stopped the run
   [ -n "$POLL_PID" ] && kill "$POLL_PID" 2>/dev/null
   [ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null
   unmount_data
@@ -173,15 +178,31 @@ on_exit() {
   final_cleanup
   [ "$DIRECT" = 1 ] || live_final_flush   # the whole log reaches the live view before the result is posted
   if cancelled && [ "$RESULT_STATUS" != ok ]; then RESULT_STATUS=cancelled; fi
-  python3 - "$RESULT_STATUS" "$RESULT_MSG" "$LOG" "$EVID" "${VMID:-}" > "$W/done.json" <<'PY'
+  python3 - "$RESULT_STATUS" "$RESULT_MSG" "$LOG" "$EVID" "${VMID:-}" "$W/iso.kv" > "$W/done.json" <<'PY'
 import json, sys
-st, msg, logf, evid, vmid = sys.argv[1:6]
+st, msg, logf, evid, vmid, kv = sys.argv[1:7]
 try:
     log = open(logf, errors="replace").read()[-60000:]
 except OSError:
     log = ""
-print(json.dumps({"phase": "done", "status": st, "message": msg[:1500], "log": log,
-                  "evidence": {"summary": evid[:4000], "vmid": vmid}}))
+iso = {}
+try:
+    for line in open(kv, errors="replace"):
+        k, _, v = line.rstrip("\n").partition("=")
+        if k.startswith("resolved."):
+            iso.setdefault("resolved", {})[k[9:]] = [x for x in v.split(",") if x]
+        elif v in ("true", "false"):
+            iso[k] = v == "true"
+        elif k in ("allow_ips", "ports"):
+            iso[k] = [x for x in v.split(",") if x]
+        else:
+            iso[k] = v
+except OSError:
+    pass
+ev = {"summary": evid[:4000], "vmid": vmid}
+if iso:
+    ev["iso"] = iso
+print(json.dumps({"phase": "done", "status": st, "message": msg[:1500], "log": log, "evidence": ev}))
 PY
   post_file "$W/done.json" || echo "could not post the final report"
   live_cleanup
@@ -277,7 +298,10 @@ log "run ${J_RUN_ID:-?} ($MODE) on node ${J_NODE:-?}"
 [[ ${J_RUN_ID:-} =~ ^[0-9]+$ ]] || die "bad run id"
 [[ ${J_NODE:-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "bad node"
 [[ ${J_STORAGE:-} =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "bad storage"
-[[ ${J_BRIDGE:-} =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || die "bad bridge"
+ISO_MODE=${J_ISO_MODE:-none}
+case "$ISO_MODE" in none|no-network|rule) ;; *) die "bad isolation mode '$ISO_MODE'" ;; esac
+# the legacy bridge is only used by isolation mode 'none'
+if [ "$ISO_MODE" = none ] && [ "$MODE" = validate ]; then [[ ${J_BRIDGE:-} =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || die "bad bridge"; fi
 [[ ${J_VMID_MIN:-} =~ ^[0-9]+$ && ${J_VMID_MAX:-} =~ ^[0-9]+$ ]] || die "bad vmid range"
 [ "$J_VMID_MIN" -ge 100 ] && [ "$J_VMID_MIN" -le "$J_VMID_MAX" ] || die "bad vmid range"
 
@@ -318,6 +342,235 @@ if ! flock -n 9; then
   post_json '{"phase":"start","message":"waiting for another validation on this host"}' || true
   flock -w 600 9 || die "another validation held this host for over 10 minutes"
 fi
+
+# ---------------------------------------------------------------- isolation network (automatic)
+# Mode 'rule': the guest NIC sits on a bridge this runner creates (rmmiso0, no physical port, own /24 out of
+# 10.213.0.0/24 .. 10.213.9.0/24) and ONE nftables table (inet rmm_iso) forwards only what the rule allows,
+# masquerades it, and drops everything the guests send to the host itself (GUI 8006, ssh 22, ...).
+# Mode 'no-network': the VM gets no NIC at all (the guest agent works over virtio-serial). Mode 'none': the host's
+# own legacy bridge, per-VM firewall only. This runner never runs ifreload, never edits /etc/network/interfaces,
+# never flushes the ruleset and never touches a bridge that is not rmmiso0.
+# Safety: a systemd timer (dead-man, 180 s) is armed BEFORE the first change and undoes exactly what this run
+# created; it is cancelled only after a post-check (default route unchanged, RMM API still reachable) passes.
+ISO_BR=rmmiso0; ISO_TABLE=rmm_iso
+ISO_SUBNET=""; ISO_GW=""; ISO_ALLOW_ALL=(); ISO_SINGLES=(); ISO_PORTS=(); ISO_HOSTS=()
+ISO_UNIT=""; ISO_RB=""; ISO_PREV=""; ISO_COMMITTED=0
+ISO_ROUTE_BEFORE=""; ISO_API_BEFORE=0
+iso_ev() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n' ' ')" >> "$W/iso.kv"; }   # observations for the server
+iso_fail() { # message: report, then stop (the EXIT trap rolls back whatever this run changed)
+  iso_ev applied false; iso_ev error "$*"
+  chk isolation_applied fail "isolation network ready and proven before any VM is created" "$*"
+  die "isolation: $*"
+}
+iso_valid_ip() { python3 -c 'import ipaddress,sys; ipaddress.IPv4Network(sys.argv[1], strict=False)' "$1" 2>/dev/null; }
+iso_local_addrs() { ip -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4}'; }
+
+# Build the allow set. Host names are resolved HERE, now; a name that resolves to nothing fails the run
+# before any VM exists. Everything resolved is recorded as evidence.
+iso_resolve() {
+  local x h ip found p mine
+  ISO_ALLOW_ALL=(); ISO_SINGLES=(); ISO_PORTS=(); ISO_HOSTS=()
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    [[ $x =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?$ ]] && iso_valid_ip "$x" || iso_fail "bad allowed address '$x' in the rule"
+    ISO_ALLOW_ALL+=("$x"); [[ $x == */* ]] || ISO_SINGLES+=("$x")
+  done <<< "${J_ISO_ALLOW_IPS:-}"
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    [[ $h =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,250}[A-Za-z0-9])?$ ]] || iso_fail "bad host name '$h' in the rule"
+    if [[ $h =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then ISO_ALLOW_ALL+=("$h"); ISO_SINGLES+=("$h"); continue; fi
+    found=""
+    while read -r ip _; do
+      [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+      [[ ,$found, == *",$ip,"* ]] || found+="${found:+,}$ip"
+    done < <(getent ahostsv4 "$h" 2>/dev/null)
+    [ -n "$found" ] || iso_fail "the host name '$h' did not resolve to any address on this Proxmox host"
+    iso_ev "resolved.$h" "$found"
+    ISO_HOSTS+=("$h")
+    IFS=, read -r -a _r <<< "$found"
+    for ip in "${_r[@]}"; do ISO_ALLOW_ALL+=("$ip"); ISO_SINGLES+=("$ip"); done
+  done <<< "${J_ISO_ALLOW_HOSTS:-}"
+  [ "${#ISO_ALLOW_ALL[@]}" -gt 0 ] || iso_fail "the rule allows no address at all"
+  mapfile -t ISO_ALLOW_ALL < <(printf '%s\n' "${ISO_ALLOW_ALL[@]}" | sed '/^$/d' | sort -u)
+  mapfile -t ISO_SINGLES < <(printf '%s\n' "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}" | sed '/^$/d' | sort -u)
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [[ $p =~ ^(tcp|udp)/[0-9]{1,5}$ ]] && [ "${p#*/}" -ge 1 ] && [ "${p#*/}" -le 65535 ] || iso_fail "bad port '$p' in the rule"
+    ISO_PORTS+=("$p")
+  done <<< "${J_ISO_ALLOW_PORTS:-}"
+  [ "${#ISO_PORTS[@]}" -gt 0 ] || iso_fail "the rule allows no port"
+  # a guest must never be allowed to reach this host itself through the rule
+  mine=$(iso_local_addrs)
+  for x in "${ISO_SINGLES[@]}"; do
+    grep -qxF "$x" <<<"$mine" && iso_fail "the rule allows $x, which is an address of this Proxmox host"
+  done
+  iso_ev allow_ips "$(IFS=,; echo "${ISO_ALLOW_ALL[*]}")"
+  iso_ev ports "$(IFS=,; echo "${ISO_PORTS[*]}")"
+  return 0
+}
+
+iso_pick_subnet() { # prints a free 10.213.N.0/24 (N 0..9) that overlaps no route of this host, or fails
+  python3 - "$ISO_BR" <<'PY'
+import ipaddress, subprocess, sys
+br = sys.argv[1]
+nets = []
+for line in subprocess.run(["ip", "-4", "route", "show"], capture_output=True, text=True).stdout.splitlines():
+    parts = line.split()
+    if not parts or parts[0] == "default":
+        continue
+    if "dev" in parts and parts[parts.index("dev") + 1] == br:
+        continue
+    try:
+        nets.append(ipaddress.ip_network(parts[0], strict=False))
+    except ValueError:
+        pass
+for i in range(10):
+    cand = ipaddress.ip_network("10.213.%d.0/24" % i)
+    if not any(cand.overlaps(n) for n in nets):
+        print(cand)
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+iso_api_ok() { # the RMM API answers HTTP from this host
+  local url=${J_API_URL:-${API:-}} code
+  [ -n "$url" ] || return 0
+  command -v curl >/dev/null || return 0
+  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "${url%/}/" 2>/dev/null); [ -n "$code" ] && [ "$code" != 000 ]
+}
+
+iso_nft_ok() { # the table is there and carries this run's allow set
+  local t ip
+  t=$(nft list table inet "$ISO_TABLE" 2>/dev/null) || return 1
+  grep -q "iifname \"$ISO_BR\"" <<<"$t" || return 1
+  for ip in "${ISO_ALLOW_ALL[@]}"; do grep -qF "$ip" <<<"$t" || return 1; done
+  return 0
+}
+
+iso_rollback() { # undo this run's isolation change if it was never committed
+  [ -n "$ISO_RB" ] && [ "$ISO_COMMITTED" = 0 ] && [ -e "$ISO_RB" ] || return 0
+  log "isolation: rolling back what this run changed"
+  bash "$ISO_RB" >>"$LOG" 2>&1 || log "isolation: the rollback script reported an error"
+  systemctl stop "$ISO_UNIT.timer" >/dev/null 2>&1 || true
+  iso_ev rolled_back true
+  ISO_RB=""
+}
+
+# the dead-man: a rollback script holding exactly what this run is about to create, run by a systemd timer
+iso_arm_deadman() { # br_exists old_fwd
+  ISO_RB="$BASE/iso-rollback-$J_RUN_ID.sh"; ISO_PREV="$BASE/iso-prev-$J_RUN_ID.nft"; ISO_UNIT="rmmv-iso-deadman-$J_RUN_ID"
+  command -v systemd-run >/dev/null && command -v systemctl >/dev/null || { ISO_RB=""; iso_fail "systemd-run is missing: refusing to change the network without a dead-man timer"; }
+  if nft list table inet "$ISO_TABLE" > "$ISO_PREV" 2>/dev/null; then ISO_HAD_TABLE=1; else ISO_HAD_TABLE=0; rm -f "$ISO_PREV"; fi
+  {
+    echo '#!/bin/bash'
+    echo "nft delete table inet $ISO_TABLE 2>/dev/null"
+    [ "$ISO_HAD_TABLE" = 1 ] && echo "nft -f '$ISO_PREV' 2>/dev/null"
+    [ "$1" = 0 ] && echo "ip link set $ISO_BR down 2>/dev/null; ip link del $ISO_BR 2>/dev/null"
+    [ "$2" = 0 ] && echo "echo 0 > /proc/sys/net/ipv4/ip_forward"
+    echo "rm -f '$ISO_RB' '$ISO_PREV'"
+    echo "exit 0"
+  } > "$ISO_RB" || { ISO_RB=""; iso_fail "cannot write the rollback script"; }
+  chmod 700 "$ISO_RB"
+  systemd-run --quiet --unit="$ISO_UNIT" --on-active=180 --collect /bin/bash "$ISO_RB" >>"$LOG" 2>&1 \
+    || { rm -f "$ISO_RB" "$ISO_PREV"; ISO_RB=""; iso_fail "could not arm the dead-man timer: refusing to change the network"; }
+  iso_ev deadman "armed 180s ($ISO_UNIT)"
+}
+
+ensure_isolation() {
+  iso_ev mode "$ISO_MODE"; iso_ev rule "${J_ISO_RULE_NAME:-}"; iso_ev table "$ISO_TABLE"
+  case "$ISO_MODE" in
+    no-network)
+      iso_ev applied true; iso_ev applied_at "$(date -u +%FT%TZ)"; iso_ev note "no NIC will be created; nothing to provision on the host"
+      log "isolation: mode no-network (the VM gets no NIC)"; return 0 ;;
+    none)
+      iso_resolve
+      iso_ev bridge "${J_BRIDGE:-}"; iso_ev applied true; iso_ev applied_at "$(date -u +%FT%TZ)"
+      iso_ev note "legacy bridge $J_BRIDGE; per-VM firewall only"
+      log "isolation: mode none (bridge $J_BRIDGE, per-VM firewall with full DROP policy)"; return 0 ;;
+  esac
+  # ---- mode rule
+  local t; for t in nft ip python3 getent; do command -v "$t" >/dev/null || iso_fail "missing tool on the Proxmox host: $t"; done
+  iso_resolve
+  ISO_ROUTE_BEFORE=$(ip -4 route show default 2>/dev/null | sort)
+  iso_api_ok && ISO_API_BEFORE=1 || log "isolation: the RMM API is not reachable from this host now; it will not be required after"
+  iso_ev default_route_before "$ISO_ROUTE_BEFORE"
+  local br_exists=0 old_fwd m addr
+  if [ -e "/sys/class/net/$ISO_BR" ]; then
+    [ -d "/sys/class/net/$ISO_BR/bridge" ] || iso_fail "$ISO_BR exists but is not a bridge; not touching it"
+    br_exists=1
+    for m in "/sys/class/net/$ISO_BR/brif/"*; do
+      [ -e "$m" ] || continue
+      m=${m##*/}
+      if [ -e "/sys/class/net/$m/device" ] || ! [[ $m =~ ^(tap[0-9]+i[0-9]+|fwpr[0-9]+p[0-9]+|veth[A-Za-z0-9_.-]*)$ ]]; then
+        iso_fail "$ISO_BR has a port that is not a VM interface ($m): a physical NIC on the isolation bridge would defeat it. Remove it by hand; nothing was changed"
+      fi
+    done
+    addr=$(ip -4 -o addr show dev "$ISO_BR" 2>/dev/null | awk '{print $4}' | grep -E '^10\.213\.[0-9]+\.1/24$' | head -n 1)
+    if [ -n "$addr" ]; then ISO_GW=${addr%/*}; ISO_SUBNET=$(python3 -c 'import ipaddress,sys;print(ipaddress.ip_network(sys.argv[1],strict=False))' "$addr"); fi
+  fi
+  if [ -z "$ISO_SUBNET" ]; then
+    ISO_SUBNET=$(iso_pick_subnet) || iso_fail "no free subnet in 10.213.0.0/24 .. 10.213.9.0/24 (every one overlaps a route of this host)"
+    ISO_GW=$(python3 -c 'import ipaddress,sys;print(next(ipaddress.ip_network(sys.argv[1]).hosts()))' "$ISO_SUBNET")
+  fi
+  iso_ev subnet "$ISO_SUBNET"; iso_ev gateway "$ISO_GW"; iso_ev bridge "$ISO_BR"
+  iso_local_addrs | grep -qxF "$ISO_GW" && [ "$br_exists" = 0 ] && iso_fail "the gateway $ISO_GW is already an address of this host"
+  old_fwd=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null); old_fwd=${old_fwd:-0}
+  iso_ev ip_forward_before "$old_fwd"; iso_ev created_bridge "$([ "$br_exists" = 0 ] && echo true || echo false)"
+  # the nft file: this one table is deleted and recreated in a single transaction; no other table is read or written
+  python3 - "$ISO_BR" "$ISO_TABLE" "$ISO_SUBNET" "$old_fwd" "${ISO_ALLOW_ALL[*]}" "${ISO_PORTS[*]}" > "$W/rmm_iso.nft" <<'PY' || iso_fail "could not render the firewall table"
+import ipaddress, sys
+br, table, subnet, fwd, ips, ports = sys.argv[1:7]
+ipaddress.ip_network(subnet)
+ips = ips.split()
+for i in ips:
+    ipaddress.IPv4Network(i, strict=False)
+tcp = sorted({int(p.split("/")[1]) for p in ports.split() if p.startswith("tcp/")})
+udp = sorted({int(p.split("/")[1]) for p in ports.split() if p.startswith("udp/")})
+q = lambda v: '"%s"' % v
+out = ["table inet %s" % table, "delete table inet %s" % table, "table inet %s {" % table]
+out += ["  chain input {", "    type filter hook input priority -5; policy accept;",
+        "    iifname %s counter drop" % q(br), "  }"]
+out += ["  chain forward {", "    type filter hook forward priority -5; policy accept;",
+        "    oifname %s ct state established,related accept" % q(br)]
+dst = "{ %s }" % ", ".join(ips)
+if tcp:
+    out.append("    iifname %s ip saddr %s ip daddr %s tcp dport { %s } accept" % (q(br), subnet, dst, ", ".join(map(str, tcp))))
+if udp:
+    out.append("    iifname %s ip saddr %s ip daddr %s udp dport { %s } accept" % (q(br), subnet, dst, ", ".join(map(str, udp))))
+out += ["    iifname %s counter drop" % q(br), "    oifname %s counter drop" % q(br)]
+if fwd == "0":   # the host was not forwarding at all: keep it that way for everything that is not ours
+    out.append("    iifname != %s oifname != %s counter drop" % (q(br), q(br)))
+out += ["  }", "  chain postrouting {", "    type nat hook postrouting priority srcnat; policy accept;",
+        "    ip saddr %s oifname != %s masquerade" % (subnet, q(br)), "  }", "}"]
+print("\n".join(out))
+PY
+  nft -c -f "$W/rmm_iso.nft" >>"$LOG" 2>&1 || iso_fail "nft rejected the generated table (nothing was applied)"
+  # ---- from here on the dead-man protects the host
+  iso_arm_deadman "$br_exists" "$old_fwd"
+  if [ "$br_exists" = 0 ]; then
+    ip link add "$ISO_BR" type bridge >>"$LOG" 2>&1 || iso_fail "could not create the bridge $ISO_BR"
+    ip addr add "$ISO_GW/${ISO_SUBNET#*/}" dev "$ISO_BR" >>"$LOG" 2>&1 || iso_fail "could not address $ISO_BR"
+  elif ! ip -4 -o addr show dev "$ISO_BR" | grep -qF " $ISO_GW/"; then
+    ip addr add "$ISO_GW/${ISO_SUBNET#*/}" dev "$ISO_BR" >>"$LOG" 2>&1 || iso_fail "could not address $ISO_BR"
+  fi
+  ip link set "$ISO_BR" up >>"$LOG" 2>&1 || iso_fail "could not bring $ISO_BR up"
+  if [ "$old_fwd" = 0 ]; then echo 1 > /proc/sys/net/ipv4/ip_forward || iso_fail "could not enable ip_forward"; fi
+  nft -f "$W/rmm_iso.nft" >>"$LOG" 2>&1 || iso_fail "nft could not load the table"
+  # ---- post-check, then (and only then) cancel the dead-man
+  local route_after; route_after=$(ip -4 route show default 2>/dev/null | sort)
+  iso_ev default_route_after "$route_after"; iso_ev ip_forward_after "$(cat /proc/sys/net/ipv4/ip_forward)"
+  [ "$route_after" = "$ISO_ROUTE_BEFORE" ] || iso_fail "post-check: the default route changed; rolled back"
+  if [ "$ISO_API_BEFORE" = 1 ]; then iso_api_ok || iso_fail "post-check: the RMM API is no longer reachable from this host; rolled back"; fi
+  ip -o link show "$ISO_BR" | grep -qE '<[^>]*\bUP\b' || iso_fail "post-check: $ISO_BR is not up; rolled back"
+  iso_nft_ok || iso_fail "post-check: the table inet $ISO_TABLE is not in place as generated; rolled back"
+  ISO_COMMITTED=1
+  systemctl stop "$ISO_UNIT.timer" >>"$LOG" 2>&1 || true
+  rm -f "$ISO_RB" "$ISO_PREV"
+  iso_ev api_reachable "$([ "$ISO_API_BEFORE" = 1 ] && echo true || echo not-required)"
+  iso_ev applied true; iso_ev applied_at "$(date -u +%FT%TZ)"
+  log "isolation: $ISO_BR $ISO_GW/${ISO_SUBNET#*/} up, table inet $ISO_TABLE loaded (allow: ${ISO_ALLOW_ALL[*]}; ports: ${ISO_PORTS[*]}); dead-man cancelled"
+}
 
 # ---------------------------------------------------------------- vm helpers
 in_range() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge "$J_VMID_MIN" ] && [ "$1" -le "$J_VMID_MAX" ]; }
@@ -371,6 +624,18 @@ sweep_orphans() {
   log "sweep done: $n_vm VM(s), $n_vol volume(s), $n_fw firewall file(s), $n_mnt mount(s)"
   ev_add "sweep vm=$n_vm vol=$n_vol fw=$n_fw mnt=$n_mnt"
 }
+
+if [ "$MODE" = provision ]; then
+  need_go
+  ensure_isolation
+  case "$ISO_MODE" in
+    rule) obs="bridge $ISO_BR $ISO_GW, subnet $ISO_SUBNET, table inet $ISO_TABLE in place; allow ${ISO_ALLOW_ALL[*]} ports ${ISO_PORTS[*]}; INPUT from $ISO_BR dropped" ;;
+    *) obs="mode $ISO_MODE: nothing to provision on the host" ;;
+  esac
+  chk isolation_applied pass "isolation network provisioned and proven on this host, no VM created" "$obs" "table=$ISO_TABLE"
+  ev_add "provision mode=$ISO_MODE subnet=${ISO_SUBNET:-none}"
+  RESULT_STATUS=ok; RESULT_MSG="isolation network ready: ${ISO_SUBNET:-no host network needed}"; exit 0
+fi
 
 sweep_orphans
 if [ "$MODE" = sweep ]; then RESULT_STATUS=ok; RESULT_MSG="sweep finished: $EVID"; exit 0; fi
@@ -493,6 +758,10 @@ FREE_AFTER=$(python3 -c 'import sys;t,a,n=map(int,sys.argv[1:4]);print(int(100*(
 [ "$FREE_AFTER" -ge "$FREEPCT" ] || die "refused: storage $J_STORAGE would have ${FREE_AFTER}% free after allocating $NEED_GB GB (minimum ${FREEPCT}%)"
 ev_add "snapshot=${J_SNAPSHOT_ID:0:12} files=$EXPECT_COUNT bytes=$EXPECT_BYTES zvol_gb=$NEED_GB pool_free_after=${FREE_AFTER}%"
 
+# ---- the isolation network, automatic: idempotent, fails safe, rolls back what this run created
+need_go
+ensure_isolation
+
 # ---- pick a free VM id inside the reserved range
 pick_vmid() {
   local taken v
@@ -515,22 +784,22 @@ VM_NAME="rmmv-$J_RUN_ID-${HOSTSLUG:-host}"
 VM_TAG="rmmv-run=$J_RUN_ID;t=$(date +%s)"
 post_json "{\"phase\":\"vm\",\"vmid\":$CAND,\"vm_name\":$(json_str "$VM_NAME")}" || die "the server refused VM id $CAND (taken by another active run?)"
 
-# ---- firewall inputs: resolve the RMM hosts; the resolved addresses are recorded as evidence
-RMM_IPS=()
-while IFS= read -r h; do
-  [ -n "$h" ] || continue
-  if [[ $h =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then RMM_IPS+=("$h"); continue; fi
-  while read -r ip _; do [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && RMM_IPS+=("$ip"); done < <(getent ahostsv4 "$h" 2>/dev/null)
-done <<< "${J_RMM_HOSTS:-}"
-mapfile -t RMM_IPS < <(printf '%s\n' "${RMM_IPS[@]}" | sort -u)
-[ "${#RMM_IPS[@]}" -gt 0 ] && [ -n "${RMM_IPS[0]}" ] || die "could not resolve any RMM host from: ${J_RMM_HOSTS//$'\n'/, }"
-mapfile -t DNS_ALLOW <<< "${J_DNS_ALLOW:-}"
-[ -n "${DNS_ALLOW[0]:-}" ] || DNS_ALLOW=(8.8.8.8)
-for d in "${DNS_ALLOW[@]}"; do [[ $d =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad DNS server in the job"; done
-read -r VM_IP VM_PREFIX < <(python3 -c 'import ipaddress,sys
+# ---- addresses: the allow set was resolved by ensure_isolation; derive the guest's address and DNS server
+VM_DNS=""
+for d in "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}"; do VM_DNS=$d; break; done
+# a DNS server is the first allowed single address that is a well-known resolver, else the first one
+for d in "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}"; do case $d in 8.8.8.8|8.8.4.4|1.1.1.1|9.9.9.9) VM_DNS=$d; break ;; esac; done
+VM_IP=""; VM_PREFIX=""; VM_GW=""; NET_BRIDGE=""
+case "$ISO_MODE" in
+  rule) VM_NET="$ISO_SUBNET"; VM_GW="$ISO_GW"; NET_BRIDGE="$ISO_BR" ;;
+  none) VM_NET="$J_CIDR"; VM_GW="$J_GATEWAY"; NET_BRIDGE="$J_BRIDGE" ;;
+esac
+if [ "$ISO_MODE" != no-network ]; then
+  read -r VM_IP VM_PREFIX < <(python3 -c 'import ipaddress,sys
 n=ipaddress.ip_network(sys.argv[1]); i=n.network_address+10+int(sys.argv[2])-int(sys.argv[3])
 assert i in n and i!=n.broadcast_address and str(i)!=sys.argv[4]
-print(i, n.prefixlen)' "$J_CIDR" "$CAND" "$J_VMID_MIN" "$J_GATEWAY") || die "cannot derive a guest address from $J_CIDR"
+print(i, n.prefixlen)' "$VM_NET" "$CAND" "$J_VMID_MIN" "$VM_GW") || die "cannot derive a guest address from $VM_NET"
+fi
 MGMT_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ $MGMT_IP =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "cannot determine the Proxmox management address"
 
@@ -539,72 +808,105 @@ need_go
 VMID=$CAND
 log "cloning template $J_TEMPLATE_VMID to $VMID ($VM_NAME)"
 bg qm clone "$J_TEMPLATE_VMID" "$VMID" --name "$VM_NAME" --full 0 >>"$LOG" 2>&1 || die "qm clone failed"
-qm set "$VMID" --onboot 0 --description "$VM_TAG" --cores "${J_CORES:-2}" --memory "${J_MEMORY_MB:-4096}" \
-  --net0 "virtio,bridge=$J_BRIDGE,firewall=1" --ipconfig0 "ip=$VM_IP/$VM_PREFIX,gw=$J_GATEWAY" \
-  --nameserver "${DNS_ALLOW[0]}" >>"$LOG" 2>&1 || die "qm set failed"
-for n in $(qm config "$VMID" | sed -n 's/^\(net[0-9]\+\):.*/\1/p'); do
-  [ "$n" = net0 ] && continue
-  qm set "$VMID" --delete "$n" >>"$LOG" 2>&1 || die "could not remove $n"
-done
+qm set "$VMID" --onboot 0 --description "$VM_TAG" --cores "${J_CORES:-2}" --memory "${J_MEMORY_MB:-4096}" >>"$LOG" 2>&1 || die "qm set failed"
+if [ "$ISO_MODE" = no-network ]; then
+  # no NIC at all: the template's NICs and its network cloud-init settings are removed; the guest agent
+  # still works (virtio-serial), the guest simply has nothing to talk to
+  for n in $(qm config "$VMID" | sed -n 's/^\(net[0-9]\+\):.*/\1/p'); do
+    qm set "$VMID" --delete "$n" >>"$LOG" 2>&1 || die "could not remove $n"
+  done
+  for n in $(qm config "$VMID" | sed -n 's/^\(ipconfig[0-9]\+\|nameserver\|searchdomain\):.*/\1/p'); do
+    qm set "$VMID" --delete "$n" >>"$LOG" 2>&1 || die "could not remove $n"
+  done
+else
+  qm set "$VMID" --net0 "virtio,bridge=$NET_BRIDGE,firewall=1" --ipconfig0 "ip=$VM_IP/$VM_PREFIX,gw=$VM_GW" \
+    ${VM_DNS:+--nameserver "$VM_DNS"} >>"$LOG" 2>&1 || die "qm set (network) failed"
+  for n in $(qm config "$VMID" | sed -n 's/^\(net[0-9]\+\):.*/\1/p'); do
+    [ "$n" = net0 ] && continue
+    qm set "$VMID" --delete "$n" >>"$LOG" 2>&1 || die "could not remove $n"
+  done
+fi
 
-# ---- the firewall file: deny everything, allow DNS to the allowed servers and HTTPS to the RMM hosts only
+# ---- the per-VM firewall file: deny everything; allow only the rule's addresses on the rule's ports
 FW_FILE="/etc/pve/firewall/$VMID.fw"
 {
   echo "[OPTIONS]"
   echo "enable: 1"
   echo "policy_in: DROP"
   echo "policy_out: DROP"
-  echo "ipfilter: 1"
-  echo "macfilter: 1"
-  echo
-  echo "[IPSET ipfilter-net0]"
-  echo "$VM_IP"
-  echo
-  echo "[IPSET rmmv-rmm]"
-  printf '%s\n' "${RMM_IPS[@]}"
+  if [ "$ISO_MODE" != no-network ]; then
+    echo "ipfilter: 1"
+    echo "macfilter: 1"
+    echo
+    echo "[IPSET ipfilter-net0]"
+    echo "$VM_IP"
+    echo
+    echo "[IPSET rmmv-allow]"
+    printf '%s\n' "${ISO_ALLOW_ALL[@]}"
+  fi
   echo
   echo "[RULES]"
-  for d in "${DNS_ALLOW[@]}"; do
-    echo "OUT ACCEPT -dest $d -p udp -dport 53"
-    echo "OUT ACCEPT -dest $d -p tcp -dport 53"
-    echo "OUT ACCEPT -dest $d -p icmp"
-  done
-  echo "OUT ACCEPT -dest +rmmv-rmm -p tcp -dport 443"
+  if [ "$ISO_MODE" != no-network ]; then
+    for pp in "${ISO_PORTS[@]}"; do echo "OUT ACCEPT -dest +rmmv-allow -p ${pp%/*} -dport ${pp#*/}"; done
+  fi
   echo "OUT DROP"
   echo "IN DROP"
 } > "$FW_FILE" || die "could not write $FW_FILE"
-NET0_MAC=$(qm config "$VMID" | sed -n 's/^net0: virtio=\([0-9A-Fa-f:]*\),.*/\1/p')
-[[ $NET0_MAC =~ ^[0-9A-Fa-f:]{17}$ ]] || die "cannot read the NIC's MAC address"
-NET0_SPEC="virtio=$NET0_MAC,bridge=$J_BRIDGE,firewall=1"   # later changes keep the MAC (cloud-init may match on it)
-ev_add "vmid=$VMID ip=$VM_IP rmm_ips=${RMM_IPS[*]}"
+NET0_SPEC=""
+if [ "$ISO_MODE" != no-network ]; then
+  NET0_MAC=$(qm config "$VMID" | sed -n 's/^net0: virtio=\([0-9A-Fa-f:]*\),.*/\1/p')
+  [[ $NET0_MAC =~ ^[0-9A-Fa-f:]{17}$ ]] || die "cannot read the NIC's MAC address"
+  NET0_SPEC="virtio=$NET0_MAC,bridge=$NET_BRIDGE,firewall=1"   # later changes keep the MAC (cloud-init may match on it)
+fi
+ev_add "vmid=$VMID iso=$ISO_MODE ip=${VM_IP:-none} allow=${ISO_ALLOW_ALL[*]-}"
 CFG=$(qm config "$VMID")
 if printf '%s\n' "$CFG" | grep -q "^name: $VM_NAME\$" && ! printf '%s\n' "$CFG" | grep -q '^onboot: 1'; then
-  chk vm_created pass "linked clone of template $J_TEMPLATE_VMID named $VM_NAME, onboot 0" "vm $VMID ($VM_NAME) exists, ip $VM_IP, tag $VM_TAG"
+  chk vm_created pass "linked clone of template $J_TEMPLATE_VMID named $VM_NAME, onboot 0" "vm $VMID ($VM_NAME) exists, ip ${VM_IP:-none (no NIC)}, tag $VM_TAG"
 else
   chk vm_created fail "linked clone named $VM_NAME, onboot 0" "vm $VMID does not look as expected"; die "VM verification failed"
 fi
 
-# ---- host-side firewall check
-fw_host_check() { # -> 0 ok ; prints what was observed
-  local obs="" ok=1 st
-  st=$(pve-firewall status 2>&1 | head -n 1)
-  case "$st" in *enabled/running*) obs+="pve-firewall: $st; " ;; *) obs+="pve-firewall: ${st:-no answer}; "; ok=0 ;; esac
+# ---- host-side firewall + isolation check
+fw_host_check() { # -> 0 ok ; sets FW_OBS and ISO_OBS (what was observed)
+  local obs="" ok=1 st nets
   local cfg; cfg=$(qm config "$VMID")
-  grep -q '^net0: .*firewall=1' <<<"$cfg" && obs+="net0 firewall=1; " || { obs+="net0 firewall=1 MISSING; "; ok=0; }
-  [ "$(grep -c '^net[0-9]' <<<"$cfg")" = 1 ] && obs+="one NIC; " || { obs+="more than one NIC; "; ok=0; }
+  nets=$(grep -c '^net[0-9]' <<<"$cfg")
+  if [ "$ISO_MODE" = no-network ]; then
+    [ "$nets" = 0 ] && obs+="no NIC (no net0); " || { obs+="$nets NIC(s) present, expected none; "; ok=0; }
+  else
+    st=$(pve-firewall status 2>&1 | head -n 1)
+    case "$st" in *enabled/running*) obs+="pve-firewall: $st; " ;; *) obs+="pve-firewall: ${st:-no answer}; "; ok=0 ;; esac
+    grep -q '^net0: .*firewall=1' <<<"$cfg" && obs+="net0 firewall=1; " || { obs+="net0 firewall=1 MISSING; "; ok=0; }
+    grep -q "^net0: .*bridge=$NET_BRIDGE\(,\|\$\)" <<<"$cfg" && obs+="net0 on $NET_BRIDGE; " || { obs+="net0 is not on $NET_BRIDGE; "; ok=0; }
+    [ "$nets" = 1 ] && obs+="one NIC; " || { obs+="more than one NIC; "; ok=0; }
+  fi
   grep -q '^scsi1:' <<<"$cfg" && { obs+="data disk attached; "; ok=0; } || true
-  local opt; opt=$(sed -n '/^\[OPTIONS\]/,/^$/p' "$FW_FILE" | tr '\n' ' ')
-  for need in "enable: 1" "policy_in: DROP" "policy_out: DROP" "ipfilter: 1" "macfilter: 1"; do
+  local opt need; opt=$(sed -n '/^\[OPTIONS\]/,/^$/p' "$FW_FILE" | tr '\n' ' ')
+  for need in "enable: 1" "policy_in: DROP" "policy_out: DROP"; do
     [[ $opt == *"$need"* ]] || { obs+="fw option '$need' missing; "; ok=0; }
   done
+  if [ "$ISO_MODE" != no-network ]; then
+    for need in "ipfilter: 1" "macfilter: 1"; do [[ $opt == *"$need"* ]] || { obs+="fw option '$need' missing; "; ok=0; }; done
+  fi
   FW_OBS=$obs
+  # isolation (host side)
+  ISO_OBS="mode $ISO_MODE; "
+  case "$ISO_MODE" in
+    rule)
+      if iso_nft_ok; then ISO_OBS+="table inet $ISO_TABLE in place with the allow set (${ISO_ALLOW_ALL[*]}); "; else ISO_OBS+="table inet $ISO_TABLE missing or changed; "; ok=0; fi
+      ip -o link show "$ISO_BR" 2>/dev/null | grep -qE '<[^>]*\bUP\b' && ISO_OBS+="$ISO_BR up ($ISO_GW, $ISO_SUBNET); " || { ISO_OBS+="$ISO_BR not up; "; ok=0; } ;;
+    no-network) ISO_OBS+="VM config has no net device; " ;;
+    none) ISO_OBS+="legacy bridge $J_BRIDGE; per-VM firewall DROP policy; " ;;
+  esac
   [ "$ok" = 1 ]
 }
 if fw_host_check; then
-  chk firewall pass "datacenter firewall running; VM firewall enabled, policy_in/out DROP, ipfilter+macfilter, one NIC with firewall=1; only DNS(${DNS_ALLOW[*]}) and tcp/443 to the RMM hosts allowed" \
-    "$FW_OBS" "rmmv-rmm=${RMM_IPS[*]}"
+  chk firewall pass "VM firewall enabled with policy_in/out DROP; only the isolation allow set (${ISO_ALLOW_ALL[*]-none}; ${ISO_PORTS[*]-no ports}) allowed out" "$FW_OBS" "rmmv-allow=${ISO_ALLOW_ALL[*]-}"
+  chk isolation_applied pass "isolation mode $ISO_MODE applied on the host and on the VM before it starts" "$ISO_OBS$FW_OBS" "rule=${J_ISO_RULE_NAME:-}; bridge=${NET_BRIDGE:-none}; subnet=${ISO_SUBNET:-none}"
 else
-  chk firewall fail "firewall enabled and enforced" "$FW_OBS"; die "host-side firewall check failed; no data was attached"
+  chk firewall fail "firewall enabled and enforced" "$FW_OBS"
+  chk isolation_applied fail "isolation mode $ISO_MODE applied on the host and on the VM" "$ISO_OBS$FW_OBS"
+  die "host-side firewall/isolation check failed; no data was attached"
 fi
 
 # ---- guest helpers (qemu guest agent)
@@ -629,7 +931,7 @@ agent_wait() { # seconds
   done
   return 1
 }
-fw_loaded() { local s; s=$(iptables-save 2>/dev/null); grep -qE "tap${VMID}i0|fwbr${VMID}i0|fwln${VMID}i0" <<<"$s"; }
+fw_loaded() { local s; [ "$ISO_MODE" = no-network ] && return 0; s=$(iptables-save 2>/dev/null); grep -qE "tap${VMID}i0|fwbr${VMID}i0|fwln${VMID}i0" <<<"$s"; }
 # one TCP connect from inside the guest: rc 0 connected, 1 blocked/refused/timeout, 2 probe tool unusable
 gprobe() { # host port
   local rc
@@ -647,34 +949,115 @@ gdns_udp() { # server
   case $? in 0) return 0 ;; 99) return 3 ;; *) return 1 ;; esac
 }
 
+# is this IPv4 covered by the allow set (single addresses and CIDRs)?
+iso_covered() { # ip
+  python3 -c 'import ipaddress,sys
+ip=ipaddress.ip_address(sys.argv[1])
+sys.exit(0 if any(ip in ipaddress.ip_network(n, strict=False) for n in sys.argv[2:]) else 1)' "$1" ${ISO_ALLOW_ALL[@]+"${ISO_ALLOW_ALL[@]}"}
+}
+# a public address the rule does NOT allow (used as the 'must be blocked' control)
+iso_outsider() { local c; for c in 1.1.1.1 9.9.9.9 208.67.222.222 4.2.2.2; do iso_covered "$c" || { printf '%s' "$c"; return 0; }; done; return 1; }
+iso_known_dns() { local d; for d in "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}"; do case $d in 8.8.8.8|8.8.4.4|1.1.1.1|9.9.9.9) printf '%s' "$d"; return 0 ;; esac; done; return 1; }
+iso_port_allowed() { local p; for p in "${ISO_PORTS[@]+"${ISO_PORTS[@]}"}"; do [ "$p" = "$1" ] && return 0; done; return 1; }
+
 selftest() { # label ; sets ST_OBS ; rc 0 = every allowed path works and every forbidden path is blocked
-  local label=$1 ok=1 obs="" h ip rc
-  # allowed: HTTPS to every RMM host (the positive controls: they also prove the probe tool works)
-  while IFS= read -r h; do
-    [ -n "$h" ] || continue
-    if gprobe "$h" 443; then
-      if [ "$J_OS" = windows ]; then obs+="allow https://$h OK (tcp); "
-      else
-        gx 30 sh -c 'command -v curl >/dev/null || exit 99; curl -sS -o /dev/null --max-time 15 "https://$0/"' "$h" >/dev/null; rc=$?
-        case $rc in 0) obs+="allow https://$h OK; " ;; 99) obs+="allow https://$h OK (tcp; no curl in guest); " ;; *) obs+="allow https://$h FAILED (curl exit $rc); "; ok=0 ;; esac
-      fi
-    else obs+="allow https://$h FAILED; "; ok=0; fi
-  done <<< "$J_RMM_HOSTS"
-  for ip in "${DNS_ALLOW[@]}"; do
-    if gprobe "$ip" 53; then obs+="allow dns-tcp $ip OK; "; else obs+="allow dns-tcp $ip FAILED; "; ok=0; fi
-    gdns_udp "$ip"; rc=$?
-    case $rc in 0) obs+="allow dns-udp $ip OK; " ;; 3) obs+="dns-udp $ip not tested (no tool in guest); " ;; *) obs+="allow dns-udp $ip FAILED; "; ok=0 ;; esac
-  done
+  local label=$1 ok=1 obs="" h ip rc port pos=0 n=0 out p
+  if [ "$ISO_MODE" != no-network ]; then
+    # allowed: every allowed host name (resolved by the GUEST, so its DNS path is proven too) on its first allowed tcp port
+    port=""; for p in "${ISO_PORTS[@]}"; do [ "$p" = tcp/443 ] && port=443; done
+    [ -n "$port" ] || for p in "${ISO_PORTS[@]}"; do [[ $p == tcp/* ]] && { port=${p#tcp/}; break; }; done
+    if [ -n "$port" ]; then
+      for h in "${ISO_HOSTS[@]+"${ISO_HOSTS[@]}"}"; do
+        if gprobe "$h" "$port"; then
+          pos=$((pos+1)); obs+="allow $h:$port OK; "
+          if [ "$port" = 443 ] && [ "$J_OS" != windows ]; then
+            gx 30 sh -c 'command -v curl >/dev/null || exit 99; curl -sS -o /dev/null --max-time 15 "https://$0/"' "$h" >/dev/null; rc=$?
+            case $rc in 0) obs+="allow https://$h OK; " ;; 99) obs+="(no curl in guest); " ;; *) obs+="allow https://$h FAILED (curl exit $rc); "; ok=0 ;; esac
+          fi
+        else obs+="allow $h:$port FAILED; "; ok=0; fi
+      done
+    fi
+    # allowed: DNS to the single addresses of the rule (at most 4 probed). Well-known resolvers MUST answer; any other
+    # address may legitimately not run a DNS server, so it only counts as informational.
+    if iso_port_allowed tcp/53; then
+      for ip in "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}"; do
+        n=$((n+1)); [ "$n" -le 4 ] || break
+        if gprobe "$ip" 53; then pos=$((pos+1)); obs+="allow dns-tcp $ip OK; "
+        else
+          case $ip in 8.8.8.8|8.8.4.4|1.1.1.1|9.9.9.9) obs+="allow dns-tcp $ip FAILED; "; ok=0 ;; *) obs+="dns-tcp $ip no answer (not a known resolver; informational); " ;; esac
+        fi
+      done
+    fi
+    if iso_port_allowed udp/53 && ip=$(iso_known_dns); then
+      gdns_udp "$ip"; rc=$?
+      case $rc in 0) pos=$((pos+1)); obs+="allow dns-udp $ip OK; " ;; 3) obs+="dns-udp $ip not tested (no tool in guest); " ;; *) obs+="allow dns-udp $ip FAILED; "; ok=0 ;; esac
+    fi
+    [ "$pos" -gt 0 ] || { obs+="NO allowed path could be proven (positive control missing); "; ok=0; }
+  fi
   # forbidden: must all be blocked (rc 1). rc 2 (tool unusable) or 0 (reachable) is a failure.
-  local t
-  for t in "1.1.1.1 443" "1.1.1.1 53" "10.0.0.1 443" "192.168.1.1 443" "$MGMT_IP 8006" "$MGMT_IP 22"; do
+  local t outsider
+  outsider=$(iso_outsider) || outsider=""
+  local -a forb=("10.0.0.1 443" "192.168.1.1 443" "$MGMT_IP 8006" "$MGMT_IP 22")
+  [ -n "$outsider" ] && forb=("$outsider 443" "$outsider 53" "${forb[@]}")
+  [ "$ISO_MODE" = rule ] && forb+=("$ISO_GW 8006" "$ISO_GW 22")
+  ip=""; for ip in "${ISO_SINGLES[@]+"${ISO_SINGLES[@]}"}"; do break; done
+  # an allowed address on a port the rule does not allow
+  if [ -n "$ip" ] && ! iso_port_allowed tcp/25; then forb+=("$ip 25"); fi
+  for t in "${forb[@]}"; do
     # shellcheck disable=SC2086
     gprobe $t; rc=$?
     case $rc in 1) obs+="block ${t// /:} OK; " ;; 0) obs+="block ${t// /:} REACHABLE; "; ok=0 ;; *) obs+="block ${t// /:} NOT TESTABLE; "; ok=0 ;; esac
   done
-  gdns_udp 1.1.1.1; rc=$?
-  case $rc in 1) obs+="block dns-udp 1.1.1.1 OK; " ;; 0) obs+="block dns-udp 1.1.1.1 REACHABLE; "; ok=0 ;; *) obs+="dns-udp 1.1.1.1 not tested (no tool in guest); " ;; esac
+  if [ -n "$outsider" ]; then
+    gdns_udp "$outsider"; rc=$?
+    case $rc in 1) obs+="block dns-udp $outsider OK; " ;; 0) obs+="block dns-udp $outsider REACHABLE; "; ok=0 ;; *) obs+="dns-udp $outsider not tested (no tool in guest); " ;; esac
+  fi
   ST_OBS="[$label] $obs"
+  [ "$ok" = 1 ]
+}
+
+# the isolation self-test proper: what the OWNER asked to see, stated explicitly.
+#   rule / none : a well-known allowed DNS server (8.8.8.8 when allowed) answers; a non-allowed address does not.
+#   no-network  : the guest has no network interface at all and cannot reach anything.
+iso_selftest() { # label ; sets IS_OBS ; rc 0 = ok
+  local label=$1 ok=1 obs="" n rc ip out outsider
+  if [ "$ISO_MODE" = no-network ]; then
+    if [ "$J_OS" = windows ]; then
+      n=$(gx 40 powershell.exe -NoProfile -NonInteractive -Command '(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne "Not Present" } | Measure-Object).Count' | tr -d '\r\n ')
+    else
+      n=$(gx 20 sh -c 'n=0; for i in /sys/class/net/*; do [ "${i##*/}" = lo ] || n=$((n+1)); done; echo $n' | tr -d ' \n')
+    fi
+    if [ "$n" = 0 ]; then obs+="guest has no network interface (0 besides loopback); "; else obs+="guest reports '${n:-no answer}' network interface(s), expected 0; "; ok=0; fi
+    [ "$(qm config "$VMID" | grep -c '^net[0-9]')" = 0 ] && obs+="VM config has no net device; " || { obs+="VM config has a net device; "; ok=0; }
+    for t in "1.1.1.1 443" "8.8.8.8 53" "$MGMT_IP 22" "$MGMT_IP 8006"; do
+      # shellcheck disable=SC2086
+      gprobe $t; rc=$?
+      case $rc in 1) obs+="unreachable ${t// /:} OK; " ;; 0) obs+="${t// /:} REACHABLE; "; ok=0 ;; *) obs+="${t// /:} NOT TESTABLE; "; ok=0 ;; esac
+    done
+  else
+    if ip=$(iso_known_dns); then
+      if iso_port_allowed tcp/53; then
+        if gprobe "$ip" 53; then obs+="allowed DNS $ip works (tcp/53); "; else obs+="allowed DNS $ip does NOT work (tcp/53); "; ok=0; fi
+      fi
+      if iso_port_allowed udp/53; then
+        gdns_udp "$ip"; rc=$?
+        case $rc in 0) obs+="allowed DNS $ip answers over udp/53; " ;; 3) obs+="udp/53 not tested (no dns tool in guest); " ;; *) obs+="allowed DNS $ip gives NO answer over udp/53; "; ok=0 ;; esac
+      fi
+    else
+      obs+="no well-known DNS server in the rule; DNS control skipped; "
+    fi
+    outsider=$(iso_outsider) || outsider=""
+    if [ -n "$outsider" ]; then
+      gprobe "$outsider" 443; rc=$?
+      case $rc in 1) obs+="non-allowed $outsider:443 blocked; " ;; 0) obs+="non-allowed $outsider:443 REACHABLE; "; ok=0 ;; *) obs+="non-allowed $outsider:443 NOT TESTABLE; "; ok=0 ;; esac
+    else obs+="no outsider address to test; "; ok=0; fi
+    if [ "$ISO_MODE" = rule ]; then
+      out=$(nft list chain inet "$ISO_TABLE" forward 2>/dev/null | grep -E "iifname \"$ISO_BR\" counter" | head -n 1)
+      [ -n "$out" ] && obs+="host drop rule in place ($out); " || { obs+="host drop rule for $ISO_BR missing; "; ok=0; }
+      nft list chain inet "$ISO_TABLE" input 2>/dev/null | grep -q "iifname \"$ISO_BR\" counter" && obs+="INPUT from $ISO_BR dropped; " || { obs+="INPUT drop for $ISO_BR missing; "; ok=0; }
+    fi
+  fi
+  IS_OBS="[$label] $obs"
   [ "$ok" = 1 ]
 }
 
@@ -686,12 +1069,16 @@ agent_wait 300 || { chk boot_guest_agent fail "qm agent ping answers within 300 
 # the firewall daemon applies a new VM's rules within ~10 s of its tap device appearing
 for i in $(seq 1 24); do fw_loaded && break; sleep 5; done
 fw_loaded || { ST_OBS="no iptables chains for VM $VMID: the firewall rules are not loaded"; chk firewall_selftest fail "rules loaded and enforced" "$ST_OBS"; die "firewall rules were not loaded; no data was attached"; }
-sleep 15
+[ "$ISO_MODE" = no-network ] || sleep 15
+SELF_OK=1
 if selftest "before data"; then ST1="$ST_OBS"; else
-  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"
-  die "firewall self-test failed; no data was attached"
+  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"; SELF_OK=0
 fi
-log "firewall self-test passed (before data)"
+if iso_selftest "before data"; then IS1="$IS_OBS"; else
+  chk isolation_selftest fail "isolation mode $ISO_MODE behaves as configured" "$IS_OBS"; SELF_OK=0
+fi
+[ "$SELF_OK" = 1 ] || die "firewall / isolation self-test failed; no data was attached"
+log "firewall and isolation self-tests passed (before data)"
 
 # ---- the data volume: restic restore on THIS host into a fresh zvol
 need_go
@@ -720,22 +1107,30 @@ fi
 unmount_data
 need_go
 bg qm set "$VMID" --scsi1 "$DATA_VOL,backup=0,discard=on" >>"$LOG" 2>&1 || die "could not attach the data volume"
-# boot with the NIC link DOWN until the firewall rules of this boot are loaded and re-tested
-qm set "$VMID" --net0 "$NET0_SPEC,link_down=1" >>"$LOG" 2>&1 || die "could not cut the NIC link before boot"
+# boot with the NIC link DOWN until the firewall rules of this boot are loaded and re-tested (no NIC: nothing to cut)
+if [ "$ISO_MODE" != no-network ]; then qm set "$VMID" --net0 "$NET0_SPEC,link_down=1" >>"$LOG" 2>&1 || die "could not cut the NIC link before boot"; fi
 bg qm start "$VMID" >>"$LOG" 2>&1 || die "qm start failed (with data)"
 if agent_wait 300; then BOOT_OBS="guest agent answered after boot with data (and before it)"; else
   chk boot_guest_agent fail "qm agent ping answers within 300 s" "no answer from the guest agent after attaching the data"; die "guest agent never answered (with data)"
 fi
 for i in $(seq 1 24); do fw_loaded && break; sleep 5; done
-sleep 15
-qm set "$VMID" --net0 "$NET0_SPEC" >>"$LOG" 2>&1 || die "could not restore the NIC link"
-sleep 5
+if [ "$ISO_MODE" != no-network ]; then
+  sleep 15
+  qm set "$VMID" --net0 "$NET0_SPEC" >>"$LOG" 2>&1 || die "could not restore the NIC link"
+  sleep 5
+fi
+SELF_OK=1
 if selftest "after data"; then
   chk firewall_selftest pass "allowed paths work, every other path is blocked, before and after the data was attached" "$ST1 || $ST_OBS"
 else
-  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"
-  die "firewall self-test failed after the data was attached; the VM is destroyed"
+  chk firewall_selftest fail "allowed paths work, every other path is blocked" "$ST_OBS"; SELF_OK=0
 fi
+if iso_selftest "after data"; then
+  chk isolation_selftest pass "isolation mode $ISO_MODE behaves as configured, before and after the data was attached" "$IS1 || $IS_OBS"
+else
+  chk isolation_selftest fail "isolation mode $ISO_MODE behaves as configured" "$IS_OBS"; SELF_OK=0
+fi
+[ "$SELF_OK" = 1 ] || die "firewall / isolation self-test failed after the data was attached; the VM is destroyed"
 chk boot_guest_agent pass "qm agent ping answers within 300 s" "$BOOT_OBS"
 
 # ---- inside the guest: mount the data read-only

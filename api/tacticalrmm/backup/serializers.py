@@ -12,6 +12,7 @@ from .models import (
     BackupPolicy,
     BackupPolicyHostOverride,
     BackupRun,
+    IsolationRule,
     RestoreJob,
     StorageBackend,
     ValidationHost,
@@ -503,8 +504,14 @@ class ValidationHostSerializer(serializers.ModelSerializer):
             "max_concurrent", "disk_quota_gb", "min_free_pct", "rmm_hosts", "dns_allow", "enabled",
             "mode", "ssh_host", "ssh_port", "ssh_user", "ssh_key_enc", "has_ssh_key", "ssh_fingerprint",
             "last_direct_ok", "last_direct_error", "created_time", "modified_time",
+            "restore_vmid_min", "restore_vmid_max", "scratch_dir", "scratch_quota_gb", "iso_state", "iso_last_error",
         ]
-        read_only_fields = ["id", "created_time", "modified_time", "last_direct_ok", "last_direct_error"]
+        # bridge / cidr / gateway are legacy (isolation mode 'none' of hosts set up by hand): kept, shown, never
+        # written through the API any more. iso_state / iso_last_error are what the runner reports.
+        read_only_fields = [
+            "id", "created_time", "modified_time", "last_direct_ok", "last_direct_error",
+            "bridge", "cidr", "gateway", "iso_state", "iso_last_error",
+        ]
         extra_kwargs = {
             "ssh_key_enc": {"write_only": True, "required": False, "allow_blank": True},
             "agent_id": {"required": False, "allow_blank": True},
@@ -556,9 +563,10 @@ class ValidationHostSerializer(serializers.ModelSerializer):
 
     validate_storage = validate_node
 
-    def validate_bridge(self, v):
-        if not _BRIDGE.match(v):
-            raise serializers.ValidationError("Must look like vmbr9.")
+    def validate_scratch_dir(self, v):
+        v = (v or "").strip()
+        if not re.match(r"^/[A-Za-z0-9_./-]{1,200}$", v) or ".." in v.split("/") or v.rstrip("/") in ("", "/etc", "/var", "/root", "/usr"):
+            raise serializers.ValidationError("An absolute directory of its own, e.g. /var/lib/rmmv-scratch.")
         return v
 
     def validate_agent_id(self, v):
@@ -587,17 +595,18 @@ class ValidationHostSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         g = lambda k: _eff(self, attrs, k)  # noqa: E731
-        try:
-            net = ipaddress.IPv4Network(g("cidr"), strict=True)
-        except (ValueError, TypeError):
-            raise serializers.ValidationError({"cidr": "Must be an IPv4 network like 10.99.0.0/24."})
-        if net.prefixlen > 28 or net.prefixlen < 16:
-            raise serializers.ValidationError({"cidr": "Prefix must be between /16 and /28."})
-        if _ipv4(g("gateway"), "gateway") not in net:
-            raise serializers.ValidationError({"gateway": "The gateway must be inside cidr."})
         lo, hi = g("vmid_min"), g("vmid_max")
         if not (100 <= lo <= hi <= 999999999) or hi - lo > 99:
             raise serializers.ValidationError({"vmid_max": "Range must be inside 100.. and at most 100 ids wide."})
+        rlo, rhi = g("restore_vmid_min"), g("restore_vmid_max")
+        if not (100 <= rlo <= rhi <= 999999999) or rhi - rlo > 99:
+            raise serializers.ValidationError({"restore_vmid_max": "Range must be inside 100.. and at most 100 ids wide."})
+        if rlo <= hi and lo <= rhi:
+            raise serializers.ValidationError(
+                {"restore_vmid_min": "The kept-VM range must not overlap the validation range (the sweep would destroy kept VMs)."}
+            )
+        if not 1 <= g("scratch_quota_gb") <= 100000:
+            raise serializers.ValidationError({"scratch_quota_gb": "Between 1 and 100000."})
         if not 1 <= g("max_concurrent") <= 4:
             raise serializers.ValidationError({"max_concurrent": "Between 1 and 4."})
         if not 10 <= g("min_free_pct") <= 90:
@@ -620,6 +629,120 @@ class ValidationHostSerializer(serializers.ModelSerializer):
         # a blank key on update means 'keep'; never overwrite the stored key with ''
         if self.instance is not None and not attrs.get("ssh_key_enc"):
             attrs.pop("ssh_key_enc", None)
+        return attrs
+
+
+ISO_PORT_PROTOS = ("tcp", "udp")
+MAX_ISO_ENTRIES = 100
+_FORBIDDEN_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "0.0.0.0/8")]
+
+
+def clean_iso_ips(value) -> list:
+    out = []
+    for v in _str_list(value, "allow_ips"):
+        try:
+            net = ipaddress.IPv4Network(v, strict=False)
+        except ValueError:
+            raise serializers.ValidationError(f"{v!r} is not an IPv4 address or CIDR.")
+        if net.prefixlen < 8:
+            raise serializers.ValidationError(f"{v!r} is too wide: a CIDR must be /8 or narrower.")
+        if any(net.overlaps(f) for f in _FORBIDDEN_NETS):
+            raise serializers.ValidationError(f"{v!r} is loopback, link-local, multicast or 'this network'.")
+        text = str(net.network_address) if net.prefixlen == 32 else str(net)
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def clean_iso_hosts(value) -> list:
+    out = []
+    for v in _str_list(value, "allow_hosts"):
+        v = v.lower().rstrip(".")
+        if not _HOSTNAME.match(v):
+            raise serializers.ValidationError(f"{v!r} is not a host name.")
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", v):
+            raise serializers.ValidationError(f"{v!r} is an address: put it under allowed IPs.")
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def clean_iso_ports(value) -> list:
+    if not isinstance(value, list) or len(value) > 20:
+        raise serializers.ValidationError("A list of at most 20 {proto, port} entries.")
+    out = []
+    for p in value:
+        if not isinstance(p, dict) or p.get("proto") not in ISO_PORT_PROTOS:
+            raise serializers.ValidationError("Each port entry needs proto tcp or udp.")
+        port = p.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise serializers.ValidationError("port must be a whole number 1-65535.")
+        e = {"proto": p["proto"], "port": port}
+        if e not in out:
+            out.append(e)
+    return out
+
+
+def iso_preview(allow_ips, allow_hosts, allow_ports) -> list[str]:
+    """What the rule lets a VM reach, one line per destination (host names are resolved on the Proxmox host at run time)."""
+    ports = ",".join(f"{p['proto']}/{p['port']}" for p in allow_ports or []) or "no ports"
+    return [f"{d} -> {ports}" for d in list(allow_ips or []) + list(allow_hosts or [])]
+
+
+class IsolationRuleSerializer(serializers.ModelSerializer):
+    client_name = serializers.SerializerMethodField()
+    scope = serializers.SerializerMethodField()
+    preview = serializers.SerializerMethodField()
+    in_use = serializers.SerializerMethodField()
+
+    class Meta:
+        model = IsolationRule
+        fields = [
+            "id", "name", "client", "client_name", "scope", "description", "allow_ips", "allow_hosts", "allow_ports",
+            "note", "enabled", "preview", "in_use", "created_time", "modified_time",
+        ]
+        read_only_fields = ["id", "created_time", "modified_time"]
+
+    def get_client_name(self, obj):
+        return obj.client.name if obj.client else None
+
+    def get_scope(self, obj):
+        return "client" if obj.client_id else "global"
+
+    def get_preview(self, obj):
+        return iso_preview(obj.allow_ips, obj.allow_hosts, obj.allow_ports)
+
+    def get_in_use(self, obj):
+        return obj.schedules.count()
+
+    def validate_name(self, v):
+        v = (v or "").strip()
+        if not v or len(v) > 100 or _BAD_CTRL.search(v):
+            raise serializers.ValidationError("A name of up to 100 characters.")
+        return v
+
+    def validate_allow_ips(self, v):
+        return clean_iso_ips(v)
+
+    def validate_allow_hosts(self, v):
+        return clean_iso_hosts(v)
+
+    def validate_allow_ports(self, v):
+        return clean_iso_ports(v)
+
+    def validate(self, attrs):
+        g = lambda k: _eff(self, attrs, k)  # noqa: E731
+        _check_client(self, g("client"))
+        ips, hosts = g("allow_ips") or [], g("allow_hosts") or []
+        if not ips and not hosts:
+            raise serializers.ValidationError({"allow_ips": "Allow at least one IP, CIDR or host name."})
+        if len(ips) + len(hosts) > MAX_ISO_ENTRIES:
+            raise serializers.ValidationError({"allow_ips": f"At most {MAX_ISO_ENTRIES} entries in all."})
+        if not g("allow_ports"):
+            raise serializers.ValidationError({"allow_ports": "Allow at least one port."})
+        if self.instance is not None and "client" in attrs and attrs["client"] != self.instance.client:
+            if self.instance.schedules.exclude(client=attrs["client"]).exists():
+                raise serializers.ValidationError({"client": "Schedules of other clients use this rule."})
         return attrs
 
 
@@ -664,9 +787,14 @@ class ValidationScheduleSerializer(serializers.ModelSerializer):
             "id", "name", "client", "client_name", "backend", "backend_name", "source_agent_id", "source_host",
             "snapshot", "template", "template_name", "paths", "sample_files", "sample_max_mb", "db_checks",
             "max_restore_gb", "frequency", "run_time", "timezone", "last_dispatch_date", "enabled",
-            "created_time", "modified_time",
+            "isolation_mode", "isolation_rule", "isolation_rule_name", "created_time", "modified_time",
         ]
         read_only_fields = ["id", "source_host", "last_dispatch_date", "created_time", "modified_time"]
+
+    isolation_rule_name = serializers.SerializerMethodField()
+
+    def get_isolation_rule_name(self, obj):
+        return obj.isolation_rule.name if obj.isolation_rule else None
 
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None
@@ -724,6 +852,22 @@ class ValidationScheduleSerializer(serializers.ModelSerializer):
         client = g("client")
         if backend and backend.client_id and client and backend.client_id != client.pk:
             raise serializers.ValidationError({"backend": "This location belongs to another client."})
+        mode = g("isolation_mode")
+        if self.instance is None and "isolation_mode" not in attrs and not attrs.get("isolation_rule"):
+            from .validation import default_rule
+
+            attrs["isolation_rule"] = default_rule()   # a schedule made without isolation settings gets the default rule
+        rule = attrs.get("isolation_rule") if "isolation_rule" in attrs else getattr(self.instance, "isolation_rule", None)
+        if mode == "rule":
+            if rule is None:
+                raise serializers.ValidationError({"isolation_rule": "Pick an isolation rule for mode 'rule'."})
+            if not rule.enabled:
+                raise serializers.ValidationError({"isolation_rule": "This rule is disabled."})
+            if rule.client_id is not None:
+                if client is None or rule.client_id != client.pk:
+                    raise serializers.ValidationError({"isolation_rule": "This rule belongs to another client."})
+        else:
+            attrs["isolation_rule"] = None   # none / no-network use no rule
         for c in g("db_checks") or []:
             feat = "pg" if c["type"] == "postgres" else "mariadb"
             if tpl and feat not in (tpl.features or []):
@@ -743,7 +887,7 @@ class ValidationRunSerializer(serializers.ModelSerializer):
         fields = [
             "id", "schedule", "schedule_name", "client", "client_name", "backend", "mode", "source_agent_id",
             "source_host", "snapshot_id", "snapshot_time", "template_name", "pve_agent_id", "vmid", "vm_name",
-            "status", "verdict", "checks", "evidence", "cancel_requested", "dispatched_at", "started_at",
+            "status", "verdict", "checks", "evidence", "isolation_mode", "isolation_rule_name", "iso_evidence", "cancel_requested", "dispatched_at", "started_at",
             "finished_at", "cleaned_at", "message", "created_time",
         ]
 

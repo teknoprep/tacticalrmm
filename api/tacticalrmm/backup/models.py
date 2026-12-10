@@ -455,6 +455,36 @@ class RestoreJob(models.Model):
 # The verdict is computed on the server from the reported checks (validation.evaluate_validation).
 
 
+def _default_allow_ports():
+    return [{"proto": "udp", "port": 53}, {"proto": "tcp", "port": 443}, {"proto": "tcp", "port": 53}]
+
+
+class IsolationRule(models.Model):
+    """A reusable, named list of what a validation VM may reach. Applied automatically on the Proxmox host
+    (bridge + nftables table, see runners/proxmox-validate.sh ensure_isolation); a run copies the rule
+    into its plan when it is created, so editing a rule never changes a run that already started."""
+
+    name = models.CharField(max_length=100, unique=True)
+    client = models.ForeignKey(
+        "clients.Client", null=True, blank=True, on_delete=models.CASCADE, related_name="backup_isolation_rules",
+        help_text="empty = global, usable by every client",
+    )
+    description = models.CharField(max_length=255, blank=True, default="")
+    allow_ips = models.JSONField(default=list, blank=True)       # IPv4 addresses and CIDRs
+    allow_hosts = models.JSONField(default=list, blank=True)     # host names, resolved on the Proxmox host at run time
+    allow_ports = models.JSONField(default=_default_allow_ports, blank=True)   # [{"proto": "tcp"|"udp", "port": n}]
+    note = models.TextField(blank=True, default="")
+    enabled = models.BooleanField(default=True)
+    created_time = models.DateTimeField(auto_now_add=True)
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class ValidationHost(models.Model):
     """A Proxmox host that may run validation VMs. Infrastructure config: superuser only."""
 
@@ -486,6 +516,15 @@ class ValidationHost(models.Model):
     )
     last_direct_ok = models.DateTimeField(null=True, blank=True)
     last_direct_error = models.TextField(blank=True, default="")
+    # VMs that are kept for a look (not destroyed at the end of a run) live in their own id range so the
+    # orphan sweep, which only touches vmid_min..vmid_max, can never destroy one
+    restore_vmid_min = models.PositiveIntegerField(default=9920)
+    restore_vmid_max = models.PositiveIntegerField(default=9939)
+    scratch_dir = models.CharField(max_length=255, default="/var/lib/rmmv-scratch")
+    scratch_quota_gb = models.PositiveIntegerField(default=200)
+    # what the runner last provisioned on the host: {bridge, subnet, gateway, table, applied_at}
+    iso_state = models.JSONField(default=dict, blank=True)
+    iso_last_error = models.TextField(blank=True, default="")
     created_time = models.DateTimeField(auto_now_add=True)
     modified_time = models.DateTimeField(auto_now=True)
 
@@ -539,6 +578,11 @@ class ValidationSchedule(models.Model):
     timezone = models.CharField(max_length=64, default="America/New_York")
     last_dispatch_date = models.DateField(null=True, blank=True)
     enabled = models.BooleanField(default=True)
+    ISOLATION_MODES = [("none", "None"), ("no-network", "No network"), ("rule", "Rule")]
+    isolation_mode = models.CharField(max_length=12, choices=ISOLATION_MODES, default="rule")
+    isolation_rule = models.ForeignKey(
+        IsolationRule, null=True, blank=True, on_delete=models.PROTECT, related_name="schedules",
+    )
     created_time = models.DateTimeField(auto_now_add=True)
     modified_time = models.DateTimeField(auto_now=True)
 
@@ -562,7 +606,7 @@ class ValidationRun(models.Model):
         ("cancelled", "Cancelled"),
     ]
     VERDICTS = [("pass", "Pass"), ("fail", "Fail")]
-    MODES = [("validate", "Validate"), ("sweep", "Sweep")]
+    MODES = [("validate", "Validate"), ("sweep", "Sweep"), ("provision", "Provision isolation network")]
 
     schedule = models.ForeignKey(
         ValidationSchedule, null=True, blank=True, on_delete=models.SET_NULL, related_name="runs",
@@ -585,6 +629,9 @@ class ValidationRun(models.Model):
     verdict = models.CharField(max_length=4, choices=VERDICTS, blank=True, default="")
     checks = models.JSONField(default=list, blank=True)     # [{id,status,expected,observed,evidence,started,finished}]
     evidence = models.JSONField(default=dict, blank=True)   # {"plan": server-side, "runner": reported}
+    isolation_mode = models.CharField(max_length=12, blank=True, default="")
+    isolation_rule_name = models.CharField(max_length=100, blank=True, default="")   # snapshot, never a live FK
+    iso_evidence = models.JSONField(default=dict, blank=True)    # what the runner applied and resolved
     cancel_requested = models.BooleanField(default=False)
     token = models.CharField(max_length=64, unique=True, null=True, blank=True)
     token_expires = models.DateTimeField(null=True, blank=True)

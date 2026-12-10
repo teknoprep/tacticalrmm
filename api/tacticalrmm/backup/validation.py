@@ -32,7 +32,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from . import logic
-from .models import BackupRun, StorageBackend, ValidationHost, ValidationRun, ValidationSchedule
+from .models import BackupRun, IsolationRule, StorageBackend, ValidationHost, ValidationRun, ValidationSchedule
 
 ACTIVE = ("pending", "dispatched", "running")
 RUNNING = ("dispatched", "running")
@@ -43,6 +43,8 @@ REQUIRED_CHECKS = (
     "vm_created",
     "firewall",
     "firewall_selftest",
+    "isolation_applied",
+    "isolation_selftest",
     "boot_guest_agent",
     "restore_ok",
     "file_count",
@@ -90,6 +92,92 @@ def evaluate_validation(run: ValidationRun) -> str:
 
 
 # --------------------------------------------------------------------------- guards
+
+ISO_BRIDGE = "rmmiso0"
+ISO_TABLE = "rmm_iso"
+ISO_MODES = ("none", "no-network", "rule")
+DEFAULT_PORTS = [{"proto": "udp", "port": 53}, {"proto": "tcp", "port": 443}, {"proto": "tcp", "port": 53}]
+IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}(/\d{1,2})?$")
+
+
+def _legacy_allow(host: ValidationHost) -> tuple[list, list]:
+    """(ips, hosts) of the host's old rmm_hosts + dns_allow fields: the allow list of isolation mode 'none'."""
+    ips, hosts = [], []
+    for v in list(host.dns_allow or []) + list(host.rmm_hosts or []):
+        v = str(v).strip()
+        if not v:
+            continue
+        if v in ips or v in hosts:
+            continue
+        (ips if IPV4_RE.match(v) else hosts).append(v)
+    return ips, hosts
+
+
+def isolation_doc(host: ValidationHost, schedule: ValidationSchedule | None = None, rule: IsolationRule | None = None) -> dict:
+    """The isolation settings of one run, resolved NOW into a plain document (a snapshot).
+
+    mode 'none'       today's behaviour: the host's own bridge, per-VM firewall with the host's RMM hosts and DNS
+                      servers allowed, everything else dropped.
+    mode 'no-network' the VM gets no NIC at all.
+    mode 'rule'       the VM sits on the runner-provisioned bridge rmmiso0; only what the rule allows is forwarded.
+    Host names stay names here: the runner resolves them on the Proxmox host at run time and reports the result.
+    `rule` forces rule mode with that rule (provision-only runs). Raises ValueError when a rule is required but unusable.
+    """
+    mode = "rule" if rule is not None else (schedule.isolation_mode if schedule is not None else "none")
+    if mode not in ISO_MODES:
+        raise ValueError(f"unknown isolation mode {mode!r}")
+    doc = {
+        "mode": mode, "rule_id": None, "rule_name": "", "allow_ips": [], "allow_hosts": [],
+        "allow_ports": [], "bridge": "", "subnet": "", "table": ISO_TABLE,
+    }
+    if mode == "no-network":
+        return doc
+    if mode == "none":
+        if not host.bridge:
+            raise ValueError("this host has no legacy bridge; use isolation mode 'rule' or 'no-network'")
+        ips, hosts = _legacy_allow(host)
+        doc.update(allow_ips=ips, allow_hosts=hosts, allow_ports=[dict(p) for p in DEFAULT_PORTS], bridge=host.bridge)
+        return doc
+    rule = rule or (schedule.isolation_rule if schedule is not None else None)
+    if rule is None:
+        raise ValueError("isolation mode 'rule' needs an isolation rule")
+    if not rule.enabled:
+        raise ValueError(f"isolation rule '{rule.name}' is disabled")
+    doc.update(
+        rule_id=rule.pk, rule_name=rule.name, allow_ips=list(rule.allow_ips or []), allow_hosts=list(rule.allow_hosts or []),
+        allow_ports=[{"proto": p["proto"], "port": int(p["port"])} for p in (rule.allow_ports or [])],
+        bridge=ISO_BRIDGE, subnet=(host.iso_state or {}).get("subnet", ""),
+    )
+    return doc
+
+
+def default_rule() -> IsolationRule | None:
+    """The rule a provision-only run applies: the migration's default, else the first enabled global rule."""
+    return (
+        IsolationRule.objects.filter(enabled=True, client__isnull=True, name__startswith="Default (DNS + RMM)").order_by("id").first()
+        or IsolationRule.objects.filter(enabled=True, client__isnull=True).order_by("id").first()
+    )
+
+
+def absorb_isolation(run: ValidationRun) -> None:
+    """Copy what the runner reported about the isolation network onto the run and the host. Observation only."""
+    iso = (run.evidence or {}).get("runner", {}).get("iso")
+    if not isinstance(iso, dict):
+        return
+    run.iso_evidence = iso
+    host = ValidationHost.objects.filter(agent_id=run.pve_agent_id).first()
+    if host is not None:
+        applied = bool(iso.get("applied"))
+        err = str(iso.get("error") or "")[:2000]
+        state = dict(host.iso_state or {})
+        if applied and iso.get("bridge"):
+            state = {k: iso.get(k, "") for k in ("bridge", "subnet", "gateway", "table", "applied_at")}
+            state["mode"] = iso.get("mode", "")
+        host.iso_state = state
+        host.iso_last_error = "" if applied else err
+        if applied or err:
+            host.save(update_fields=["iso_state", "iso_last_error"])
+
 
 def vmid_ok(host: ValidationHost, vmid) -> bool:
     """A VM id the runner may create or destroy: an int inside the host's reserved range."""
@@ -165,6 +253,12 @@ def new_run(schedule: ValidationSchedule, *, snapshot=None) -> ValidationRun:
             "cores": tpl.cores, "memory_mb": tpl.memory_mb, "features": list(tpl.features or []),
         },
     }
+    iso_error = ""
+    try:
+        plan["isolation"] = isolation_doc(host, schedule)   # snapshot: later edits of the rule never reach this run
+    except ValueError as e:
+        iso_error = str(e)
+        plan["isolation"] = {"mode": schedule.isolation_mode, "rule_name": ""}
     run = ValidationRun.objects.create(
         schedule=schedule,
         client=schedule.client,
@@ -176,9 +270,13 @@ def new_run(schedule: ValidationSchedule, *, snapshot=None) -> ValidationRun:
         template_name=tpl.name,
         pve_agent_id=host.agent_id,
         status="pending",
+        isolation_mode=schedule.isolation_mode,
+        isolation_rule_name=plan["isolation"].get("rule_name", ""),
         evidence={"plan": plan},
     )
-    if snap is None:
+    if iso_error:
+        finish(run, "error", f"refused: {iso_error}")
+    elif snap is None:
         finish(run, "error", "no successful backup with a snapshot id was found for this host on this location")
     return run
 
@@ -188,6 +286,27 @@ def new_sweep(host: ValidationHost) -> ValidationRun:
         mode="sweep", pve_agent_id=host.agent_id, template_name="sweep", status="pending",
         evidence={"plan": {"max_restore_gb": 0}},
     )
+
+
+def new_provision(host: ValidationHost, rule: IsolationRule | None = None) -> ValidationRun:
+    """A provision-only run: the runner builds the isolation bridge + firewall table on the host and proves it
+    (no VM, no restore). Lets an admin set the network up without waiting for a backup."""
+    rule = rule or default_rule()
+    plan = {"max_restore_gb": 0}
+    run = ValidationRun.objects.create(
+        mode="provision", pve_agent_id=host.agent_id, template_name="provision", status="pending",
+        isolation_mode="rule", isolation_rule_name=rule.name if rule else "",
+        evidence={"plan": plan},
+    )
+    try:
+        if rule is None:
+            raise ValueError("there is no enabled global isolation rule to provision")
+        plan["isolation"] = isolation_doc(host, rule=rule)
+        run.evidence = {"plan": plan}
+        run.save(update_fields=["evidence"])
+    except ValueError as e:
+        finish(run, "error", f"refused: {e}")
+    return run
 
 
 def finish(run: ValidationRun, status: str, message: str, *, verdict: bool = True) -> None:
@@ -200,6 +319,11 @@ def finish(run: ValidationRun, status: str, message: str, *, verdict: bool = Tru
     if run.mode == "validate" and verdict and status != "cancelled" and run.started_at:
         evaluate_validation(run)
         fields.append("verdict")
+    try:
+        absorb_isolation(run)
+        fields.append("iso_evidence")
+    except Exception:  # noqa: BLE001 - never let bookkeeping lose the verdict
+        pass
     run.save(update_fields=fields)
 
 
@@ -224,7 +348,7 @@ def job_doc(run: ValidationRun) -> dict | None:
     doc = {
         "run_id": run.id,
         "mode": run.mode,
-        "job": f"validate {plan.get('schedule', '')}".strip() if run.mode == "validate" else "sweep",
+        "job": f"validate {plan.get('schedule', '')}".strip() if run.mode == "validate" else run.mode,
         "host": plan.get("source_host", ""),
         "os": tpl.get("os", ""),
         "node": host.node,
@@ -236,6 +360,10 @@ def job_doc(run: ValidationRun) -> dict | None:
         "vmid_max": host.vmid_max,
         "min_free_pct": host.min_free_pct,
         "disk_quota_gb": host.disk_quota_gb,
+        "restore_vmid_min": host.restore_vmid_min,
+        "restore_vmid_max": host.restore_vmid_max,
+        "scratch_dir": host.scratch_dir,
+        "scratch_quota_gb": host.scratch_quota_gb,
         "rmm_hosts": list(host.rmm_hosts or []),
         "dns_allow": list(host.dns_allow or []),
         "max_age_minutes": ORPHAN_MAX_AGE_MINUTES,
@@ -243,7 +371,27 @@ def job_doc(run: ValidationRun) -> dict | None:
         "api_url": logic.api_base_url(),
         "tools": logic.TOOLS,
     }
-    if run.mode == "sweep":
+    if run.mode == "validate" or run.mode == "provision":
+        iso = plan.get("isolation")
+        if not isinstance(iso, dict) or "allow_ips" not in iso:   # a run planned before isolation existed
+            try:
+                iso = isolation_doc(host, run.schedule)
+            except ValueError:
+                return None
+        if iso.get("mode") == "rule":
+            iso = {**iso, "subnet": iso.get("subnet") or (host.iso_state or {}).get("subnet", "")}
+        doc.update(
+            {
+                "iso_mode": iso.get("mode", "none"),
+                "iso_rule_name": iso.get("rule_name", ""),
+                "iso_allow_ips": list(iso.get("allow_ips", [])),
+                "iso_allow_hosts": list(iso.get("allow_hosts", [])),
+                "iso_allow_ports": [f"{p['proto']}/{p['port']}" for p in iso.get("allow_ports", [])],
+                "iso_bridge": iso.get("bridge", ""),
+                "iso_subnet": iso.get("subnet", ""),
+            }
+        )
+    if run.mode in ("sweep", "provision"):
         return doc
     dest: StorageBackend | None = run.backend
     key = logic.existing_repo_key(dest, run.source_agent_id) if dest else None
@@ -343,7 +491,7 @@ def dispatch_validation(run: ValidationRun, agent=None) -> bool:
         env_vars=[
             f"RMM_BACKUP_API={logic.api_base_url()}",
             f"RMM_BACKUP_TOKEN={run.token}",
-            f"RMM_BACKUP_MODE={'sweep' if run.mode == 'sweep' else 'validate'}",
+            f"RMM_BACKUP_MODE={run.mode if run.mode in ('sweep', 'provision') else 'validate'}",
         ],
     )
     return True
@@ -659,7 +807,7 @@ def _conclude(run: ValidationRun, done: dict | None, rc, tail: str) -> None:
     message = clean_output(str(done.get("message", "")), run)
     if reported == "cancelled" and run.cancel_requested:
         finish(run, "cancelled", message or "cancelled by an operator")
-    elif run.mode == "sweep":
+    elif run.mode in ("sweep", "provision"):
         finish(run, "ok" if reported == "ok" else "error", message)
     elif evaluate_validation(run) == "pass":
         finish(run, "ok", message or "all required checks passed")
@@ -681,7 +829,7 @@ def run_direct(run: ValidationRun, host: ValidationHost | None) -> None:
         finish(run, "error", "validation host, location or repository no longer exists")
         return
     script = _runner_text()
-    payload = _preamble(_env_doc(doc), "sweep" if run.mode == "sweep" else "validate", script)
+    payload = _preamble(_env_doc(doc), run.mode if run.mode in ("sweep", "provision") else "validate", script)
     del doc
     log_buf: list[str] = []
     done: dict | None = None
