@@ -274,6 +274,8 @@ class BackupRun(models.Model):
     docker_projects = models.JSONField(default=list, blank=True)  # compose working dirs, max 50, no secrets
     docker_containers = models.PositiveIntegerField(default=0)
     volumes_seen = models.JSONField(default=list, blank=True)     # [{"path","fstype","size"}] local drives the runner found
+    # Windows runner: does the host have wbadmin.exe (decides supported vs manual system-state restore). null = not reported
+    wbadmin_available = models.BooleanField(null=True, blank=True, default=None)
     duration_seconds = models.PositiveIntegerField(default=0)
     # run summary. null = the runner did not report it (old rows, failed diff): shown as "unknown", never guessed
     job_id = models.PositiveIntegerField(null=True, blank=True)

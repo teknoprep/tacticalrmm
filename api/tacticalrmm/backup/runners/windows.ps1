@@ -243,6 +243,7 @@ function Report-Done([string]$status, [string]$message) {
         docker_projects  = @($script:DockerProjects)
         docker_containers = [int]$script:DockerContainers
         volumes_seen     = @($script:VolumesSeen)
+        wbadmin_available = [bool](Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue)
         log              = $tail
     } | ConvertTo-Json -Compress -Depth 5
     try {

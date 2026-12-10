@@ -435,6 +435,13 @@ class DefaultPathTests(TestCase):
         self.assertIn("file(s), $nb bytes in the snapshot", PS_TEXT)
 
 
+class WbadminReportTests(SimpleTestCase):
+    def test_runner_reports_and_host_list_exposes_wbadmin_presence(self):
+        self.assertIn("wbadmin_available = [bool](Get-Command 'wbadmin.exe'", PS_TEXT)
+        self.assertIn("wbadmin_available", (Path(logic.__file__).parent / "views.py").read_text())
+        self.assertIn("0021_run_wbadmin_available", [p.stem for p in (Path(logic.__file__).parent / "migrations").glob("0021*.py")])
+
+
 class ManualRestoreTests(SimpleTestCase):
     def test_no_wbadmin_path_ends_warn_with_the_manual_check(self):
         out = run_ps("\n".join([

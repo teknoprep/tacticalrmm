@@ -431,6 +431,13 @@ class GetBackupHosts(APIView):
             .only("agent_id", "docker_detected", "docker_seen_at", "docker_containers", "docker_projects")
         ):
             docker.setdefault(r.agent_id, r)
+        wbadmin = {}   # newest reported wbadmin.exe presence per agent (Windows runner); absent = never reported
+        for r in (
+            BackupRun.objects.filter(agent_id__in=[a.agent_id for a in agents], wbadmin_available__isnull=False)
+            .order_by("-created_time")
+            .only("agent_id", "wbadmin_available")
+        ):
+            wbadmin.setdefault(r.agent_id, r.wbadmin_available)
         rows = []
         for a in agents:
             dk = docker.get(a.agent_id)
@@ -462,6 +469,7 @@ class GetBackupHosts(APIView):
                     "docker_seen_at": dk.docker_seen_at if dk else None,
                     "docker_containers": dk.docker_containers if dk else 0,
                     "docker_projects": dk.docker_projects if dk else [],
+                    "wbadmin_available": wbadmin.get(a.agent_id),
                 }
             )
         rows.sort(key=lambda r: (r["client_name"].lower(), r["host"].lower()))
@@ -860,11 +868,12 @@ class AgentReport(APIView):
         run.docker_containers = self._docker_containers(d.get("docker_containers"))
         run.docker_seen_at = timezone.now() if run.docker_detected else None
         run.volumes_seen = self._volumes_seen(d.get("volumes_seen"))
+        run.wbadmin_available = d.get("wbadmin_available") if isinstance(d.get("wbadmin_available"), bool) else None
         run.save(update_fields=[
             *self.INT_FIELDS, "snapshot_id", "systemstate_snapshot_id", "systemstate_bytes", "systemstate_added", "log", "log_bytes", "job_id", "files_changed", "files_unmodified", "files_deleted",
             "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
-            "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen",
+            "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen", "wbadmin_available",
         ])
         if status == "cancelled" and not run.cancel_requested:
             status = "error"   # only an operator's Stop can end a run as cancelled
