@@ -250,8 +250,10 @@ class BackupPolicySerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"timezone": "Unknown time zone."})
         if "consistency" in data and data["consistency"] not in ("none", "crash", "app"):
             raise serializers.ValidationError({"consistency": "Use none, crash or app."})
-        if "backuptype" in data and data["backuptype"] not in ("files", "image", "both", "systemstate"):
-            raise serializers.ValidationError({"backuptype": "Use files, image, both or systemstate."})
+        if "backuptype" in data and data["backuptype"] not in ("files", "image", "both"):
+            raise serializers.ValidationError(
+                {"backuptype": "Use files, image or both. System state is the separate Include system state option."}
+            )
         if "notify_mode" in data and data["notify_mode"] not in ("none", "fail", "always"):
             raise serializers.ValidationError({"notify_mode": "Use none, fail or always."})
         if "notify_recipients" in data:
@@ -271,11 +273,15 @@ class BackupPolicySerializer(serializers.ModelSerializer):
                 {"backuptype": "Image backups need a snapshot: set consistency to crash or app."}
             )
         os_target = data.get("os_target", getattr(inst, "os_target", "any"))
-        # system state on a non-Windows target is allowed: those hosts fall back to Files (runner + effective_settings)
+        if systemstate and os_target == "linux":
+            raise serializers.ValidationError(
+                {"include_systemstate": "System state is Windows-only: it cannot be included in a job that targets Linux only."}
+            )
+        # for a job on both OS the option is accepted; only Windows hosts act on it (Linux hosts log and skip it)
         lp = data.get("paths", getattr(inst, "paths", []))
         wp = data.get("windows_paths", getattr(inst, "windows_paths", []))
-        needs_paths = not all_drives and backuptype != "systemstate"
-        # system state falls back to Files on Linux hosts, so Linux paths are still needed
+        # a Windows job with the system-state option and no paths is a "system state only" job
+        needs_paths = not all_drives and not (systemstate and backuptype == "files")
         if not all_drives and os_target in ("any", "linux") and not lp:
             raise serializers.ValidationError({"paths": "Add at least one Linux path (or choose all drives, or set the job to Windows only)."})
         if needs_paths and os_target in ("any", "windows") and not wp:
@@ -307,8 +313,14 @@ class BackupPolicyHostOverrideSerializer(serializers.ModelSerializer):
                 data[f] = _str_list(data[f], f)
         if data.get("db_hooks") is not None:
             data["db_hooks"] = _clean_db_hooks(data["db_hooks"])
-        if data.get("backuptype") is not None and data["backuptype"] not in ("files", "image", "both", "systemstate"):
-            raise serializers.ValidationError({"backuptype": "Use files, image, both or systemstate."})
+        if data.get("backuptype") is not None and data["backuptype"] not in ("files", "image", "both"):
+            raise serializers.ValidationError(
+                {"backuptype": "Use files, image or both. System state is the separate Include system state option."}
+            )
+        if data.get("include_systemstate") and self.context.get("os_target") == "linux":
+            raise serializers.ValidationError(
+                {"include_systemstate": "System state is Windows-only: this job targets Linux only."}
+            )
         if data.get("consistency") is not None and data["consistency"] not in ("none", "crash", "app"):
             raise serializers.ValidationError({"consistency": "Use none, crash or app."})
         if data.get("notify_mode") is not None and data["notify_mode"] not in ("none", "fail", "always"):
@@ -332,6 +344,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "id", "host", "agent_id", "os", "client", "client_name", "site", "site_name",
             "policy", "policy_name", "backend", "backend_name", "status",
             "trigger", "bytes_added", "total_bytes", "files_new", "snapshots", "snapshot_id",
+            "systemstate_snapshot_id", "systemstate_bytes", "systemstate_added", "hook_results",
             "duration_seconds", "message", "dispatch_after", "dispatched_at", "volumes_seen",
             "started_at", "finished_at", "created_time", "age_hours",
             "snapshot_short", "job_id", "files_changed", "files_unmodified", "files_deleted",
@@ -387,7 +400,7 @@ class RestoreJobSerializer(serializers.ModelSerializer):
             "snapshot_id", "snapshot_time", "kind", "paths", "target_path", "overwrite", "status",
             "cancel_requested", "requested_by", "created_time", "dispatched_at", "started_at", "finished_at",
             "files_restored", "bytes_restored", "message", "image_session", "image_path", "extract_snapshot_id",
-            "extract_forgotten", "target_kind", "target",
+            "extract_forgotten", "target_kind", "target", "target_agent_id", "authoritative_sysvol",
         ]
 
     target = serializers.SerializerMethodField()

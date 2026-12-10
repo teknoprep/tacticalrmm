@@ -385,7 +385,7 @@ class HostJobOverride(APIView):
     def put(self, request, pk, agent_id):
         job, agent = self._objs(request, pk, agent_id)
         ov = BackupPolicyHostOverride.objects.filter(policy=job, agent_id=agent.agent_id).first()
-        s = BackupPolicyHostOverrideSerializer(ov, data=request.data, partial=True)
+        s = BackupPolicyHostOverrideSerializer(ov, data=request.data, partial=True, context={"os_target": job.os_target})
         s.is_valid(raise_exception=True)
         fields = {f: s.validated_data.get(f) for f in logic.OVERRIDE_FIELDS if f in s.validated_data}
         # PUT replaces the whole override: a field that is not sent goes back to inherit
@@ -839,6 +839,10 @@ class AgentReport(APIView):
             except (TypeError, ValueError):
                 pass
         run.snapshot_id = str(d.get("snapshot_id", "")).strip()[:64]
+        ss = str(d.get("systemstate_snapshot_id") or "").strip().lower()
+        run.systemstate_snapshot_id = ss if logic.HEX64.match(ss) else ""
+        run.systemstate_bytes = self._nullable_count(d.get("systemstate_bytes")) if run.systemstate_snapshot_id else None
+        run.systemstate_added = self._nullable_count(d.get("systemstate_added")) if run.systemstate_snapshot_id else None
         run.job_id = run.policy_id
         for f in ("files_changed", "files_unmodified", "files_deleted", "bytes_new_files", "bytes_removed", "total_files"):
             setattr(run, f, self._nullable_count(d.get(f)))
@@ -857,7 +861,7 @@ class AgentReport(APIView):
         run.docker_seen_at = timezone.now() if run.docker_detected else None
         run.volumes_seen = self._volumes_seen(d.get("volumes_seen"))
         run.save(update_fields=[
-            *self.INT_FIELDS, "snapshot_id", "log", "log_bytes", "job_id", "files_changed", "files_unmodified", "files_deleted",
+            *self.INT_FIELDS, "snapshot_id", "systemstate_snapshot_id", "systemstate_bytes", "systemstate_added", "log", "log_bytes", "job_id", "files_changed", "files_unmodified", "files_deleted",
             "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
             "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen",
@@ -1420,7 +1424,7 @@ def _scoped_restores(request):
         qs = qs.filter(status__in=["dispatched", "running"])
     elif status:
         qs = qs.filter(status=status)
-    if request.query_params.get("kind") in ("files", "image", "imagefiles", "server"):
+    if request.query_params.get("kind") in ("files", "image", "imagefiles", "server", "systemstate"):
         qs = qs.filter(kind=request.query_params["kind"])
     if request.query_params.get("target_kind") in ("agent-original", "agent-other", "proxmox", "aws"):
         qs = qs.filter(target_kind=request.query_params["target_kind"])
@@ -1468,6 +1472,65 @@ class GetAddRestores(APIView):
             )
             logic.audit_restore(job, request.user.username)
         imagebrowse.touch(session)
+        return Response(RestoreJobSerializer(job).data, status=201)
+
+    def _post_systemstate(self, request, backend, agent):
+        """kind 'systemstate': {backend, agent_id (whose repository), kind, systemstate_snapshot_id (default: the newest
+        systemstate snapshot), target_agent_id (default: the same agent), confirm (target host name),
+        acknowledge_systemstate: true, authoritative_sysvol}. Windows only; runs wbadmin on the target."""
+        d = request.data
+        target = agent
+        tid = d.get("target_agent_id")
+        if tid not in (None, "", agent.agent_id):
+            target = Agent.objects.select_related("site", "site__client").filter(agent_id=tid).first() if isinstance(tid, str) else None
+            if target is None or not _scoped_agents(request).filter(agent_id=tid).exists() or not _has_perm_on_agent(request.user, target.agent_id):
+                return Response({"detail": "No access to the target agent."}, status=403)
+            if target.site.client_id != agent.site.client_id:
+                return Response({"detail": "The target agent belongs to another client."}, status=400)
+        if logic.agent_os(target) != "windows" or logic.agent_os(agent) != "windows":
+            return Response({"detail": "A system state restore is Windows-only; the target agent is not a Windows host."}, status=400)
+        if logic.existing_repo_key(backend, agent.agent_id) is None:
+            return Response({"detail": "This host has no repository on this location."}, status=404)
+        if backend.provider == "nfs":
+            return Response({"detail": "NFS locations are Linux-only."}, status=400)
+        sid = d.get("systemstate_snapshot_id") or None
+        snap_time = None
+        if sid is None:
+            sid, t = logic.newest_systemstate_snapshot(backend.id, agent.agent_id)
+            if sid is None:
+                return Response(
+                    {"detail": "No system state snapshot is known for this host on this location. Open its snapshots first, or back it up with Include system state."},
+                    status=400,
+                )
+            from django.utils.dateparse import parse_datetime
+
+            snap_time = parse_datetime(t or "")
+        elif isinstance(sid, str) and logic.HEX64.match(sid):
+            if not logic.snapshot_has_tag(backend.id, agent.agent_id, sid, "systemstate"):
+                return Response({"detail": "That snapshot is not tagged systemstate (or its listing is not cached: open the snapshots first)."}, status=400)
+            snap_time = logic.cached_snapshot_time(backend.id, agent.agent_id, sid)
+        try:
+            clean = logic.validate_systemstate_restore(
+                snapshot_id=sid, confirm=d.get("confirm"), acknowledge=d.get("acknowledge_systemstate"),
+                hostname=target.hostname, target_os=logic.agent_os(target), source_os=logic.agent_os(agent),
+                authoritative=d.get("authoritative_sysvol", False),
+            )
+        except logic.RestoreValidationError as e:
+            return Response({"detail": str(e)}, status=400)
+        if not logic.dispatch_allowed(target.agent_id):
+            return Response({"detail": "The target agent is not on this server's backup allowlist."}, status=400)
+        extra = {
+            "authoritative_sysvol": clean.pop("authoritative_sysvol"),
+            "target_agent_id": target.agent_id if target.agent_id != agent.agent_id else "",
+        }
+        with transaction.atomic():
+            job = logic.new_restore(
+                backend=backend, agent=agent, snapshot_id=sid, snapshot_time=snap_time,
+                user=request.user.username, **clean, **extra,
+            )
+            logic.audit_restore(job, request.user.username)
+        logic.dispatch_read(job, target)   # offline: the scheduler sends it when the agent is back
+        job.refresh_from_db()
         return Response(RestoreJobSerializer(job).data, status=201)
 
     def _post_server(self, request, backend, agent):
@@ -1561,6 +1624,8 @@ class GetAddRestores(APIView):
             return self._post_imagefiles(request, backend, agent)
         if d.get("kind") == "server":
             return self._post_server(request, backend, agent)
+        if d.get("kind") == "systemstate":
+            return self._post_systemstate(request, backend, agent)
         if logic.existing_repo_key(backend, agent.agent_id) is None:
             return Response({"detail": "This host has no repository on this location."}, status=404)
         snapshot_id = d.get("snapshot_id")

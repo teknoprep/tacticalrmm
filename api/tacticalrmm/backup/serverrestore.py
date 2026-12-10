@@ -361,6 +361,8 @@ def on_agent_job_finished(job: RestoreJob) -> None:
 def exec_agent_id(job) -> str:
     """The agent that RUNS a restore. For whole-server -> another agent it is the target; the repository is always the
     SOURCE agent's (logic.repo_agent_id uses job.agent_id)."""
+    if isinstance(job, RestoreJob) and job.kind == "systemstate" and job.target_agent_id:
+        return job.target_agent_id
     if isinstance(job, RestoreJob) and job.kind == "server":
         t = RestoreTarget.objects.filter(restore=job, kind="agent-other").first()
         if t is not None:

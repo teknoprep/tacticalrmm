@@ -247,7 +247,10 @@ def validate_effective(eff: dict, job: BackupPolicy, os_: str) -> None:
     bt = eff["backuptype"]
     if bt in ("image", "both") and eff["consistency"] not in ("crash", "app"):
         raise EffectiveSettingsError("Image backups need a snapshot: set consistency to crash or app.")
-    if bt != "systemstate" and not eff["all_drives"] and not eff["paths"]:
+    # a Windows "system state only" job (type files + the checkbox, no paths; also what migration 0020 makes of an old
+    # type-systemstate job) needs no paths
+    state_only = os_ == "windows" and eff["include_systemstate"] and bt == "files"
+    if not state_only and not eff["all_drives"] and not eff["paths"]:
         raise EffectiveSettingsError("No paths to back up: add a path or choose all drives.")
     if eff["notify_mode"] not in ("none", "fail", "always"):
         raise EffectiveSettingsError("notify_mode must be none, fail or always.")
@@ -289,10 +292,12 @@ def effective_settings(
                 eff[f] = v
         if override.paths is not None and override.all_drives is None:
             eff["all_drives"] = False
+    if eff["backuptype"] == "systemstate":
+        # legacy value (before migration 0020 / from an old client): the same as files + the checkbox
+        eff["backuptype"] = "files"
+        eff["include_systemstate"] = True
     if os_ != "windows":
-        if eff["backuptype"] == "systemstate":
-            eff["backuptype"] = "files"   # System state is Windows-only: other hosts run a normal files backup
-        eff["include_systemstate"] = False   # a Windows-only feature; never an error for a mixed-OS job
+        eff["include_systemstate"] = False   # a Windows-only feature (the Linux runner logs and skips); never an error for a mixed-OS job
     if validate:
         validate_effective(eff, job, os_)
     return eff
@@ -344,7 +349,7 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         # effective settings; the env doc turns these into RMM_BACKUP_* style keys (J_RMM_BACKUP_* in the shell)
         "rmm_backup_consistency": eff["consistency"],
         "rmm_backup_backuptype": eff["backuptype"],
-        "rmm_backup_systemstate": eff["include_systemstate"],
+        "rmm_backup_include_systemstate": eff["include_systemstate"],
         "rmm_backup_all_drives": eff["all_drives"],
         "rmm_backup_job_id": job.id,
         "rmm_backup_parent": parent_snapshot(run),
@@ -369,7 +374,7 @@ def repo_agent_id(obj, agent: "Agent") -> str | None:
     image restores on the TARGET agent from the extract snapshot, which lives in the SOURCE host's repository."""
     if isinstance(obj, RestoreJob) and obj.kind == "imagefiles":
         return obj.image_session.source_agent_id if obj.image_session_id else None
-    if isinstance(obj, RestoreJob) and obj.kind == "server":
+    if isinstance(obj, RestoreJob) and obj.kind in ("server", "systemstate"):
         return obj.agent_id   # the SOURCE server's repository, even when another agent runs the restore
     return agent.agent_id
 
@@ -406,6 +411,19 @@ def read_document(obj, agent: "Agent") -> dict | None:
                 "target_path": obj.target_path,
                 "overwrite": bool(obj.overwrite),
                 **serverrestore.job_fields_for_agent(obj, agent_os(agent)),
+            }
+        )
+    elif obj.kind == "systemstate":
+        doc.update(
+            {
+                "mode": "restore",
+                "job": "restore system state",
+                "kind": "systemstate",
+                "source_host": obj.host,   # the machine name wbadmin must be given; the runner checks it against its own
+                "authoritative_sysvol": bool(obj.authoritative_sysvol),
+                "paths": [],
+                "target_path": "",
+                "overwrite": False,
             }
         )
     elif obj.kind == "imagefiles":
@@ -684,6 +702,40 @@ def validate_restore(
     return {"kind": kind, "paths": clean_paths, "target_path": target, "overwrite": False}
 
 
+def newest_systemstate_snapshot(backend_id, agent_id):
+    """(id, time) of the newest snapshot tagged `systemstate` in the cached snapshot listing of this host, or (None, None)."""
+    br = find_cached_browse(backend_id, agent_id, "snapshots")
+    best = None
+    for sn in (br.result or {}).get("snapshots", []) if br else []:
+        if "systemstate" in (sn.get("tags") or []) and (best is None or str(sn.get("time") or "") > str(best.get("time") or "")):
+            best = sn
+    return (best["id"], best.get("time")) if best else (None, None)
+
+
+def snapshot_has_tag(backend_id, agent_id, snapshot_id, tag) -> bool:
+    br = find_cached_browse(backend_id, agent_id, "snapshots")
+    return any(sn.get("id") == snapshot_id and tag in (sn.get("tags") or []) for sn in (br.result or {}).get("snapshots", []) if br)
+
+
+def validate_systemstate_restore(*, snapshot_id, confirm, acknowledge, hostname: str, target_os: str, source_os: str = "windows", authoritative=False) -> dict:
+    """Rules for a system-state restore. OS-level and disruptive: Windows only, the full snapshot id, the typed host name
+    of the machine that is restored AND an explicit acknowledgement. Raises RestoreValidationError."""
+    if target_os != "windows" or source_os != "windows":
+        raise RestoreValidationError("a system state restore is Windows-only; the target agent is not a Windows host")
+    if not isinstance(snapshot_id, str) or not HEX64.match(snapshot_id):
+        raise RestoreValidationError("systemstate_snapshot_id must be the full 64-character snapshot id")
+    if not hostname or confirm != hostname:
+        raise RestoreValidationError(f"a system state restore needs confirm equal to the host name ({hostname})")
+    if acknowledge is not True:
+        raise RestoreValidationError(
+            "acknowledge_systemstate must be true: this restores registry, Active Directory and SYSVOL state and the "
+            "server needs a reboot afterwards (it is not rebooted automatically)"
+        )
+    if authoritative not in (True, False):
+        raise RestoreValidationError("authoritative_sysvol must be true or false")
+    return {"kind": "systemstate", "paths": [], "target_path": "", "overwrite": False, "authoritative_sysvol": authoritative is True}
+
+
 def _nonneg_int(v):
     """A non-negative int from a JSON number, else None (bools and junk are not sizes)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 0 or v > 2**62:
@@ -854,7 +906,7 @@ def finish_restore(job: RestoreJob, status: str, message: str) -> None:
         serverrestore.on_agent_job_finished(job)
 
 
-def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None, image_session=None) -> RestoreJob:
+def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwrite, user, snapshot_time=None, image_session=None, **extra) -> RestoreJob:
     job = RestoreJob.objects.create(
         backend=backend,
         client=agent.site.client,
@@ -869,10 +921,11 @@ def new_restore(*, backend, agent, snapshot_id, kind, paths, target_path, overwr
         overwrite=overwrite,
         requested_by=user,
         image_session=image_session,
+        **extra,
         # the files are first copied out of the image by the Proxmox host; the target agent starts afterwards
         status="extracting" if kind == "imagefiles" else "pending",
     )
-    if not job.target_path and not job.overwrite:
+    if not job.target_path and not job.overwrite and kind != "systemstate":
         job.target_path = default_target(agent_os(agent), job.id, kind)
         job.save(update_fields=["target_path"])
     return job
@@ -884,6 +937,8 @@ def audit_restore(job: RestoreJob, username: str) -> None:
     from tacticalrmm.constants import AuditActionType, AuditObjType
 
     where = job.target_path or "the original location (overwrite confirmed)"
+    if job.kind == "systemstate":
+        where = (job.target_agent_id or job.agent_id) + (", authoritative SYSVOL" if job.authoritative_sysvol else "")
     AuditLog.objects.create(
         username=username,
         agent=job.host,

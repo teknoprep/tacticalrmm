@@ -112,8 +112,10 @@ class BackupPolicy(models.Model):
         ("files", "Files"),
         ("image", "Image"),
         ("both", "Files and image"),
-        ("systemstate", "System state (Windows)"),
     ]
+    # 'systemstate' is no longer a type (migration 0020 turns it into files + include_systemstate). The stored value is
+    # still understood by logic.effective_settings, so an old row or an old client keeps working.
+    LEGACY_BACKUP_TYPES = ("systemstate",)
     NOTIFY_MODES = [("none", "No email"), ("fail", "Failures only"), ("always", "Failures and successes")]
     OS_TARGETS = [("any", "Linux and Windows"), ("linux", "Linux only"), ("windows", "Windows only")]
 
@@ -149,7 +151,8 @@ class BackupPolicy(models.Model):
     # image_mode is superseded by backuptype (migration 0009 copies it over); nothing reads it any more
     image_mode = models.CharField(max_length=10, choices=IMAGE_MODES, default="off")
     backuptype = models.CharField(max_length=12, choices=BACKUP_TYPES, default="files")
-    include_systemstate = models.BooleanField(default=False)     # Windows: also a wbadmin system state (files / both)
+    # Windows: an independent, additive wbadmin system-state snapshot (on top of files / image / both)
+    include_systemstate = models.BooleanField(default=False)
     all_drives = models.BooleanField(default=False)              # every local drive instead of the path list
     db_hooks = models.JSONField(default=list, blank=True)         # [{"type": "postgres", "database": "x"}, ...]
     freeze_max_seconds = models.PositiveIntegerField(default=10)
@@ -258,6 +261,10 @@ class BackupRun(models.Model):
     files_new = models.PositiveIntegerField(default=0)
     snapshots = models.PositiveIntegerField(default=0)
     snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    # the separate system-state snapshot of a run that also took files / image (tags rmm-backup, run-<id>, job-<id>, systemstate)
+    systemstate_snapshot_id = models.CharField(max_length=64, blank=True, default="")
+    systemstate_bytes = models.BigIntegerField(null=True, blank=True)    # logical size of that snapshot
+    systemstate_added = models.BigIntegerField(null=True, blank=True)    # what it added to the repository
     consistency_achieved = models.CharField(max_length=16, blank=True, default="")
     snapshot_backend = models.CharField(max_length=10, blank=True, default="")
     freeze_ms = models.PositiveIntegerField(null=True, blank=True)
@@ -410,6 +417,7 @@ class RestoreJob(models.Model):
         ("image", "Disk image (as a file)"),
         ("imagefiles", "Files and folders from inside an image"),
         ("server", "Whole server"),
+        ("systemstate", "System state (Windows)"),
     ]
     STATUSES = [
         ("extracting", "Copying files out of the image"),
@@ -448,6 +456,10 @@ class RestoreJob(models.Model):
     extract_forgotten = models.BooleanField(default=False)
     target_path = models.TextField(blank=True, default="")  # empty + overwrite = the original location
     overwrite = models.BooleanField(default=False)
+    # kind 'systemstate': agent_id/host are the SOURCE host (whose repository holds the snapshot); the restore runs on
+    # target_agent_id (empty = the same agent). authoritative_sysvol adds -authsysvol (Active Directory).
+    target_agent_id = models.CharField(max_length=255, blank=True, default="")
+    authoritative_sysvol = models.BooleanField(default=False)
     status = models.CharField(max_length=10, choices=STATUSES, default="pending")
     cancel_requested = models.BooleanField(default=False)
     token = models.CharField(max_length=64, unique=True, null=True, blank=True)

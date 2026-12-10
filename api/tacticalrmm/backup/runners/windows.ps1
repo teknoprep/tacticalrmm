@@ -8,16 +8,17 @@
 # NFS is Linux-only. Open files are read from a VSS shadow copy (restic --use-fs-snapshot).
 #
 # Settings come from the job document the server sends (keys rmm_backup_consistency, rmm_backup_backuptype,
-# rmm_backup_systemstate, rmm_backup_all_drives, rmm_backup_db_hooks, rmm_backup_include_docker; paths and
+# rmm_backup_include_systemstate, rmm_backup_all_drives, rmm_backup_db_hooks, rmm_backup_include_docker; paths and
 # excludes). The same names as RMM_BACKUP_* in the agent's own environment override the document
 # (break-glass, the same contract as the Linux runner):
 #   RMM_BACKUP_CONSISTENCY  none | crash | app   (default none = plain VSS file backup)
-#   RMM_BACKUP_BACKUPTYPE   files | systemstate | image | both   (default files)
+#   RMM_BACKUP_BACKUPTYPE   files | image | both   (default files; the legacy value systemstate = files + INCLUDE_SYSTEMSTATE)
 #                           files        the VSS file pass (the job's paths, or every drive with ALL_DRIVES)
-#                           systemstate  wbadmin system state into the staging folder, restic of that folder,
-#                                        no file pass
 #                           image, both  the file pass + wbadmin system state + bare-metal image (as before)
-#   RMM_BACKUP_SYSTEMSTATE  1 = also take the wbadmin system state after the file pass (files / both)
+#   RMM_BACKUP_INCLUDE_SYSTEMSTATE  1 = also take the wbadmin system state as its OWN snapshot (additive: files, image
+#                           or both keep running; a job with no paths and this on is a system-state-only job). The system
+#                           state snapshot shares the run id and carries the tags rmm-backup, run-<id>, job-<id>, systemstate.
+#                           A system-state failure ends the run `warn` ("system state failed: ...") - the file snapshot stays.
 #   RMM_BACKUP_ALL_DRIVES   1 = back up every local fixed volume with a drive letter (DriveType 3), not the paths
 #   RMM_BACKUP_IMAGE_MODE   off | image | both   legacy local override of BACKUPTYPE (no longer sent by the server)
 # HARD RULE: raw device or pseudo content is never backed up. Only DriveType=3 volumes with a drive letter;
@@ -73,7 +74,9 @@ $script:Reported = $false
 $CancelFlag = Join-Path $Work "cancel-$PID.flag"
 Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
 $script:PollJob = $null
-$script:Stats = @{ bytes_added = 0; total_bytes = 0; files_new = 0; snapshots = 0; snapshot_id = '' }
+$script:Stats = @{ bytes_added = 0; total_bytes = 0; files_new = 0; snapshots = 0; snapshot_id = ''; systemstate_snapshot_id = ''; systemstate_bytes = $null; systemstate_added = $null }
+$script:StateFailed = $false
+$script:FilesSnap = 
 # run summary: $null = unknown (sent as null)
 $script:Sum = @{ files_changed = $null; files_unmodified = $null; files_deleted = $null; bytes_new_files = $null; bytes_removed = $null; total_files = $null; diff_parent = '' }
 $script:Warns = @()
@@ -218,6 +221,9 @@ function Report-Done([string]$status, [string]$message) {
         files_new        = [int64]$script:Stats.files_new
         snapshots        = [int64]$script:Stats.snapshots
         snapshot_id      = $script:Stats.snapshot_id
+        systemstate_snapshot_id = [string]$script:Stats.systemstate_snapshot_id
+        systemstate_bytes = $script:Stats.systemstate_bytes
+        systemstate_added = $script:Stats.systemstate_added
         duration_seconds = [int]((Get-Date) - $T0).TotalSeconds
         files_changed    = $script:Sum.files_changed
         files_unmodified = $script:Sum.files_unmodified
@@ -338,9 +344,10 @@ function Resolve-Settings {
     $bt = (Get-Setting 'backuptype' '').ToLower()
     if ($legacy -and $map.ContainsKey($legacy) -and -not ([string]$env:RMM_BACKUP_BACKUPTYPE).Trim()) { $bt = $map[$legacy] }
     if (-not $bt) { $bt = 'files' }
-    if ($bt -cnotin @('files', 'systemstate', 'image', 'both')) { Fail "backup type must be files, systemstate, image or both (got '$bt')" }
+    if ($bt -cnotin @('files', 'systemstate', 'image', 'both')) { Fail "backup type must be files, image or both (got '$bt')" }
+    $script:IncludeState = Test-On (Get-Setting 'include_systemstate' '0')
+    if ($bt -ceq 'systemstate') { $bt = 'files'; $script:IncludeState = $true }   # legacy type value: files + the checkbox
     $script:BackupType = $bt
-    $script:IncludeState = Test-On (Get-Setting 'systemstate' '0')
     $script:AllDrives = Test-On (Get-Setting 'all_drives' '0')
     $script:SqlHooks = @()
     $hooks = Get-Setting 'db_hooks' ''
@@ -623,6 +630,12 @@ function Send-Folder([string]$dir, [string]$kind) {
         $script:Stats.bytes_added = [int64]$script:Stats.bytes_added + [int64]$add
         $script:Stats.total_bytes = [int64]$script:Stats.total_bytes + [int64]$x.total_bytes_processed
         if ($x.snapshot_id -and -not $script:Stats.snapshot_id) { $script:Stats.snapshot_id = [string]$x.snapshot_id }
+        if ($kind -ceq 'systemstate' -and $x.snapshot_id) {
+            # the system-state snapshot's own numbers (the totals above add every snapshot of the run)
+            $script:Stats.systemstate_snapshot_id = [string]$x.snapshot_id
+            $script:Stats.systemstate_bytes = [int64]$x.total_bytes_processed
+            $script:Stats.systemstate_added = [int64]$add
+        }
     }
     return ($rc -eq 0 -or $rc -eq 3)
 }
@@ -872,6 +885,80 @@ try {
         $kind = [string]$J.kind
         $full = ($kind -ceq 'server')
         $rpaths = @($J.paths | Where-Object { $_ })
+
+        if ($kind -ceq 'systemstate') {
+            # ---- System state recovery (OS level, disruptive). The API already required the typed host name and the
+            # acknowledgement. Steps: hostname check, restic restore of the tagged snapshot into a LOCAL staging folder,
+            # wbadmin start systemstaterecovery from it. The machine is NOT rebooted by this runner.
+            $srcHost = [string]$J.source_host
+            $here = [string]$env:COMPUTERNAME
+            if (-not $srcHost -or $srcHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$') { Fail 'the job document carries no valid source host name; nothing was restored' }
+            if ($srcHost.ToLower() -cne $here.ToLower()) {
+                Fail "machine name mismatch: the system state is from '$srcHost' but this machine is '$here'. A system state can only be recovered onto a machine with the same name; nothing was restored"
+            }
+            $wb = Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue
+            if (-not $wb) { Fail 'wbadmin.exe not found - the Windows Server Backup feature is not installed on this host (nothing was installed); nothing was restored' }
+            $so = Invoke-Restic @('snapshots', '--no-lock', '--json', $snap)
+            if (-not ((($so -join ' ') -cmatch '"systemstate"'))) { Fail "snapshot $($snap.Substring(0, 8)) is not tagged systemstate; nothing was restored" }
+            $st = Invoke-Restic @('stats', $snap, '--mode', 'restore-size', '--json')
+            $stm = [regex]::Match(($st -join ' '), '"total_size":\s*([0-9]+)')
+            if (-not $stm.Success) { Fail 'cannot determine the size of the snapshot; nothing was restored' }
+            $ssBytes = [int64]$stm.Groups[1].Value
+            $need = $ssBytes + [int64]($ssBytes / 5) + 268435456
+            $stv = Find-Staging $need @() $true
+            if (-not $stv) { Fail "no local volume has $need bytes free (and no existing WindowsImageBackup folder) for the staging copy of the system state; nothing was restored" }
+            $vol = $stv.Drive.ToUpper()
+            $stage = Join-Path ($vol + '\') ('RMMRestore\ss-' + $J.run_id)
+            if (Test-Path -LiteralPath $stage) { Fail "staging folder $stage already exists; nothing was restored" }
+            $wsbRoot = $vol + '\WindowsImageBackup'
+            $ssRc = $null
+            try {
+                Log "system state recovery of snapshot $($snap.Substring(0, 8)) (source host $srcHost): staging on $vol ($($stv.Free) bytes free, need about $need)"
+                New-Item -ItemType Directory -Path $stage -Force | Out-Null
+                $o = Invoke-Restic (@('restore', $snap, '--no-lock', '--json', '--verify', '--overwrite', 'never', '--target', $stage))
+                $rrc = $script:LastExit
+                $o | Where-Object { $_ -cmatch '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+                $sum = $o | Where-Object { $_ -cmatch '"message_type":"summary"' } | Select-Object -Last 1
+                if ($sum) { $sj = $sum | ConvertFrom-Json; $script:ResFiles = [int64]$sj.files_restored; $script:ResBytes = [int64]$sj.bytes_restored }
+                if ($rrc -ne 0) { Fail "restic restore of the system state snapshot failed (exit $rrc); nothing was applied" }
+                $wsb = @(Get-ChildItem -LiteralPath $stage -Directory -Recurse -Depth 3 -Filter 'WindowsImageBackup' -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+                if ($wsb.Count -eq 0) { Fail 'the snapshot holds no WindowsImageBackup folder; nothing was applied' }
+                # wbadmin reads a backup from the ROOT of a volume (or a share): move the restored folder there (same volume, instant)
+                if (Test-Path -LiteralPath $wsbRoot) { Fail "$wsbRoot already exists; nothing was applied" }
+                Move-Item -LiteralPath $wsb[0].FullName -Destination $wsbRoot
+                $vo = Invoke-Tool $wb.Source @('get', 'versions', ('-backupTarget:' + $vol), ('-machine:' + $srcHost))
+                @($vo) | Select-Object -Last 40 | ForEach-Object { Log "  wbadmin: $_" }
+                # newest version that can recover system state (blocks are listed oldest first)
+                $ver = ''
+                $cur = ''
+                foreach ($l in @($vo)) {
+                    if ($l -cmatch '^\s*Version identifier:\s*(\S+)') { $cur = $Matches[1]; continue }
+                    if ($cur -and $l -cmatch 'Can [Rr]ecover:.*System ?[Ss]tate') { $ver = $cur }
+                }
+                if (-not $ver) { Fail "wbadmin finds no system state version for machine $srcHost in the restored backup; nothing was applied" }
+                $wa = @('start', 'systemstaterecovery', ('-version:' + $ver), ('-backupTarget:' + $vol), '-quiet', ('-machine:' + $srcHost))
+                if ($J.authoritative_sysvol -eq $true) { $wa += '-authsysvol'; Log 'authoritative SYSVOL restore requested (-authsysvol)' }
+                Log ('wbadmin ' + ($wa -join ' '))
+                Test-Cancelled
+                $wo = Invoke-Tool $wb.Source $wa
+                $ssRc = [int]$script:LastExit
+                @($wo) | Select-Object -Last 40 | ForEach-Object { Log "  wbadmin: $_" }
+            } finally {
+                Remove-Item -LiteralPath $wsbRoot -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($null -eq $ssRc) { Fail 'wbadmin did not run; nothing was applied' }
+            if ($ssRc -eq 0) {
+                Log "check systemstate_applied: pass - evidence: wbadmin exit code $ssRc"
+                Log 'The server was NOT rebooted by this restore. Reboot it (planned) to finish applying the registry / AD / SYSVOL state.'
+                Report-Done 'ok' "systemstate_applied: pass (wbadmin exit code $ssRc). Snapshot $($snap.Substring(0, 8)) recovered; the server was NOT rebooted - a reboot is required to finish."
+                exit 0
+            }
+            Log "check systemstate_applied: FAIL - evidence: wbadmin exit code $ssRc"
+            Report-Done 'error' "systemstate_applied: FAIL (wbadmin exit code $ssRc); the system state was not applied - see log. The server was not rebooted."
+            exit 1
+        }
+
         if (-not $full -and $rpaths.Count -eq 0) { Fail 'no paths to restore' }
         foreach ($rp in $rpaths) {
             if (-not (Test-ResticPath ([string]$rp))) { Fail 'refusing a path that is not absolute or has control characters or ..' }
@@ -1010,9 +1097,11 @@ try {
     }
 
     # ------------------------------------------------------------ backup
-    $DoFiles = ($BackupType -cne 'systemstate')
+    # additive: the file pass and the system-state snapshot are independent. The state step also runs for an image.
     $DoImage = ($BackupType -cin @('image', 'both'))
-    $DoState = ($BackupType -ceq 'systemstate' -or $IncludeState -or $DoImage)
+    $DoState = ($IncludeState -or $DoImage)
+    # no paths and not all drives, with system state on: a system-state-only job (what an old type-systemstate job became)
+    $DoFiles = ($AllDrives -or @($J.paths | Where-Object { $_ }).Count -gt 0 -or -not $IncludeState)
     $sysDrive = ([string]$env:SystemDrive).ToUpper()
     $vols = @(Get-LocalVolumes)
     $script:VolumesSeen = @($vols | ForEach-Object { @{ path = ($_.Drive + '\'); fstype = [string]$_.Fs; size = [int64]$_.Size } })
@@ -1110,7 +1199,7 @@ try {
             $script:Stats.bytes_added = if ($null -ne $s.data_added_packed) { $s.data_added_packed } else { $s.data_added }
             $script:Stats.total_bytes = $s.total_bytes_processed
             $script:Stats.files_new = $s.files_new
-            if ($s.snapshot_id) { $script:Stats.snapshot_id = [string]$s.snapshot_id }
+            if ($s.snapshot_id) { $script:Stats.snapshot_id = [string]$s.snapshot_id; $script:FilesSnap = [string]$s.snapshot_id }
             if ($null -ne $s.files_changed) { $script:Sum.files_changed = [int64]$s.files_changed }
             if ($null -ne $s.files_unmodified) { $script:Sum.files_unmodified = [int64]$s.files_unmodified }
             if ($null -ne $s.total_files_processed) { $script:Sum.total_files = [int64]$s.total_files_processed }
@@ -1177,13 +1266,29 @@ try {
     }
 
     # ------------------------------------------------------------ system state + bare-metal image
-    # systemstate type: this is the whole backup (wbadmin into the staging folder, then restic of that folder)
+    # the system-state snapshot is its own restic snapshot (wbadmin into the staging folder, then restic of that folder),
+    # the same run id and tags as the file snapshot. Its errors are kept apart: they make the run `warn`, never `ok`, and
+    # never hide a file snapshot that was taken.
     if ($DoState) {
         Invoke-Wbadmin 'systemstate' $srcDrives
-        if ($BackupType -ceq 'systemstate' -and $script:HookResults['wbadmin:systemstate'] -ceq 'ok') { $msg = ('system state snapshot ' + ([string]$script:Stats.snapshot_id).Substring(0, [Math]::Min(8, ([string]$script:Stats.snapshot_id).Length))) }
+        $stateErrors = @($script:StepErrors)
+        $script:StepErrors = @()
+        if ($stateErrors.Count -gt 0) {
+            $script:StateFailed = $true
+            Set-HookResult 'wbadmin:systemstate' 'failed'
+            $m = 'system state failed: ' + ($stateErrors -join '; ')
+            Add-Warn $m
+            if ($status -ceq 'ok') { $status = 'warn' }
+            $msg += '; ' + $m
+            if ($DoFiles -and $script:FilesSnap) { $msg += ' (file snapshot ' + $script:FilesSnap.Substring(0, 8) + ' was taken)' }
+        } elseif ($script:Stats.systemstate_snapshot_id) {
+            $msg += '; system state snapshot ' + ([string]$script:Stats.systemstate_snapshot_id).Substring(0, 8)
+            if (-not $DoFiles) { $msg = $msg.TrimStart('; ') }
+        }
     }
     if ($DoImage) { Invoke-Wbadmin 'image' $srcDrives }
     if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
+    if ($script:StateFailed -and -not $DoFiles -and $status -ceq 'warn' -and -not $script:Stats.snapshot_id) { $status = 'error' }   # nothing at all was backed up
 
     # ------------------------------------------------------------ retention + validation
     $forget = @('forget', '--host', $J.host, '--tag', 'rmm-backup', '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,

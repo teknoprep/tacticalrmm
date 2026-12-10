@@ -11,8 +11,9 @@
 # Consistent backups (all optional; default = a plain live backup, exactly as before).
 # Env, set by the dispatcher (or the job document as J_CONSISTENCY, J_IMAGE_MODE, ...):
 #   RMM_BACKUP_CONSISTENCY  none|crash|app     (default none)
-#   RMM_BACKUP_BACKUPTYPE   files|image|both|systemstate   (job document default: files; systemstate is
-#                           Windows-only and fails here with a clear message; image/both need consistency)
+#   RMM_BACKUP_BACKUPTYPE   files|image|both   (job document default: files; the legacy value systemstate runs as files;
+#                           image/both need consistency)
+#   RMM_BACKUP_INCLUDE_SYSTEMSTATE  1 = Windows system state: logged and skipped here ("system state is Windows-only")
 #   RMM_BACKUP_ALL_DRIVES   1 = back up every local filesystem found with findmnt instead of the job's paths
 #                           (also when the path list is empty). Local types only (ext4 xfs btrfs vfat ntfs3 ntfs
 #                           zfs f2fs); never /dev /proc /sys /run /tmp /var/tmp, this runner's dirs or the repository.
@@ -898,6 +899,10 @@ case $BACKUPTYPE in
   *) fail "backup type must be files, image or both (got '$BACKUPTYPE')" ;;
 esac
 case $ALL_DRIVES in 1|true|yes|on) ALL_DRIVES=1 ;; *) ALL_DRIVES=0 ;; esac
+INCLUDE_SYSTEMSTATE=$(cfg INCLUDE_SYSTEMSTATE 0 | tr A-Z a-z)
+case $INCLUDE_SYSTEMSTATE in 1|true|yes|on)
+  [ "$MODE" = backup ] && log "system state is Windows-only; skipped on this host" ;;   # never an error, never fails the run
+esac
 DB_HOOKS=$(cfg DB_HOOKS '')
 FREEZE_MAX=$(cfg FREEZE_MAX 10)
 COW_PERCENT=$(cfg COW_PERCENT 15)

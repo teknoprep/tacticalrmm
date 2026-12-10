@@ -71,6 +71,10 @@ def run_warnings(run) -> list[str]:
     failed = sorted(
         str(k) for k, v in (getattr(run, "hook_results", None) or {}).items() if v == "failed"
     )
+    state = [k for k in failed if k == "wbadmin:systemstate"]
+    failed = [k for k in failed if k != "wbadmin:systemstate"]
+    if state:
+        out.append("system state failed: the system state snapshot of this run was not taken or not uploaded")
     if failed:
         out.append(f"database hook failed: {', '.join(failed[:5])}")
     return out
