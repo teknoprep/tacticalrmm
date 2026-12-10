@@ -16,7 +16,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import logic, validation
-from .models import BackupRun, ValidationRun
+from .models import BackupPolicyHostOverride, BackupRun, ValidationRun
 
 STALE_HOURS = 50  # two missed nights is a ticket; one is noise (docs/04 §4.3)
 OPEN = ("pending", "dispatched", "running")
@@ -189,6 +189,37 @@ def host_jobs(agent, jobs, latest, last_good=None, now=None) -> list[dict]:
             }
         )
     return rows
+
+
+def override_policies(agent_ids) -> dict[str, set]:
+    """{agent_id: {policy ids}} for the hosts that carry a per-host override."""
+    out: dict[str, set] = {}
+    for agent_id, pid in BackupPolicyHostOverride.objects.filter(agent_id__in=list(agent_ids)).values_list(
+        "agent_id", "policy_id"
+    ):
+        out.setdefault(agent_id, set()).add(pid)
+    return out
+
+
+def is_protected(agent, jobs, override_policy_ids=()) -> bool:
+    """THE definition of "protected" for the jobs list; "Unprotected" is exactly `not is_protected`.
+
+    Protected = the host is a member of a job (or carries an override on one that is in its scope), that job is
+    enabled and a storage location is effective (the job has one and it is enabled)."""
+    for j in jobs:
+        if not j.enabled or not j.backend_id or not j.backend.enabled:
+            continue
+        if logic.job_covers(j, agent) or (j.id in override_policy_ids and logic.job_in_scope_for(j, agent)):
+            return True
+    return False
+
+
+def split_protection(agents, jobs, overrides) -> tuple[list, list]:
+    """(protected, unprotected): a partition of `agents`, so the two counts always add up to all."""
+    prot, unprot = [], []
+    for a in agents:
+        (prot if is_protected(a, jobs, overrides.get(a.agent_id, ())) else unprot).append(a)
+    return prot, unprot
 
 
 def empty_counts() -> dict:

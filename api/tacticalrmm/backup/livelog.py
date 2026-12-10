@@ -174,10 +174,28 @@ def apply_chunk(obj, offset: int, chunk: str) -> int | None:
     return end
 
 
+class OffsetGap(Exception):
+    """A chunk starts beyond what is stored: bytes in between were never received. `have` is where to resume."""
+
+    def __init__(self, have: int):
+        super().__init__(f"chunk offset is ahead of the stored log (have {have})")
+        self.have = have
+
+
 def append(model, pk: int, offset: int, chunk: str) -> int | None:
-    """Append one chunk at `offset` to row `pk` of `model`. Returns the new stream end, or None when closed."""
+    """Append one chunk at `offset` to row `pk` of `model`. Returns the new stream end, or None when closed.
+
+    The row lock is what serialises concurrent chunks: the second one waits, then sees the first one's
+    `log_sent` and is treated as a retry/overlap (no duplicate bytes). A chunk ahead of the stored end
+    raises OffsetGap (the view answers 409) instead of being glued on at the wrong place.
+
+    The locking query must never join: Postgres refuses FOR UPDATE on the nullable side of an outer join
+    (NotSupportedError; SQLite does not care, which is how that shipped). `of=("self",)` plus no
+    select_related; relations (backend, for masking) load lazily after the lock."""
     with transaction.atomic():
-        obj = model.objects.select_for_update(of=("self",)).select_related("backend").get(pk=pk)
+        obj = model.objects.select_for_update(of=("self",)).get(pk=pk)
+        if obj.status not in TERMINAL and offset > sent_end(obj):
+            raise OffsetGap(sent_end(obj))
         end = apply_chunk(obj, offset, chunk)
         if end is not None:
             obj.save(update_fields=["log", "log_bytes"] + (TRACK_FIELDS if hasattr(obj, "log_sent") else []))

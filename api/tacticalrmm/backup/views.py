@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import re
 from datetime import timedelta
 from types import SimpleNamespace
@@ -39,6 +40,7 @@ from .models import (
     ValidationSchedule,
     ValidationTemplate,
 )
+
 from .permissions import BackupBrowsePerms, BackupPerms, SuperuserOnly, ValidationHostPerms
 from .serializers import (
     AiValidationTemplateSerializer,
@@ -56,6 +58,8 @@ from .serializers import (
     ValidationTemplateSerializer,
     _is_superuser,
 )
+
+logger = logging.getLogger("trmm")
 
 STALE_HOURS = report.STALE_HOURS
 
@@ -443,6 +447,7 @@ class GetBackupHosts(APIView):
             .only("agent_id", "wbadmin_available")
         ):
             wbadmin.setdefault(r.agent_id, r.wbadmin_available)
+        overrides = report.override_policies([a.agent_id for a in agents])
         rows = []
         for a in agents:
             dk = docker.get(a.agent_id)
@@ -469,6 +474,7 @@ class GetBackupHosts(APIView):
                     "health": report.worst(per_job.values()) if per_job else (
                         "disabled" if covering else "unprotected"
                     ),
+                    "protected": report.is_protected(a, jobs, overrides.get(a.agent_id, ())),
                     "last_run": BackupRunSerializer(run).data if run else None,
                     "docker_detected": bool(dk and dk.docker_detected),
                     "docker_seen_at": dk.docker_seen_at if dk else None,
@@ -929,10 +935,16 @@ class AgentLog(APIView):
         except (TypeError, ValueError):
             offset = -1
         if not isinstance(chunk, str) or offset < 0:
+            logger.warning("backup log chunk rejected (400 malformed): %s id=%s", type(obj).__name__, obj.pk)
             return Response({"detail": "offset must be a non-negative integer and chunk a string"}, status=400)
         if len(chunk) > livelog.POST_MAX * 2:
+            logger.warning("backup log chunk rejected (413 too large): %s id=%s", type(obj).__name__, obj.pk)
             return Response({"detail": "chunk is larger than 64 KB"}, status=413)
-        end = livelog.append(type(obj), obj.pk, offset, chunk)
+        try:
+            end = livelog.append(type(obj), obj.pk, offset, chunk)
+        except livelog.OffsetGap as e:
+            logger.warning("backup log chunk rejected (409 offset %s ahead of %s): %s id=%s", offset, e.have, type(obj).__name__, obj.pk)
+            return Response({"detail": f"offset {offset} is ahead of the stored log; resume at {e.have}", "offset": e.have}, status=409)
         if end is None:
             return Response({"offset": livelog.sent_end(obj), "closed": True})
         return Response({"offset": end, "closed": False})
@@ -2479,7 +2491,7 @@ class AgentValidateReport(APIView):
         d = request.data if isinstance(request.data, dict) else {}
         phase = d.get("phase")
         with transaction.atomic():
-            run = ValidationRun.objects.select_for_update().select_related("backend", "schedule").get(pk=run.pk)
+            run = ValidationRun.objects.select_for_update(of=("self",)).select_related("backend", "schedule").get(pk=run.pk)
             if run.status not in ("dispatched", "running"):
                 return Response({"detail": "this run is closed"}, status=403)
             if phase == "start":
