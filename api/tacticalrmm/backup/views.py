@@ -1479,7 +1479,7 @@ class GetAddRestores(APIView):
         sid = d.get("snapshot_id")
         if not isinstance(sid, str) or not logic.HEX64.match(sid):
             raise ValidationError({"snapshot_id": "must be the full 64-character snapshot id"})
-        run = BackupRun.objects.filter(agent_id=agent.agent_id, backend=backend, snapshot_id=sid, status__in=["ok", "warn"]).order_by("-id").first()
+        run = serverrestore.run_for_snapshot(backend, agent.agent_id, sid)
         source = SimpleNamespace(agent_id=agent.agent_id, hostname=agent.hostname, os=os_, client_id=agent.site.client_id)
         target_agent = host = rule = account = None
         taken = set()
@@ -1609,6 +1609,15 @@ class GetRestoreLog(APIView):
 
     def get(self, request, pk):
         job = get_object_or_404(_scoped_restores(request), pk=pk)
+        t = RestoreTarget.objects.select_related("validation_run").filter(restore=job, kind__in=serverrestore.EXTERNAL_KINDS).first()
+        if t is not None and t.validation_run is not None:   # the runner's log lives on its run (+ the AWS worker's own notes)
+            run = t.validation_run
+            if "offset" in request.query_params:
+                out = livelog.poll_payload(run, _offset(request))
+                out["summary"] = None
+                return Response(out)
+            text = "\n".join(x for x in (t.log if t.kind == "aws" else "", run.log) if x)
+            return Response({"id": job.id, "log": text, "message": job.message})
         if "offset" in request.query_params:
             out = livelog.poll_payload(job, _offset(request))
             out["summary"] = None

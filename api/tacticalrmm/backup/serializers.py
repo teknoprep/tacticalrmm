@@ -457,6 +457,7 @@ class CloudAccountSerializer(serializers.ModelSerializer):
     They are used by the backend alone and never reach an agent, a job document or EC2 user-data."""
 
     has_keys = serializers.BooleanField(read_only=True)
+    instance_types = serializers.SerializerMethodField()   # the allow-list the restore form offers (settings, with a default)
     access_key = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=True)
     secret_key = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
 
@@ -464,9 +465,14 @@ class CloudAccountSerializer(serializers.ModelSerializer):
         model = CloudAccount
         fields = [
             "id", "name", "provider", "region", "assume_role_arn", "enabled", "has_keys", "access_key", "secret_key",
-            "created_time", "modified_time",
+            "instance_types", "created_time", "modified_time",
         ]
         read_only_fields = ["id", "created_time", "modified_time"]
+
+    def get_instance_types(self, obj):
+        from .serverrestore import aws_instance_allowlist
+
+        return aws_instance_allowlist()
 
     def validate_region(self, v):
         from .serverrestore import RE_REGION

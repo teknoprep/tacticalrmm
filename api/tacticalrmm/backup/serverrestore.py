@@ -118,6 +118,23 @@ def restored_copy_isolation(host: ValidationHost, mode: str, rule: IsolationRule
 
 
 # ---------------------------------------------------------------- the request
+def run_for_snapshot(backend, agent_id: str, snapshot_id: str):
+    """The successful BackupRun a snapshot belongs to: by the run's own snapshot id, else by the `run-<id>` tag in the
+    cached snapshot listing (a files+image run has several snapshots; any of them identifies the run)."""
+    from . import imagebrowse
+
+    ok = ("ok", "warn")
+    run = BackupRun.objects.filter(agent_id=agent_id, backend=backend, snapshot_id=snapshot_id, status__in=ok).order_by("-id").first()
+    if run is not None:
+        return run
+    br = logic.find_cached_browse(backend.id, agent_id, "snapshots")
+    for tag in imagebrowse.snapshot_tags(br.result if br else None, snapshot_id) or []:
+        m = re.fullmatch(r"run-(\d+)", tag)
+        if m:
+            return BackupRun.objects.filter(pk=int(m.group(1)), agent_id=agent_id, backend=backend, status__in=ok).first()
+    return None
+
+
 VMID_MIN_ABSOLUTE = 100
 RE_SUBNET = re.compile(r"^subnet-[0-9a-f]{8,17}$")
 RE_SG = re.compile(r"^sg-[0-9a-f]{8,17}$")

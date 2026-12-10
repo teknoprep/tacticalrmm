@@ -224,6 +224,21 @@ class RequestRuleTests(Base):
         self.assertIsNotNone(job.target.validation_run_id)
 
 
+class RunLookupTests(Base):
+    def test_any_snapshot_of_a_run_finds_the_run_through_its_run_tag(self):
+        from backup.models import BrowseRequest
+
+        self.assertEqual(serverrestore.run_for_snapshot(self.backend, "SRCAGENT0001", SNAP), self.run_)
+        img = "f" * 64
+        self.assertIsNone(serverrestore.run_for_snapshot(self.backend, "SRCAGENT0001", img))
+        BrowseRequest.objects.create(
+            backend=self.backend, agent_id="SRCAGENT0001", op="snapshots", status="done", finished_at=timezone.now(),
+            result={"snapshots": [{"id": img, "tags": ["rmm-backup", "image", f"run-{self.run_.id}"]}]},
+        )
+        self.assertEqual(serverrestore.run_for_snapshot(self.backend, "SRCAGENT0001", img), self.run_)
+        self.assertIsNone(serverrestore.run_for_snapshot(self.backend, "OTHERAGENT", img))
+
+
 class CloudAccountTests(TestCase):
     def test_keys_are_encrypted_write_only_and_never_in_a_job_document(self):
         a = CloudAccount(name="x")
