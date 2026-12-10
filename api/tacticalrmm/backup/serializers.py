@@ -7,7 +7,9 @@ from rest_framework import serializers
 
 from tacticalrmm.permissions import _has_perm_on_client
 
+from . import probes as probelib
 from .models import (
+    AiValidationTemplate,
     BackupNotify,
     BackupPolicy,
     BackupPolicyHostOverride,
@@ -787,11 +789,21 @@ class ValidationScheduleSerializer(serializers.ModelSerializer):
             "id", "name", "client", "client_name", "backend", "backend_name", "source_agent_id", "source_host",
             "snapshot", "template", "template_name", "paths", "sample_files", "sample_max_mb", "db_checks",
             "max_restore_gb", "frequency", "run_time", "timezone", "last_dispatch_date", "enabled",
-            "isolation_mode", "isolation_rule", "isolation_rule_name", "created_time", "modified_time",
+            "isolation_mode", "isolation_rule", "isolation_rule_name", "ai_template", "ai_template_name",
+            "ai_required", "created_time", "modified_time",
         ]
         read_only_fields = ["id", "source_host", "last_dispatch_date", "created_time", "modified_time"]
 
     isolation_rule_name = serializers.SerializerMethodField()
+    ai_template_name = serializers.SerializerMethodField()
+
+    def get_ai_template_name(self, obj):
+        return obj.ai_template.name if obj.ai_template else None
+
+    def validate_ai_template(self, v):
+        if v is not None and not v.enabled:
+            raise serializers.ValidationError("This AI template is disabled.")
+        return v
 
     def get_isolation_rule_name(self, obj):
         return obj.isolation_rule.name if obj.isolation_rule else None
@@ -852,6 +864,11 @@ class ValidationScheduleSerializer(serializers.ModelSerializer):
         client = g("client")
         if backend and backend.client_id and client and backend.client_id != client.pk:
             raise serializers.ValidationError({"backend": "This location belongs to another client."})
+        ai_tpl = g("ai_template")
+        if ai_tpl is not None and ai_tpl.client_id is not None and (client is None or ai_tpl.client_id != client.pk):
+            raise serializers.ValidationError({"ai_template": "This AI template belongs to another client."})
+        if g("ai_required") and ai_tpl is None:
+            raise serializers.ValidationError({"ai_required": "Pick an AI template first."})
         mode = g("isolation_mode")
         if self.instance is None and "isolation_mode" not in attrs and not attrs.get("isolation_rule"):
             from .validation import default_rule
@@ -889,7 +906,15 @@ class ValidationRunSerializer(serializers.ModelSerializer):
             "source_host", "snapshot_id", "snapshot_time", "template_name", "pve_agent_id", "vmid", "vm_name",
             "status", "verdict", "checks", "evidence", "isolation_mode", "isolation_rule_name", "iso_evidence", "cancel_requested", "dispatched_at", "started_at",
             "finished_at", "cleaned_at", "message", "created_time",
+            "ai_template_name", "ai_status", "ai_findings", "ai_raw", "ai_started", "ai_finished", "ai_required",
         ]
+
+    # ai_* is ADVISORY and shown next to the verdict, never merged into it. ai_required says whether the schedule
+    # would have downgraded the run to 'warn' on a non-pass AI result (a snapshot taken when the run was planned).
+    ai_required = serializers.SerializerMethodField()
+
+    def get_ai_required(self, obj):
+        return bool(((obj.evidence or {}).get("plan") or {}).get("ai", {}).get("required"))
 
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None
@@ -899,3 +924,62 @@ class ValidationRunSerializer(serializers.ModelSerializer):
 
     def get_source_host(self, obj):
         return (obj.evidence or {}).get("plan", {}).get("source_host", "")
+
+
+class AiValidationTemplateSerializer(serializers.ModelSerializer):
+    """The probes are screened here with the SAME deny-list the runner applies (probes.DENY_PATTERNS)."""
+
+    client_name = serializers.SerializerMethodField()
+    scope = serializers.SerializerMethodField()
+    in_use = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AiValidationTemplate
+        fields = [
+            "id", "name", "client", "client_name", "scope", "description", "prompt", "probes", "evidence_scope",
+            "model_hint", "max_output_bytes", "enabled", "in_use", "created_time", "modified_time",
+        ]
+        read_only_fields = ["id", "created_time", "modified_time"]
+
+    def get_client_name(self, obj):
+        return obj.client.name if obj.client else None
+
+    def get_scope(self, obj):
+        return "client" if obj.client_id else "global"
+
+    def get_in_use(self, obj):
+        return obj.schedules.count()
+
+    def validate_name(self, v):
+        v = (v or "").strip()
+        if not v or len(v) > 100 or _BAD_CTRL.search(v):
+            raise serializers.ValidationError("A name of up to 100 characters.")
+        return v
+
+    def validate_prompt(self, v):
+        v = (v or "").strip()
+        if len(v) < 10 or len(v) > 20000:
+            raise serializers.ValidationError("The instruction must be 10 to 20000 characters.")
+        return v
+
+    def validate_probes(self, v):
+        try:
+            return probelib.clean_probes(v)
+        except ValueError as e:
+            raise serializers.ValidationError(str(e))
+
+    def validate_evidence_scope(self, v):
+        try:
+            return probelib.clean_scope(v)
+        except ValueError as e:
+            raise serializers.ValidationError(str(e))
+
+    def validate_max_output_bytes(self, v):
+        if not 1000 <= v <= 200000:
+            raise serializers.ValidationError("1000 to 200000 bytes.")
+        return v
+
+    def validate(self, attrs):
+        g = lambda k: _eff(self, attrs, k)  # noqa: E731
+        _check_client(self, g("client"))
+        return attrs

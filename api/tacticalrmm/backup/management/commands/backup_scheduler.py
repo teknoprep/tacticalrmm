@@ -26,7 +26,7 @@ from django.utils import timezone
 
 from agents.models import Agent
 from tacticalrmm.constants import AGENT_STATUS_ONLINE
-from backup import logic, notify, validation
+from backup import ai_validation, logic, notify, validation
 from backup.models import (
     BackupPolicy,
     BackupRun,
@@ -223,6 +223,7 @@ class Command(BaseCommand):
         self.queue_sweeps(now)
         self.dispatch_validations(now)
         self.expire_validations(now)
+        self.run_ai_validations(now)
 
     def expand_validations(self, now):
         """A schedule is due once every `frequency` days, within 6 h after its run_time."""
@@ -271,6 +272,18 @@ class Command(BaseCommand):
                 continue
             if validation.dispatch_validation(run):
                 self.log(f"dispatched validation run {run.id} ({run.mode})")
+
+    def run_ai_validations(self, now):
+        """Advisory AI judgement of finished validation runs. Starts worker threads and returns at once, so a slow
+        model never delays the tick; it cannot change a verdict (validation.apply_ai_result)."""
+        if self.dry:
+            return
+        try:
+            n = ai_validation.kick(now, wait=not validation.DIRECT_WORKERS)   # --once: let the process outlive the threads
+            if n:
+                self.log(f"AI validation: started {n} evaluation(s)")
+        except Exception as e:  # noqa: BLE001 - never break the tick for an advisory feature
+            self.stderr.write(f"AI validation kick failed: {e!r}")
 
     def expire_validations(self, now):
         if self.dry:

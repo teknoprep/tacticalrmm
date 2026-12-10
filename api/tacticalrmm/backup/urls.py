@@ -34,6 +34,8 @@ urlpatterns = [
     path("validation/hosts/<int:pk>/provision/", views.ProvisionValidationHost.as_view()),
     path("validation/isolation-rules/", views.GetAddIsolationRules.as_view()),
     path("validation/isolation-rules/<int:pk>/", views.GetUpdateDeleteIsolationRule.as_view()),
+    path("validation/ai-templates/", views.GetAddAiTemplates.as_view()),
+    path("validation/ai-templates/<int:pk>/", views.GetUpdateDeleteAiTemplate.as_view()),
     path("validation/templates/", views.GetAddValidationTemplates.as_view()),
     path("validation/templates/<int:pk>/", views.GetUpdateDeleteValidationTemplate.as_view()),
     path("validation/schedules/", views.GetAddValidationSchedules.as_view()),
@@ -42,6 +44,7 @@ urlpatterns = [
     path("validation/runs/", views.GetValidationRuns.as_view()),
     path("validation/runs/<int:pk>/", views.GetValidationRun.as_view()),
     path("validation/runs/<int:pk>/log/", views.GetValidationRunLog.as_view()),
+    path("validation/runs/<int:pk>/ai/", views.RerunValidationAi.as_view()),
     path("validation/runs/<int:pk>/cancel/", views.CancelValidationRun.as_view()),
     # called by the runner on the agent, authenticated by the run's one-time token
     path("agent/job/", views.AgentJob.as_view()),

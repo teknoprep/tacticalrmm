@@ -17,8 +17,9 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import livelog, logic, notify, report, validation
+from . import ai_validation, livelog, logic, notify, report, validation
 from .models import (
+    AiValidationTemplate,
     BackupNotify,
     BackupPolicy,
     BackupPolicyHostOverride,
@@ -35,6 +36,7 @@ from .models import (
 )
 from .permissions import BackupBrowsePerms, BackupPerms, ValidationHostPerms
 from .serializers import (
+    AiValidationTemplateSerializer,
     BackupNotifySerializer,
     BackupPolicyHostOverrideSerializer,
     BackupPolicySerializer,
@@ -1465,6 +1467,89 @@ class GetUpdateDeleteIsolationRule(APIView):
         return Response("ok")
 
 
+def _scoped_ai_templates(request):
+    qs = AiValidationTemplate.objects.select_related("client")
+    if not _is_superuser(request.user):
+        qs = qs.filter(Q(client__in=_allowed_clients(request)) | Q(client__isnull=True))
+    client = _qint(request, "client")
+    if client:
+        qs = qs.filter(Q(client_id=client) | Q(client__isnull=True))
+    return qs
+
+
+class GetAddAiTemplates(APIView):
+    """GET (read) / POST (can_manage_sites; a global template: superuser only) /backup/validation/ai-templates/"""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request):
+        return Response(AiValidationTemplateSerializer(_scoped_ai_templates(request), many=True).data)
+
+    def post(self, request):
+        s = AiValidationTemplateSerializer(data=request.data, context={"request": request})
+        s.is_valid(raise_exception=True)
+        obj = s.save()
+        _audit_validation(
+            request.user.username,
+            f"{request.user.username} created AI validation template #{obj.id} '{obj.name}' "
+            f"({'global' if obj.client_id is None else 'client ' + obj.client.name}, {len(obj.probes)} probes)",
+            debug={"ai_template_id": obj.id},
+        )
+        return Response(AiValidationTemplateSerializer(obj).data, status=201)
+
+
+class GetUpdateDeleteAiTemplate(APIView):
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        return Response(AiValidationTemplateSerializer(get_object_or_404(_scoped_ai_templates(request), pk=pk)).data)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(_scoped_ai_templates(request), pk=pk)
+        if not _can_write_validation(request, obj.client):   # global: superuser only
+            return Response({"detail": "No access to this template."}, status=403)
+        s = AiValidationTemplateSerializer(obj, data=request.data, partial=True, context={"request": request})
+        s.is_valid(raise_exception=True)
+        obj = s.save()
+        _audit_validation(
+            request.user.username, f"{request.user.username} changed AI validation template #{obj.id} '{obj.name}'",
+            debug={"ai_template_id": obj.id},
+        )
+        return Response(AiValidationTemplateSerializer(obj).data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(_scoped_ai_templates(request), pk=pk)
+        if not _can_write_validation(request, obj.client):
+            return Response({"detail": "No access to this template."}, status=403)
+        if obj.schedules.exists():
+            return Response({"detail": "Schedules still use this template."}, status=409)
+        name = obj.name
+        obj.delete()
+        _audit_validation(request.user.username, f"{request.user.username} deleted AI validation template '{name}'")
+        return Response("ok")
+
+
+class RerunValidationAi(APIView):
+    """POST /backup/validation/runs/<pk>/ai/ - queue the AI evaluation of a finished run again (e.g. after a prompt
+    change). The scheduler tick picks it up; the deterministic verdict is not recomputed."""
+
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def post(self, request, pk):
+        run = get_object_or_404(_scoped_validation_runs(request), pk=pk)
+        if run.client_id is None and not _is_superuser(request.user):
+            return Response({"detail": "No access to this run."}, status=403)
+        ok, why = ai_validation.requeue(run)
+        if not ok:
+            return Response({"detail": why}, status=409)
+        _audit_validation(
+            request.user.username, f"{request.user.username} re-ran the AI evaluation of validation run #{run.id}",
+            debug={"run_id": run.id},
+        )
+        run.refresh_from_db()
+        return Response(ValidationRunSerializer(run).data, status=202)
+
+
 class GetAddValidationTemplates(APIView):
     """Templates are part of the host's infrastructure config: read for all, write for superusers."""
 
@@ -1706,8 +1791,10 @@ class AgentValidateReport(APIView):
                     run.cleaned_at = timezone.now()
                     run.save(update_fields=["cleaned_at"])
                 return Response("ok")
+            if phase == "probes":
+                return Response("ok") if validation.record_probes(run, d.get("probes")) else Response({"detail": "malformed probes"}, status=400)
             if phase != "done":
-                return Response({"detail": "phase must be start, vm, check or done"}, status=400)
+                return Response({"detail": "phase must be start, vm, check, probes or done"}, status=400)
             return self._done(run, d)
 
     @staticmethod

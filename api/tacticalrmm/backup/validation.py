@@ -32,6 +32,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from . import logic
+from . import probes as probelib
 from .models import BackupRun, IsolationRule, StorageBackend, ValidationHost, ValidationRun, ValidationSchedule
 
 ACTIVE = ("pending", "dispatched", "running")
@@ -235,6 +236,29 @@ def resolve_snapshot(schedule: ValidationSchedule):
     return run.snapshot_id, run.finished_at
 
 
+def ai_snapshot(schedule: ValidationSchedule) -> dict | None:
+    """Copy the schedule's AI template into the plan, so editing or renaming the template never changes a run
+    that was already planned. Probes are screened again here (defence in depth, see probes.py)."""
+    tpl = schedule.ai_template
+    if tpl is None or not tpl.enabled:
+        return None
+    snap = {
+        "template_id": tpl.pk,
+        "name": tpl.name,
+        "prompt": tpl.prompt,
+        "evidence_scope": list(tpl.evidence_scope or []),
+        "model_hint": tpl.model_hint or "",
+        "max_output_bytes": int(tpl.max_output_bytes or 60000),
+        "required": bool(schedule.ai_required),
+        "probes": [],
+    }
+    try:
+        snap["probes"] = probelib.clean_probes(tpl.probes)
+    except ValueError as e:
+        snap["probe_error"] = str(e)[:300]   # no probe runs; the AI is told so and judges what it has
+    return snap
+
+
 def new_run(schedule: ValidationSchedule, *, snapshot=None) -> ValidationRun:
     """A pending validation run. The plan is copied now so editing the schedule never changes a run."""
     tpl = schedule.template
@@ -253,6 +277,9 @@ def new_run(schedule: ValidationSchedule, *, snapshot=None) -> ValidationRun:
             "cores": tpl.cores, "memory_mb": tpl.memory_mb, "features": list(tpl.features or []),
         },
     }
+    ai_snap = ai_snapshot(schedule)
+    if ai_snap:
+        plan["ai"] = ai_snap
     iso_error = ""
     try:
         plan["isolation"] = isolation_doc(host, schedule)   # snapshot: later edits of the rule never reach this run
@@ -272,6 +299,7 @@ def new_run(schedule: ValidationSchedule, *, snapshot=None) -> ValidationRun:
         status="pending",
         isolation_mode=schedule.isolation_mode,
         isolation_rule_name=plan["isolation"].get("rule_name", ""),
+        ai_template_name=(ai_snap or {}).get("name", ""),   # a snapshot: renaming the template later never rewrites history
         evidence={"plan": plan},
     )
     if iso_error:
@@ -324,6 +352,67 @@ def finish(run: ValidationRun, status: str, message: str, *, verdict: bool = Tru
         fields.append("iso_evidence")
     except Exception:  # noqa: BLE001 - never let bookkeeping lose the verdict
         pass
+    try:
+        if _queue_ai(run):
+            fields += ["ai_status", "ai_findings", "ai_raw", "ai_started", "ai_finished"]
+    except Exception:  # noqa: BLE001 - the advisory AI must never cost a run its verdict
+        pass
+    run.save(update_fields=fields)
+
+
+def _queue_ai(run: ValidationRun) -> bool:
+    """A finished validate run whose plan carries an AI template is queued for the scheduler tick (ai_status
+    'pending'); anything else is marked 'skipped' with the reason. Never touches status or verdict."""
+    ai = _plan(run).get("ai")
+    if run.mode != "validate" or not ai:
+        return False
+    run.ai_template_name = ai.get("name", "")
+    run.ai_findings = ""
+    run.ai_raw = {}
+    run.ai_started = run.ai_finished = None
+    if run.status == "cancelled" or not run.started_at:
+        run.ai_status = "skipped"
+        run.ai_findings = "The run never started or was cancelled, so there was nothing to judge."
+    else:
+        run.ai_status = "pending"
+    return True
+
+
+AI_RAW_CAP = 20000
+
+
+def apply_ai_result(run: ValidationRun, status: str, findings: str, raw: dict | None = None) -> None:
+    """Store the AI's judgement. THE HARD RULE lives here:
+
+      * the AI is ADVISORY. This function never writes run.verdict and never turns a run into 'error'; the verdict
+        comes only from evaluate_validation() over the deterministic required checks (incl. isolation_applied
+        and isolation_selftest).
+      * if the schedule requires the AI ('required' in the plan snapshot) and it did not answer 'pass', a run that
+        the deterministic checks marked 'ok' becomes 'warn' - not healthy, but not failed - and the message says
+        why. A later AI pass (re-run) that clears the problem puts it back to 'ok'.
+    """
+    run.ai_status = status if status in ("skipped", "pass", "warn", "fail", "error") else "error"
+    run.ai_findings = (findings or "")[:20000]
+    raw = raw or {}
+    text = json.dumps(raw, default=str)
+    run.ai_raw = raw if len(text) <= AI_RAW_CAP else {"truncated": text[:AI_RAW_CAP]}
+    run.ai_finished = timezone.now()
+    fields = ["ai_status", "ai_findings", "ai_raw", "ai_finished"]
+    required = bool(_plan(run).get("ai", {}).get("required"))
+    evidence = dict(run.evidence or {})
+    note = "AI validation did not pass (required by this schedule): "
+    if required and run.ai_status != "pass" and run.status == "ok":
+        run.status = "warn"   # verdict untouched: still whatever evaluate_validation() said
+        run.message = (note + f"{run.ai_status}. " + (run.message or ""))[:2000]
+        evidence["ai_downgraded"] = True
+        run.evidence = evidence
+        fields += ["status", "message", "evidence"]
+    elif evidence.get("ai_downgraded") and run.ai_status == "pass" and run.status == "warn" and run.verdict == "pass":
+        run.status = "ok"
+        run.message = (run.message or "").replace(note + "fail. ", "").replace(note + "error. ", "").replace(note + "warn. ", "")
+        evidence.pop("ai_downgraded", None)
+        run.evidence = evidence
+        fields += ["status", "message", "evidence"]
     run.save(update_fields=fields)
 
 
@@ -411,6 +500,8 @@ def job_doc(run: ValidationRun) -> dict | None:
             "memory_mb": tpl.get("memory_mb", 4096),
             "features": list(tpl.get("features", [])),
             "limit_upload_kib": 0,
+            "probes": json.dumps((plan.get("ai") or {}).get("probes", []), separators=(",", ":")),
+            "probe_max_bytes": (plan.get("ai") or {}).get("max_output_bytes", 60000),
             "dest": logic._dest_doc(dest),
             "repo_path": key.repo_path,
             "repo_password": key.password,
@@ -512,7 +603,7 @@ CANCEL_LINE = b"RMMV_CANCEL\n"
 CANCEL_GRACE_SECONDS = 180      # after the cancel line, the script destroys the VM; then ssh is killed
 LOG_KEEP = 65536
 SSH_CONNECT_TIMEOUT = 15
-SECRET_LINE_RE = re.compile(r"(?i:pass(?:word)?\s*[=:]|obscure)|SECRET|TOKEN|KEY")
+SECRET_LINE_RE = re.compile(r"(?i:pass(?:word)?\s*[=:]|obscure)|SECRET|TOKEN|KEY|ADMINURL")
 _FPR_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}=?$")
 
 
@@ -779,6 +870,8 @@ def apply_event(run: ValidationRun, host: ValidationHost, d: dict) -> None:
         if record_check(run, chk) and isinstance(chk, dict) and chk.get("id") == "cleanup" and chk.get("status") == "pass":
             run.cleaned_at = timezone.now()
             run.save(update_fields=["cleaned_at"])
+    elif phase == "probes":
+        record_probes(run, d.get("probes"))
     elif phase == "done":
         ev = d.get("evidence")
         if isinstance(ev, dict):
@@ -960,6 +1053,35 @@ def record_check(run: ValidationRun, raw) -> bool:
     checks.append(chk)
     run.checks = checks
     run.save(update_fields=["checks"])
+    return True
+
+
+def record_probes(run: ValidationRun, raw) -> bool:
+    """Store the probe outputs the runner reported. Evidence only: scrubbed, capped, and never read by the verdict."""
+    if not isinstance(raw, list):
+        return False
+    cap = int((_plan(run).get("ai") or {}).get("max_output_bytes") or 60000)
+    out, total = [], 0
+    for item in raw[: probelib.MAX_PROBES]:
+        if not isinstance(item, dict):
+            continue
+        pid = _s(item.get("id"), 40)
+        if not CHECK_ID_RE.match(pid):
+            continue
+        text = clean_output(_s(item.get("output"), cap), run)
+        total += len(text)
+        if total > 300000:
+            text = "(omitted: evidence size cap)"
+        try:
+            code = int(item.get("exit_code"))
+        except (TypeError, ValueError):
+            code = -1
+        out.append({"id": pid, "label": _s(item.get("label"), 100), "exit_code": code,
+                    "truncated": bool(item.get("truncated")), "output": text})
+    evidence = dict(run.evidence or {})
+    evidence["probes"] = out
+    run.evidence = evidence
+    run.save(update_fields=["evidence"])
     return True
 
 

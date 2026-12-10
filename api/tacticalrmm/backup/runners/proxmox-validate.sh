@@ -1241,6 +1241,100 @@ mysql -N -B "$n" -e "$q"' sh "$gd" "$query"); rc=$?
   else chk db_restore fail "every configured dump loads with ON_ERROR_STOP and its query meets its minimum" "$dbobs"; fi
 fi
 
+# ---- AI validation probes (read-only evidence for the advisory AI judgement; never part of the verdict)
+# The command is ONE argv element of `qm guest exec` - no host shell ever sees it. Same deny-list as the server
+# (backup/probes.py DENY_PATTERNS); tests/test_ai_validation.py asserts both copies are identical.
+if [ -n "${J_PROBES:-}" ] && [ "$J_PROBES" != "[]" ] && [ "$J_PROBES" != "null" ]; then
+  need_go
+  log "AI probes: running read-only commands inside the test VM"
+  printf '%s' "$J_PROBES" > "$W/probes.json"
+  python3 - "$W/probes.json" "$VMID" "$J_OS" "${GROOT:-}" "${J_PROBE_MAX_BYTES:-60000}" "$CANCEL_FLAG" > "$W/probes.out.json" 2>>"$LOG" <<'PY' || log "warning: the probe phase failed"
+import json, os, re, subprocess, sys, time
+path, vmid, guest_os, data, max_bytes, cancel_flag = sys.argv[1:7]
+max_bytes = max(1000, min(int(max_bytes or 60000), 200000))
+# PROBE-DENY-BEGIN
+DENY = [
+  "(?<![\\w.-])(?:rm|rmdir|unlink|shred|wipefs|dd|mkfs(?:\\.\\w+)?|mkswap|swapon|swapoff|fdisk|sfdisk|parted|mount|umount|mv|cp|ln|touch|mkdir|tee|truncate|install|chmod|chown|chgrp|setfacl|chattr|kill|killall|pkill|shutdown|reboot|poweroff|halt|init|telinit|useradd|userdel|usermod|passwd|chpasswd|crontab|apt|apt-get|dpkg|yum|dnf|rpm|pip|pip3|npm|snap|nc|ncat|netcat|telnet|eval|exec|sudo|su|format|diskpart|del|erase|rd|regedit|bcdedit|schtasks|remove-item|set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|clear-content|set-itemproperty|remove-itemproperty|new-itemproperty|stop-computer|restart-computer|stop-service|start-service|restart-service|set-service|stop-process|clear-disk|format-volume|remove-partition|initialize-disk|set-disk|set-partition|invoke-expression|iex|invoke-command|start-process|invoke-webrequest|invoke-restmethod|set-executionpolicy|new-service|remove-service|enable-\\w+|disable-\\w+|uninstall-\\w+)(?![\\w-])",
+  "(?<![\\w.-])systemctl\\b.*?(?<![\\w-])(?:disable|enable|stop|start|restart|reload|mask|unmask|kill|isolate|reboot|poweroff|halt|daemon-reload|set-default|edit|link|revert)(?![\\w-])",
+  "(?<![\\w.-])reg(?:\\.exe)?\\s+(?:delete|add|import|load|unload|save|restore|copy|flag)\\b",
+  "(?<![\\w.-])sc(?:\\.exe)?\\s+(?:\\\\\\\\\\S+\\s+)?(?:stop|start|delete|config|create|failure|control|pause)\\b",
+  "(?<![\\w.-])net1?(?:\\.exe)?\\s+(?:stop|start|user|use|localgroup|share|accounts|pause|continue)\\b",
+  "(?<![\\w.-])service\\s+\\S+\\s+(?:stop|start|restart|reload)\\b",
+  "(?<![\\w.-])sed\\s+(?:\\S+\\s+)*?(?:-\\w*i|--in-place)",
+  "(?<![\\w.-])find\\b.*?\\s-(?:delete|exec|execdir|ok|okdir|fprint\\w*|fls)\\b",
+  "\\|\\s*(?:sudo\\s+)?(?:env\\s+)?(?:/\\S*/)?(?:ba|z|da|k|c|a)?sh\\b",
+  "\\|\\s*(?:/\\S*/)?(?:python[\\d.]*|perl|ruby|node|php|powershell(?:\\.exe)?|pwsh|cmd(?:\\.exe)?)\\b",
+  "(?<![\\w.-])(?:ba|z|da|k|c|a)?sh\\s+-\\w*c\\b",
+  "(?<![\\w.-])(?:cmd(?:\\.exe)?)\\s+/[ck]\\b",
+  "`",
+  "\\$\\(",
+  ">>?\\s*(?!/dev/null\\b|&\\d)\\S",
+  "[\\x00-\\x1f\\x7f]",
+]
+# PROBE-DENY-END
+DENY = [re.compile(p, re.IGNORECASE) for p in DENY]
+def denied(cmd):
+    if not isinstance(cmd, str) or not cmd.strip() or len(cmd) > 2000:
+        return "empty or too long"
+    for rx in DENY:
+        m = rx.search(cmd)
+        if m:
+            return "not read-only: matches %r" % m.group(0).strip()[:40]
+    return ""
+try:
+    probes = json.load(open(path))
+except Exception:
+    probes = []
+out, budget_end = [], time.time() + 900
+for p in probes[:30] if isinstance(probes, list) else []:
+    if os.path.exists(cancel_flag):
+        break
+    pid = str(p.get("id", ""))[:40]
+    label = str(p.get("label", pid))[:100]
+    cmd = p.get("cmd")
+    try:
+        t = max(1, min(int(p.get("timeout") or 30), 300))
+    except (TypeError, ValueError):
+        t = 30
+    why = denied(cmd)
+    if why:
+        out.append({"id": pid, "label": label, "exit_code": -1, "output": "REFUSED by the runner: " + why, "truncated": False})
+        continue
+    if time.time() > budget_end:
+        out.append({"id": pid, "label": label, "exit_code": -1, "output": "skipped: probe phase time budget (15 min) used up", "truncated": False})
+        continue
+    cmd = cmd.replace("{DATA}", data)   # the only substitution: the runner's own mount path
+    if guest_os == "windows":
+        guest = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd]
+    else:
+        guest = ["sh", "-c", cmd]
+    argv = ["qm", "guest", "exec", vmid, "--timeout", str(t), "--"] + guest   # list argv: no host shell
+    rc, text = -1, ""
+    try:
+        r = subprocess.run(argv, capture_output=True, timeout=t + 30)
+        try:
+            d = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+            text = d.get("out-data", "") or ""
+            if d.get("err-data"):
+                text += ("\n" if text else "") + "[stderr] " + d["err-data"]
+            rc = (d["exitcode"] & 255) if d.get("exited", 1) and "exitcode" in d else 97
+            if d.get("signal"):
+                rc = 128 + int(d["signal"])
+        except ValueError:
+            text = "guest exec failed: " + (r.stderr.decode("utf-8", "replace") or r.stdout.decode("utf-8", "replace"))[:500]
+            rc = 125
+    except subprocess.TimeoutExpired:
+        text, rc = "timed out after %d s" % t, 124
+    except Exception as e:
+        text, rc = "guest exec failed: %s" % e, 125
+    raw = text.encode("utf-8", "replace")
+    out.append({"id": pid, "label": label, "exit_code": rc, "truncated": len(raw) > max_bytes,
+                "output": raw[:max_bytes].decode("utf-8", "replace")})
+print(json.dumps({"phase": "probes", "probes": out}))
+PY
+  [ -s "$W/probes.out.json" ] && { post_file "$W/probes.out.json" || log "warning: could not report the probe evidence"; }
+fi
+
 # ---- done; the EXIT trap destroys the VM and zvol, confirms, reports 'cleanup' and posts the result
 RESULT_STATUS=ok
 RESULT_MSG="checks reported; the server decides the verdict"

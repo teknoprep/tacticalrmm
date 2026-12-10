@@ -535,6 +535,40 @@ class ValidationHost(models.Model):
         return self.name
 
 
+def _all_evidence_scope():
+    return ["checks", "file_counts", "sample_hashes", "df", "boot_log"]
+
+
+class AiValidationTemplate(models.Model):
+    """A reusable AI instruction for judging a restored test VM ("go check the server is online ...").
+
+    ADVISORY ONLY. The verdict of a run comes from validation.evaluate_validation() and nothing else; the AI
+    result is stored next to it (ValidationRun.ai_*) and can at most downgrade a run to 'warn' when the
+    schedule says ai_required. `probes` are read-only commands the runner executes inside the test VM and
+    returns as evidence; they are screened by validation.probe_denied() when saved and again by the runner."""
+
+    name = models.CharField(max_length=100, unique=True)
+    client = models.ForeignKey(
+        "clients.Client", null=True, blank=True, on_delete=models.CASCADE, related_name="backup_ai_templates",
+        help_text="empty = global, usable by every client (only a superuser edits those)",
+    )
+    description = models.CharField(max_length=255, blank=True, default="")
+    prompt = models.TextField()
+    probes = models.JSONField(default=list, blank=True)   # [{id, label, cmd, timeout}]
+    evidence_scope = models.JSONField(default=_all_evidence_scope, blank=True)
+    model_hint = models.CharField(max_length=255, blank=True, default="", help_text="blank = the configured default model")
+    max_output_bytes = models.PositiveIntegerField(default=60000)
+    enabled = models.BooleanField(default=True)
+    created_time = models.DateTimeField(auto_now_add=True)
+    modified_time = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class ValidationTemplate(models.Model):
     """A prepared Proxmox VM template (cloud-init, qemu-guest-agent) the clone is made from."""
 
@@ -583,6 +617,11 @@ class ValidationSchedule(models.Model):
     isolation_rule = models.ForeignKey(
         IsolationRule, null=True, blank=True, on_delete=models.PROTECT, related_name="schedules",
     )
+    # optional AI judgement of the restored VM. Advisory: see AiValidationTemplate and validation.apply_ai_result
+    ai_template = models.ForeignKey(
+        AiValidationTemplate, null=True, blank=True, on_delete=models.SET_NULL, related_name="schedules",
+    )
+    ai_required = models.BooleanField(default=False)
     created_time = models.DateTimeField(auto_now_add=True)
     modified_time = models.DateTimeField(auto_now=True)
 
@@ -632,6 +671,17 @@ class ValidationRun(models.Model):
     isolation_mode = models.CharField(max_length=12, blank=True, default="")
     isolation_rule_name = models.CharField(max_length=100, blank=True, default="")   # snapshot, never a live FK
     iso_evidence = models.JSONField(default=dict, blank=True)    # what the runner applied and resolved
+    # AI judgement (advisory, never part of `verdict`). ai_template_name is a snapshot, never a live FK
+    AI_STATUSES = [
+        ("skipped", "Skipped"), ("pending", "Pending"), ("running", "Running"), ("pass", "Pass"),
+        ("warn", "Warn"), ("fail", "Fail"), ("error", "Error"),
+    ]
+    ai_template_name = models.CharField(max_length=100, blank=True, default="")
+    ai_status = models.CharField(max_length=8, choices=AI_STATUSES, blank=True, default="")
+    ai_findings = models.TextField(blank=True, default="")
+    ai_raw = models.JSONField(default=dict, blank=True)
+    ai_started = models.DateTimeField(null=True, blank=True)
+    ai_finished = models.DateTimeField(null=True, blank=True)
     cancel_requested = models.BooleanField(default=False)
     token = models.CharField(max_length=64, unique=True, null=True, blank=True)
     token_expires = models.DateTimeField(null=True, blank=True)
