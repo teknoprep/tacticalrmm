@@ -2,7 +2,7 @@
 
 Exercised for real: migration 0020's data step, the override merge, the serializer rules, the restore API rules, the
 runner's DoState/DoFiles block (extracted and run in PowerShell with stubs, when podman/pwsh is available).
-NOT exercised: wbadmin backup / systemstaterecovery, restic against a repository, a reboot - there is no Windows host.
+NOT exercised: the shadow copy, robocopy, ESP mount, reg hives of a real Windows host; wbadmin systemstaterecovery, restic against a repository, a reboot - there is no Windows host.
 
     python manage.py test backup.tests.test_systemstate
 """
@@ -105,6 +105,10 @@ class SerializerTests(TestCase):
             self.validate(os_target="linux", include_systemstate=True)
         self.assertIn("include_systemstate", cm.exception.detail)
         self.assertIn("Windows-only", str(cm.exception.detail["include_systemstate"]))
+
+    def test_windows_job_without_paths_gets_default_set(self):
+        d = self.validate(os_target="windows", windows_paths=[])
+        self.assertEqual(d["windows_paths"], logic.WINDOWS_DEFAULT_PATHS)
 
     def test_windows_and_both_accept_it(self):
         for t in ("windows", "any"):
@@ -253,7 +257,7 @@ class RunnerTests(SimpleTestCase):
 $script:StepErrors=@(); $script:Warns=@(); $script:HookResults=@{{}}; $script:StateFailed=$false; $script:FilesSnap='{SNAP}'
 $script:Stats=@{{snapshot_id='{SNAP}'; systemstate_snapshot_id=''}}
 function Log($m){{}}; function Add-Warn($m){{ $script:Warns += $m }}; function Set-HookResult($n,$v){{ $script:HookResults[$n]=$v }}
-function Invoke-Wbadmin($k,$d){{ if ($env:FAILSTATE -eq '1') {{ $script:StepErrors += 'wbadmin systemstate failed (exit 5) - see log' }} else {{ $script:Stats.systemstate_snapshot_id='{SNAP2}' }} }}
+function Invoke-SystemState($d){{ if ($env:FAILSTATE -eq '1') {{ $script:StepErrors += 'systemstate failed: boom' }} else {{ $script:Stats.systemstate_snapshot_id='{SNAP2}' }} }}
 $DoState=$true; $DoFiles=$true; $DoImage=$false; $srcDrives=@('C:'); $status='ok'; $msg='snapshot aaaa'
 {block}
 "$status|$msg|" + ($script:HookResults['wbadmin:systemstate'])
@@ -272,7 +276,7 @@ $DoState=$true; $DoFiles=$true; $DoImage=$false; $srcDrives=@('C:'); $status='ok
 
         bad = run("1")
         self.assertTrue(bad.startswith("warn|"), bad)
-        self.assertIn("system state failed: wbadmin systemstate failed (exit 5)", bad)
+        self.assertIn("system state failed: systemstate failed: boom", bad)
         self.assertIn("file snapshot aaaaaaaa was taken", bad)
         self.assertTrue(bad.endswith("|failed"))
         good = run("0")
@@ -282,3 +286,176 @@ $DoState=$true; $DoFiles=$true; $DoImage=$false; $srcDrives=@('C:'); $status='ok
     def test_report_marks_failed_state_hook(self):
         run = SimpleNamespace(consistency_achieved="", freeze_ms=None, policy=None, hook_results={"wbadmin:systemstate": "failed"})
         self.assertTrue(report.run_warnings(run)[0].startswith("system state failed"))
+
+
+# ---------------------------------------------------------------- file-based system state (PowerShell, stubs)
+PS_TEXT = (RUN / "windows.ps1").read_text()
+
+
+def ps_func(name):
+    m = re.search(r"^function " + re.escape(name) + r"\b.*?^}\n", PS_TEXT, re.S | re.M)
+    assert m, name
+    return m.group(0)
+
+
+def run_ps(script, env=None):
+    eng = shutil.which("pwsh") or shutil.which("podman") or shutil.which("docker")
+    if not eng:
+        raise SkipTest("no PowerShell")
+    if Path(eng).name == "pwsh":
+        r = subprocess.run([eng, "-NoProfile", "-Command", script], capture_output=True, text=True, timeout=180)
+    else:
+        r = subprocess.run([eng, "run", "--rm", "mcr.microsoft.com/powershell", "pwsh", "-NoProfile", "-Command", script],
+                           capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 and not r.stdout.strip():
+        raise SkipTest(f"powershell not runnable: {r.stderr[-200:]}")
+    return r.stdout
+
+
+class SystemStateCaptureTests(SimpleTestCase):
+    def test_no_wbadmin_needed_for_the_capture(self):
+        body = ps_func("Invoke-SystemState") + ps_func("Export-SystemState")
+        self.assertNotIn("systemstatebackup", body)
+        self.assertNotRegex(body, r"Invoke-Tool \$wb|Invoke-Wbadmin")
+        self.assertNotIn("ntdsutil", re.sub(r"#.*", "", body).replace("ntdsutil is NOT run", "").replace("no ntdsutil", ""))
+        self.assertIn("wbadmin_available", body)          # informational only
+        for h in ("SYSTEM", "SOFTWARE", "SAM", "SECURITY", "DEFAULT"):
+            self.assertIn(f"'{h}'", body)
+        self.assertNotRegex(body, r"reg(\.exe)? +(save|export)")   # never the live registry
+        self.assertIn("'systemstate'", body)               # Send-Folder tag
+
+    def test_missing_components_are_listed_not_fatal_and_registry_failure_is_fatal(self):
+        script = "\n".join([
+            "$Work='/tmp'; function Log($m){}; function Invoke-Merged($e,$a){ @() }",
+            "function Get-Service { param($Name,$ErrorAction) $null }",
+            "function Get-Partition { throw 'no storage module' }",
+            "function Get-CimInstance { param($ClassName,$ErrorAction) $null }",
+            ps_func("Test-DcHost"), ps_func("Get-SsMissing"), ps_func("Get-DirStat"), ps_func("Get-EseDbState"),
+            ps_func("Copy-SsHive"), ps_func("Export-SystemState"),
+            "$script:VssWriters=@(); $script:SsEspLetter=''; $script:SsEspPart=$null; $script:StateFatal=$false",
+            "$root=Join-Path ([IO.Path]::GetTempPath()) ('ssroot'+[guid]::NewGuid()); $stage=Join-Path ([IO.Path]::GetTempPath()) ('ssstage'+[guid]::NewGuid())",
+            "New-Item -ItemType Directory -Path $root,$stage | Out-Null",
+            # empty shadow root: every hive is missing -> registry export fails, everything else is only recorded
+            "$man = Export-SystemState $stage $root",
+            "'FATAL=' + $script:StateFatal",
+            "'MANIFEST=' + (Test-Path (Join-Path $stage 'manifest.json'))",
+            "'MISSING=' + ($man.missing_for_complete_state -join ',')",
+            "'DC=' + $man.domain_controller",
+            "$ntds = @($man.components | Where-Object { $_.name -ceq 'ntds' })[0]; 'NTDS=' + $ntds.present + '/' + $ntds.expected + '/' + $ntds.reason",
+        ])
+        out = run_ps(script)
+        self.assertIn("FATAL=True", out)
+        self.assertIn("MANIFEST=True", out)
+        for c in ("registry_hives", "com_plus_registration", "wmi_repository", "scheduled_tasks"):
+            self.assertIn(c, re.search(r"MISSING=(.*)", out).group(1))
+        self.assertNotIn("sysvol", re.search(r"MISSING=(.*)", out).group(1))   # not a DC: not expected
+        self.assertIn("DC=False", out)
+        self.assertIn("NTDS=False/False/not a domain controller", out)
+
+    def test_missing_logic_alone(self):
+        out = run_ps("\n".join([ps_func("Get-SsMissing"),
+            "$c=@(@{group='a';expected=$true;present=$true},@{group='b';expected=$true;present=$false},@{group='c';expected=$false;present=$false},",
+            "     @{group='boot';expected=$true;present=$false},@{group='boot';expected=$true;present=$true})",
+            "'M=' + ((Get-SsMissing $c) -join ',')"]))
+        self.assertIn("M=b\n", out + "\n")
+
+    def test_dc_detection_needs_service_and_ntds_dit(self):
+        def case(svc, dit):
+            return run_ps("\n".join([
+                ps_func("Test-DcHost"),
+                "function Get-Service { param($Name,$ErrorAction) if (" + svc + ") { @{Name='NTDS'} } }",
+                "function Test-Path { param($LiteralPath) " + dit + " }",
+                "'DC=' + (Test-DcHost 'C:\\snap')"]))
+        self.assertIn("DC=True", case("$true", "$true"))
+        self.assertIn("DC=False", case("$true", "$false"))   # service but no database
+        self.assertIn("DC=False", case("$false", "$true"))   # database file but no service
+        # NTDS is only copied inside the DC branch
+        self.assertRegex(PS_TEXT, r"if \(-not \$isDc\) \{ \$ntds.reason = 'not a domain controller")
+
+    def test_ese_state_is_read(self):
+        out = run_ps("\n".join([ps_func("Get-EseDbState"),
+            "$f=[IO.Path]::GetTempFileName(); $b=New-Object byte[] 4096; $b[52]=3; [IO.File]::WriteAllBytes($f,$b); 'S=' + (Get-EseDbState $f)",
+            "$b[52]=2; [IO.File]::WriteAllBytes($f,$b); 'S=' + (Get-EseDbState $f)"]))
+        self.assertIn("S=clean_shutdown", out)
+        self.assertIn("S=dirty_shutdown", out)
+
+
+class VssWriterTests(SimpleTestCase):
+    HEAD = "\n".join([
+        "$script:L=@(); function Log($m){ $script:L += $m }; $SqlHooks=@(); function Start-Sleep { param($Seconds) }",
+        "$script:Q=0; function Invoke-Merged($e,$a){ $script:Q++; $i=[Math]::Min($script:Q,$script:Seq.Count)-1; @($script:Seq[$i] -split \"`n\") }",
+        ps_func("Get-VssWriterList"), ps_func("Test-VssWriters"),
+        "function W($n,$s,$e='No error'){ \"Writer name: '$n'`n   State: $s`n   Last error: $e\" }",
+    ])
+
+    def run_seq(self, seq):
+        out = run_ps(self.HEAD + "\n$script:Seq=@(" + ",".join(seq) + ")\n$r = Test-VssWriters; 'R=' + $r + ' Q=' + $script:Q\n$script:L | Where-Object { $_ -like '*check vss_writers*' -or $_ -like '*FAILED*' }")
+        return out
+
+    def test_waiting_then_stable_passes(self):
+        out = self.run_seq([
+            "((W 'A' '[5] Waiting for completion') + \"`n\" + (W 'B' '[1] Stable'))",
+            "((W 'A' '[8] Waiting for prepare') + \"`n\" + (W 'B' '[1] Stable'))",
+            "((W 'A' '[1] Stable') + \"`n\" + (W 'B' '[1] Stable'))"])
+        self.assertIn("R=False Q=3", out)
+        self.assertIn("check vss_writers: pass", out)
+        self.assertIn("A=Stable (No error)", out)   # name, state and hr recorded
+
+    def test_failed_writer_is_a_failure_and_keeps_warn_behaviour(self):
+        out = self.run_seq(["((W 'A' '[1] Stable') + \"`n\" + (W 'B' '[7] Failed' 'Non-retryable error'))"])
+        self.assertIn("R=True Q=1", out)
+        self.assertIn("check vss_writers: warn", out)
+        self.assertIn("B=Failed (Non-retryable error)", out)
+
+    def test_permanently_waiting_is_not_a_failure_after_three_requeries(self):
+        out = self.run_seq(["(W 'A' '[5] Waiting for completion')"])
+        self.assertIn("R=False Q=4", out)
+
+    def test_checked_once_per_run(self):
+        self.assertIn("if ($script:VssChecked) { return $script:VssFailed }", PS_TEXT)
+        self.assertEqual(PS_TEXT.count("Test-VssWriters"), 1 + len(re.findall(r"\(Test-VssWriters\)", PS_TEXT)))
+
+
+class DefaultPathTests(TestCase):
+    def test_windows_job_without_paths_gets_the_default_set_in_order(self):
+        job = policy(name="d", windows_paths=[], os_target="windows")
+        e = logic.effective_settings(job, "A1", os_="windows")
+        self.assertEqual(e["paths"], ["C:\\Users", "C:\\ProgramData", "C:\\inetpub", "C:\\Shares", "C:\\srv"])
+
+    def test_state_only_job_keeps_no_paths_and_linux_is_untouched(self):
+        job = policy(name="s", windows_paths=[], os_target="windows", include_systemstate=True)
+        self.assertEqual(logic.effective_settings(job, "A1", os_="windows")["paths"], [])
+        job2 = policy(name="l", windows_paths=[], paths=["/etc"])
+        self.assertEqual(logic.effective_settings(job2, "A1", os_="linux")["paths"], ["/etc"])
+
+    def test_runner_skips_missing_default_paths_with_one_log_line_and_no_warning(self):
+        self.assertIn("default path $p does not exist on this host: skipped", PS_TEXT)
+        self.assertIn("'C:\\ProgramData', 'C:\\inetpub', 'C:\\Shares', 'C:\\srv'", PS_TEXT)
+        self.assertIn("effective paths (", PS_TEXT)
+        self.assertIn("file(s), $nb bytes in the snapshot", PS_TEXT)
+
+
+class ManualRestoreTests(SimpleTestCase):
+    def test_no_wbadmin_path_ends_warn_with_the_manual_check(self):
+        out = run_ps("\n".join([
+            "$script:L=@(); function Log($m){ $script:L += $m }; function Report-Done($s,$m){ $script:L += \"DONE $s\" }",
+            ps_func("Get-ManualSsSteps"), ps_func("Complete-ManualSsRestore"),
+            "$d=Join-Path ([IO.Path]::GetTempPath()) ('ssr'+[guid]::NewGuid()); New-Item -ItemType Directory -Path $d | Out-Null",
+            "'{\"components\":[{\"name\":\"registry_hives\",\"present\":true},{\"name\":\"ntds\",\"present\":true},{\"name\":\"sysvol\",\"present\":true},{\"name\":\"wmi_repository\",\"present\":false}]}' | Set-Content (Join-Path $d 'manifest.json')",
+            "Complete-ManualSsRestore $d 'aaaaaaaa'",
+            "$script:L",
+        ]))
+        self.assertIn("DONE warn", out)
+        self.assertNotIn("DONE ok", out)
+        self.assertIn("check systemstate_manual_restore_required: warn - evidence: components left to the operator: registry_hives, ntds, sysvol", out)
+        self.assertIn("cannot restore AD safely online", out)
+        self.assertIn("WinRE", out)
+
+    def test_wbadmin_present_keeps_the_supported_path(self):
+        self.assertIn("if (-not $wb) {", PS_TEXT)
+        self.assertIn("'systemstaterecovery'", PS_TEXT)
+        self.assertIn("Invoke-ManualSsRestore $snap $srcHost", PS_TEXT)
+
+    def test_manual_path_never_uses_reg_or_ntdsutil(self):
+        body = ps_func("Invoke-ManualSsRestore") + ps_func("Complete-ManualSsRestore")
+        self.assertNotRegex(body, r"reg(\.exe)? +(load|import|restore)|ntdsutil|wbadmin start")

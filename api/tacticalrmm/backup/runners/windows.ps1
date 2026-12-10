@@ -14,8 +14,9 @@
 #   RMM_BACKUP_CONSISTENCY  none | crash | app   (default none = plain VSS file backup)
 #   RMM_BACKUP_BACKUPTYPE   files | image | both   (default files; the legacy value systemstate = files + INCLUDE_SYSTEMSTATE)
 #                           files        the VSS file pass (the job's paths, or every drive with ALL_DRIVES)
-#                           image, both  the file pass + wbadmin system state + bare-metal image (as before)
-#   RMM_BACKUP_INCLUDE_SYSTEMSTATE  1 = also take the wbadmin system state as its OWN snapshot (additive: files, image
+#                           image, both  the file pass + file-based system state + bare-metal image (wbadmin, image only)
+#   RMM_BACKUP_INCLUDE_SYSTEMSTATE  1 = also take the FILE-BASED system state (registry hives from a shadow copy, AD DS on a DC,
+#                           SYSVOL, boot/BCD, COM+, WMI, ... + manifest.json; no wbadmin, nothing installed) as its OWN snapshot (additive: files, image
 #                           or both keep running; a job with no paths and this on is a system-state-only job). The system
 #                           state snapshot shares the run id and carries the tags rmm-backup, run-<id>, job-<id>, systemstate.
 #                           A system-state failure ends the run `warn` ("system state failed: ...") - the file snapshot stays.
@@ -487,30 +488,55 @@ function Protect-Dir([string]$dir, [string[]]$extraGrants) {
     Invoke-Merged 'icacls.exe' $a | Out-Null
 }
 
-# vssadmin list writers: log every writer state, return $true when a writer is in a failed state.
+# ---- VSS writers. Only a writer whose state starts with 'Failed' (Failed, Failed at prewrite / postwrite ...) is a failure.
+# 'Waiting for completion' / 'Waiting for prepare' are transient: the set is re-queried up to 3 times (5 s apart) before
+# deciding. Every writer's name, state and last error (vssadmin prints the last error text, not the HRESULT) is logged.
+$script:VssChecked = $false
+$script:VssWarned = $false
+$script:VssFailed = $false
+$script:VssWriters = @()
+function Get-VssWriterList([string[]]$lines) {
+    $r = @(); $cur = $null
+    foreach ($l in $lines) {
+        if ($l -cmatch "^\s*Writer name: '(.*)'") { $cur = @{ name = $Matches[1]; state = ''; hr = '' }; $r += $cur; continue }
+        if (-not $cur) { continue }
+        if ($l -cmatch '^\s*State: \[\d+\] (.*)$') { $cur.state = $Matches[1].Trim(); continue }
+        if ($l -cmatch '^\s*Last error: (.*)$') { $cur.hr = $Matches[1].Trim(); continue }
+    }
+    return @($r | Where-Object { $_.state })
+}
 function Test-VssWriters {
+    if ($script:VssChecked) { return $script:VssFailed }   # once per run: the system-state pass reuses the file pass's answer
+    $script:VssChecked = $true
     $failed = $false
     try {
-        $lines = Invoke-Merged 'vssadmin.exe' @('list', 'writers')
-        $name = ''; $seen = 0; $sql = ''
-        $lastErr = @{}
-        foreach ($l in $lines) {
-            if ($l -cmatch "^\s*Writer name: '(.*)'") { $name = $Matches[1]; continue }
-            if ($l -cmatch '^\s*Last error: (.*)$' -and $name) { $lastErr[$name] = $Matches[1].Trim(); continue }
-            if ($l -cmatch '^\s*State: \[(\d+)\] (.*)$' -and $name) {
-                $seen++
-                $num = [int]$Matches[1]; $txt = $Matches[2].Trim()
-                if ($name -ceq 'SqlServerWriter') { $sql = $txt }
-                if ($num -eq 8 -or $txt -cmatch 'Failed') {
-                    $failed = $true
-                    Log "VSS writer FAILED: $name - $txt (last error: $($lastErr[$name]))"
-                } else { Log "VSS writer: $name - $txt" }
-            }
+        $list = @(); $bad = @()
+        for ($try = 0; $try -le 3; $try++) {
+            $lines = Invoke-Merged 'vssadmin.exe' @('list', 'writers')
+            $list = @(Get-VssWriterList $lines)
+            $bad = @($list | Where-Object { $_.state -cmatch '^Failed' })
+            $trans = @($list | Where-Object { $_.state -cmatch '^Waiting' })
+            if ($list.Count -eq 0) { Log ('vssadmin list writers: no writer state could be read: ' + (($lines | Select-Object -First 3) -join ' | ')); break }
+            if ($bad.Count -gt 0 -or $trans.Count -eq 0 -or $try -eq 3) { break }
+            Log ("VSS writers: $($trans.Count) in a transient state (" + (($trans | ForEach-Object { $_.name + ': ' + $_.state }) -join '; ') + "); re-query $($try + 1) of 3 in 5 s")
+            Start-Sleep -Seconds 5
         }
-        if ($seen -eq 0) { Log ('vssadmin list writers: no writer state could be read: ' + (($lines | Select-Object -First 3) -join ' | ')) }
-        elseif ($SqlHooks.Count -gt 0 -and -not $sql) { Log 'VSS: SqlServerWriter is not listed although SQL Server hooks are configured' }
+        $script:VssWriters = @($list | ForEach-Object { @{ name = $_.name; state = $_.state; hr = $_.hr } })
+        $sql = ''
+        foreach ($w in $list) {
+            if ($w.name -ceq 'SqlServerWriter') { $sql = $w.state }
+            if ($w.state -cmatch '^Failed') { Log "VSS writer FAILED: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
+            else { Log "VSS writer: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
+        }
+        $failed = ($bad.Count -gt 0)
+        if ($list.Count -gt 0) {
+            $ev = (($list | ForEach-Object { $_.name + '=' + $_.state + ' (' + $_.hr + ')' }) -join '; ')
+            if ($failed) { Log "check vss_writers: warn - evidence: $ev" } else { Log "check vss_writers: pass - evidence: $ev" }
+        }
+        if ($list.Count -gt 0 -and $SqlHooks.Count -gt 0 -and -not $sql) { Log 'VSS: SqlServerWriter is not listed although SQL Server hooks are configured' }
         elseif ($sql -and $sql -cnotmatch '^Stable') { Log "VSS: SqlServerWriter is not Stable ($sql)" }
     } catch { Log "vssadmin list writers failed: $($_.Exception.Message)" }
+    $script:VssFailed = $failed
     return $failed
 }
 
@@ -685,6 +711,337 @@ function Invoke-Wbadmin([string]$kind, [string[]]$srcDrives) {
         $script:StepErrors += "restic upload of the $kind backup failed - see log"; Log $script:StepErrors[-1]
     }
     Remove-WsbDir
+}
+
+# ---------------------------------------------------------------- file-based system state (no wbadmin, nothing installed)
+# Runs on a shadow copy of the system volume taken by this runner (restic's own --use-fs-snapshot copy is private to restic
+# and gone when it ends), so the registry hives are point-in-time. Never reads the live registry.
+$script:SsDir = ''
+$script:SsShadowId = ''
+$script:SsLink = ''
+$script:SsEspLetter = ''
+$script:StateFatal = $false
+$script:StateNote = ''
+$script:KeepSs = ''
+$script:SsEspPart = $null
+
+function Test-DcHost([string]$root) {
+    # a domain controller: the NTDS service exists AND ntds.dit exists (looked up in the snapshot root)
+    $svc = Get-Service -Name 'NTDS' -ErrorAction SilentlyContinue
+    return [bool]($svc -and (Test-Path -LiteralPath (Join-Path $root 'Windows\NTDS\ntds.dit')))
+}
+
+# Components absent although expected on this host. Groups: one present member satisfies the group (BIOS C:\Boot or the ESP).
+function Get-SsMissing($comps) {
+    $m = @()
+    foreach ($g in @($comps | ForEach-Object { $_.group } | Select-Object -Unique)) {
+        $members = @($comps | Where-Object { $_.group -ceq $g })
+        $expected = @($members | Where-Object { $_.expected }).Count -gt 0
+        $present = @($members | Where-Object { $_.present }).Count -gt 0
+        if ($expected -and -not $present) { $m += $g }
+    }
+    return @($m)
+}
+
+function Get-DirStat([string]$p) {
+    $f = [int64]0; $b = [int64]0
+    if (Test-Path -LiteralPath $p -PathType Leaf) { return @{ files = 1; bytes = [int64](Get-Item -LiteralPath $p -Force).Length } }
+    foreach ($x in @(Get-ChildItem -LiteralPath $p -Recurse -Force -File -ErrorAction SilentlyContinue)) { $f++; $b += [int64]$x.Length }
+    return @{ files = $f; bytes = $b }
+}
+
+# ESE database header: dbstate is a 32-bit value at offset 52 (1 just created, 2 dirty shutdown, 3 clean shutdown, 4 being converted, 5 force detach)
+function Get-EseDbState([string]$file) {
+    try {
+        $fs = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try { $buf = New-Object byte[] 64; [void]$fs.Read($buf, 0, 64) } finally { $fs.Dispose() }
+        $v = [BitConverter]::ToInt32($buf, 52)
+        $names = @{ 1 = 'just_created'; 2 = 'dirty_shutdown'; 3 = 'clean_shutdown'; 4 = 'being_converted'; 5 = 'force_detach' }
+        if ($names.ContainsKey($v)) { return $names[$v] }
+        return "unknown($v)"
+    } catch { return 'unknown' }
+}
+
+function Copy-SsTree([string]$src, [string]$dst) {
+    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    $o = Invoke-Merged 'robocopy.exe' @($src, $dst, '/E', '/B', '/COPY:DAT', '/DCOPY:T', '/R:1', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS', '/NP')
+    if ($script:LastExit -ge 8) { throw "robocopy exit $($script:LastExit): $((@($o) | Select-Object -Last 2) -join ' | ')" }
+}
+
+function New-SsShadow {
+    $vol = ([string]$env:SystemDrive) + '\'
+    $res = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $vol; Context = 'ClientAccessible' }
+    if ([int]$res.ReturnValue -ne 0) { throw "Win32_ShadowCopy.Create returned $($res.ReturnValue)" }
+    $script:SsShadowId = [string]$res.ShadowID
+    $sc = Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $script:SsShadowId } | Select-Object -First 1
+    if (-not $sc -or -not $sc.DeviceObject) { throw 'the new shadow copy was not found' }
+    $link = Join-Path $Work 'ss-shadow'
+    Invoke-Merged 'cmd.exe' @('/c', 'rmdir', ('"' + $link + '"')) | Out-Null
+    $o = Invoke-Merged 'cmd.exe' @('/c', 'mklink', '/d', ('"' + $link + '"'), ('"' + [string]$sc.DeviceObject + '\"'))
+    if (-not (Test-Path -LiteralPath (Join-Path $link 'Windows\System32\config'))) { throw "cannot open the shadow copy: $((@($o) | Select-Object -Last 2) -join ' | ')" }
+    $script:SsLink = $link
+    Log "system state: shadow copy $($script:SsShadowId) of $vol opened at $link"
+    return $link
+}
+
+function Remove-SsShadow {
+    if ($script:SsLink) { Invoke-Merged 'cmd.exe' @('/c', 'rmdir', ('"' + $script:SsLink + '"')) | Out-Null; $script:SsLink = '' }
+    if ($script:SsShadowId) {
+        try { Get-CimInstance -ClassName Win32_ShadowCopy | Where-Object { $_.ID -eq $script:SsShadowId } | Remove-CimInstance -ErrorAction SilentlyContinue } catch { }
+        $script:SsShadowId = ''
+    }
+    if ($script:SsEspLetter) {
+        try { Invoke-Merged 'mountvol.exe' @(($script:SsEspLetter + ':'), '/D') | Out-Null } catch { }
+        $script:SsEspLetter = ''
+    }
+}
+function Remove-SsStaging {
+    if ($script:SsDir -and (Test-Path -LiteralPath $script:SsDir)) { Remove-Item -LiteralPath $script:SsDir -Recurse -Force -ErrorAction SilentlyContinue }
+    $script:SsDir = ''
+}
+
+# Hive copy from the shadow: file + its .LOG1/.LOG2 (needed to replay the hive). The copy must start with 'regf'.
+function Copy-SsHive([string]$srcFile, [string]$dstFile) {
+    Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force -ErrorAction Stop
+    foreach ($ext in @('.LOG1', '.LOG2')) {
+        if (Test-Path -LiteralPath ($srcFile + $ext)) { Copy-Item -LiteralPath ($srcFile + $ext) -Destination ($dstFile + $ext) -Force -ErrorAction SilentlyContinue }
+    }
+    $fs = [IO.File]::Open($dstFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try { $h = New-Object byte[] 4; [void]$fs.Read($h, 0, 4); $len = $fs.Length } finally { $fs.Dispose() }
+    if ($len -le 0 -or [Text.Encoding]::ASCII.GetString($h) -cne 'regf') { throw "$dstFile is not a registry hive after the copy" }
+    return [int64]$len
+}
+
+# The collector. Returns the manifest hashtable; sets $script:StateFatal when the registry export failed.
+function Export-SystemState([string]$stage, [string]$root) {
+    $comps = @()
+    $cfg = Join-Path $root 'Windows\System32\config'
+    $regDir = Join-Path $stage 'registry'
+    New-Item -ItemType Directory -Path (Join-Path $regDir 'users') -Force | Out-Null
+    $isDc = Test-DcHost $root
+    $svcHas = { param($n) [bool](Get-Service -Name $n -ErrorAction SilentlyContinue) }
+
+    # 1. registry hives from the shadow copy (the one component whose absence makes the state useless)
+    $regErr = @(); $regBytes = [int64]0; $regFiles = 0
+    foreach ($n in @('SYSTEM', 'SOFTWARE', 'SAM', 'SECURITY', 'DEFAULT')) {
+        try { $regBytes += (Copy-SsHive (Join-Path $cfg $n) (Join-Path $regDir ($n + '.HIVE'))); $regFiles++ }
+        catch { $regErr += "$n : $($_.Exception.Message)"; Log "system state: registry hive $n FAILED: $($_.Exception.Message)" }
+    }
+    $comps += @{ name = 'registry_hives'; group = 'registry_hives'; expected = $true; present = ($regErr.Count -eq 0); files = $regFiles; bytes = $regBytes
+        reason = $(if ($regErr.Count -gt 0) { 'export failed: ' + ($regErr -join '; ') } else { '' }); source = 'shadow copy' }
+    if ($regErr.Count -gt 0) { $script:StateFatal = $true }
+    $uErr = 0; $uFiles = 0; $uBytes = [int64]0
+    foreach ($u in @(Get-ChildItem -LiteralPath (Join-Path $root 'Users') -Directory -Force -ErrorAction SilentlyContinue)) {
+        $nt = Join-Path $u.FullName 'NTUSER.DAT'
+        if (-not (Test-Path -LiteralPath $nt -ErrorAction SilentlyContinue)) { continue }
+        try { $uBytes += (Copy-SsHive $nt (Join-Path $regDir ('users\' + $u.Name + '.NTUSER.DAT'))); $uFiles++ }
+        catch { $uErr++; Log "system state: NTUSER.DAT of $($u.Name) not copied: $($_.Exception.Message)" }
+    }
+    $comps += @{ name = 'registry_user_hives'; group = 'registry_user_hives'; expected = $false; present = ($uFiles -gt 0); files = $uFiles; bytes = $uBytes
+        reason = $(if ($uFiles -eq 0) { 'no user profile hive found' } elseif ($uErr -gt 0) { "$uErr profile hive(s) could not be copied" } else { '' }); source = 'shadow copy' }
+    Log "system state: registry $regFiles hive(s) $regBytes bytes, $uFiles user hive(s)"
+
+    # 2. Active Directory (only on a domain controller). ntdsutil is NOT run.
+    $ntds = @{ name = 'ntds'; group = 'ntds'; expected = $isDc; present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'shadow copy' }
+    if (-not $isDc) { $ntds.reason = 'not a domain controller (NTDS service and ntds.dit not both present)' }
+    else {
+        try {
+            $nsrc = Join-Path $root 'Windows\NTDS'; $ndst = Join-Path $stage 'ntds'
+            New-Item -ItemType Directory -Path $ndst -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $nsrc 'ntds.dit') -Destination $ndst -Force -ErrorAction Stop
+            foreach ($pat in @('edb*.log', 'edb*.jrs', 'edb.chk')) {
+                foreach ($f in @(Get-ChildItem -Path (Join-Path $nsrc $pat) -File -Force -ErrorAction SilentlyContinue)) { Copy-Item -LiteralPath $f.FullName -Destination $ndst -Force -ErrorAction SilentlyContinue }
+            }
+            $st = Get-EseDbState (Join-Path $ndst 'ntds.dit')
+            $d = Get-DirStat $ndst
+            $ntds.present = $true; $ntds.files = $d.files; $ntds.bytes = $d.bytes; $ntds.db_state = $st
+            $ntds.note = $(if ($st -ceq 'clean_shutdown') { 'directory database was cleanly shut down' } else { "directory database state: $st (a snapshot of a running DC is normally dirty; the edb logs are included for replay)" })
+            Log "system state: AD DS ntds.dit copied ($($d.bytes) bytes), $($ntds.note)"
+        } catch { $ntds.reason = 'copy failed: ' + $_.Exception.Message; Log "system state: AD DS copy FAILED: $($_.Exception.Message)" }
+    }
+    $comps += $ntds
+
+    # 3. the other components, each only when present
+    $defs = @(
+        @{ name = 'sysvol'; rel = 'Windows\SYSVOL'; dst = 'sysvol'; exp = $isDc; why = 'not a domain controller' },
+        @{ name = 'com_plus_registration'; rel = 'Windows\registration'; dst = 'registration'; exp = $true },
+        @{ name = 'wmi_repository'; rel = 'Windows\System32\wbem\Repository'; dst = 'wbem-repository'; exp = $true },
+        @{ name = 'certlog'; rel = 'Windows\System32\CertLog'; dst = 'certlog'; svc = 'CertSvc'; why = 'Certificate Services not installed' },
+        @{ name = 'dhcp'; rel = 'Windows\System32\dhcp'; dst = 'dhcp'; svc = 'DHCPServer'; why = 'DHCP Server not installed' },
+        @{ name = 'dfsr'; rel = 'Windows\System32\DFSR'; dst = 'dfsr'; svc = 'DFSR'; why = 'DFS Replication not running' },
+        @{ name = 'iis_config'; rel = 'Windows\System32\inetsrv\config'; dst = 'inetsrv-config'; svc = 'W3SVC'; why = 'IIS not installed' },
+        @{ name = 'scheduled_tasks'; rel = 'Windows\System32\Tasks'; dst = 'tasks'; exp = $true }
+    )
+    foreach ($df in $defs) {
+        $exp = [bool]$df.exp
+        if ($df.svc) { $exp = (& $svcHas $df.svc) }
+        $c = @{ name = $df.name; group = $df.name; expected = $exp; present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'shadow copy' }
+        $src = Join-Path $root $df.rel
+        if (-not (Test-Path -LiteralPath $src)) { $c.reason = $(if ($df.why -and -not $exp) { $df.why } else { 'not present on this host' }) }
+        else {
+            try { Copy-SsTree $src (Join-Path $stage $df.dst); $d = Get-DirStat (Join-Path $stage $df.dst); $c.present = $true; $c.files = $d.files; $c.bytes = $d.bytes }
+            catch { $c.reason = 'copy failed: ' + $_.Exception.Message; Log "system state: $($df.name) copy FAILED: $($_.Exception.Message)" }
+        }
+        $comps += $c
+    }
+    # cluster hive (HKLM\Cluster is loaded from Windows\Cluster\CLUSDB)
+    $cl = @{ name = 'cluster_hive'; group = 'cluster_hive'; expected = (& $svcHas 'ClusSvc'); present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'shadow copy' }
+    $clf = Join-Path $root 'Windows\Cluster\CLUSDB'
+    if (Test-Path -LiteralPath $clf) {
+        try { $cl.bytes = (Copy-SsHive $clf (Join-Path $regDir 'CLUSDB.HIVE')); $cl.files = 1; $cl.present = $true } catch { $cl.reason = 'copy failed: ' + $_.Exception.Message }
+    } else { $cl.reason = 'not a cluster node' }
+    $comps += $cl
+    # boot files and BCD from the system volume
+    $bf = @{ name = 'boot_files'; group = 'boot_files'; expected = $true; present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'shadow copy' }
+    $bdst = Join-Path $stage 'boot'
+    foreach ($it in @(@('Boot', 'Boot'), @('bootmgr', 'bootmgr'), @('Windows\Boot', 'Windows-Boot'))) {
+        $s = Join-Path $root $it[0]
+        if (-not (Test-Path -LiteralPath $s)) { continue }
+        try {
+            if (Test-Path -LiteralPath $s -PathType Container) { Copy-SsTree $s (Join-Path $bdst $it[1]) } else { New-Item -ItemType Directory -Path $bdst -Force | Out-Null; Copy-Item -LiteralPath $s -Destination (Join-Path $bdst $it[1]) -Force -ErrorAction Stop }
+            $bf.present = $true
+        } catch { $bf.reason = 'copy failed: ' + $_.Exception.Message }
+    }
+    if ($bf.present) { $d = Get-DirStat $bdst; $bf.files = $d.files; $bf.bytes = $d.bytes } elseif (-not $bf.reason) { $bf.reason = 'no C:\Boot, C:\bootmgr or C:\Windows\Boot on the system volume' }
+    $comps += $bf
+    # EFI System Partition: not part of a shadow copy; mounted briefly (read only copy) when it can be assigned a letter
+    $esp = @{ name = 'boot_esp'; group = 'boot_esp'; expected = $false; present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'live (the ESP is not shadow-copied)' }
+    try {
+        $part = Get-Partition -ErrorAction Stop | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
+        if (-not $part) { $esp.reason = 'no EFI System Partition (BIOS boot)' }
+        else {
+            $esp.expected = $true   # UEFI: the ESP is part of a complete state
+            $letter = [string]$part.DriveLetter
+            if (-not $letter -or $letter -ceq "`0") {
+                $used = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object { $_.Name })
+                $free = @('S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z') | Where-Object { $used -cnotcontains $_ } | Select-Object -First 1
+                if (-not $free) { throw 'no free drive letter to mount the EFI System Partition' }
+                Add-PartitionAccessPath -DiskNumber $part.DiskNumber -PartitionNumber $part.PartitionNumber -AccessPath ($free + ':\') -ErrorAction Stop
+                $script:SsEspLetter = $free; $letter = $free
+                $script:SsEspPart = @($part.DiskNumber, $part.PartitionNumber)
+            }
+            Copy-SsTree ($letter + ':\') (Join-Path $stage 'boot\ESP')
+            $d = Get-DirStat (Join-Path $stage 'boot\ESP'); $esp.present = $true; $esp.files = $d.files; $esp.bytes = $d.bytes
+        }
+    } catch { $esp.reason = 'not captured: ' + $_.Exception.Message }
+    $comps += $esp
+    if ($script:SsEspLetter -and $script:SsEspPart) {
+        try { Remove-PartitionAccessPath -DiskNumber $script:SsEspPart[0] -PartitionNumber $script:SsEspPart[1] -AccessPath ($script:SsEspLetter + ':\') -ErrorAction SilentlyContinue } catch { }
+        $script:SsEspLetter = ''
+    }
+
+    $missing = @(Get-SsMissing $comps)
+    $os = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue)
+    $man = [ordered]@{
+        format = 'rmm-systemstate-files/1'
+        hostname = [string]$env:COMPUTERNAME
+        os_build = $(if ($os) { [string]$os.Version + ' (' + [string]$os.Caption + ')' } else { '' })
+        captured_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        method = 'file copy from a shadow copy of the system volume; no wbadmin, no ntdsutil, nothing installed'
+        wbadmin_available = [bool](Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue)
+        domain_controller = $isDc
+        vss_writers = @($script:VssWriters)
+        components = @($comps | ForEach-Object { [ordered]@{ name = $_.name; present = [bool]$_.present; expected = [bool]$_.expected; files = [int64]$_.files; bytes = [int64]$_.bytes; source = [string]$_.source; reason = [string]$_.reason; note = [string]$_.note; db_state = [string]$_.db_state } })
+        missing_for_complete_state = @($missing)
+    }
+    [IO.File]::WriteAllText((Join-Path $stage 'manifest.json'), ($man | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding($false)))
+    return $man
+}
+
+# The state step: shadow copy -> staging -> manifest -> Send-Folder (tag systemstate). Failures go to StepErrors.
+function Invoke-SystemState([string[]]$srcDrives) {
+    $hook = 'wbadmin:systemstate'   # hook key kept for the API / report (it now names the system-state step)
+    Set-HookResult $hook 'failed'
+    $script:StateFatal = $false
+    try {
+        if (Test-VssWriters) { $script:Consistency = 'inconsistent'; Log 'a VSS writer is in a failed state: this backup is marked inconsistent' }
+        # staging: a volume other than the backup sources when there is one, else the system volume; 2 GiB free at least
+        $sys = ([string]$env:SystemDrive).ToUpper()
+        $st = Find-Staging 2147483648 (@($srcDrives) + @($sys)) $false
+        if (-not $st) { $st = Find-Staging 2147483648 @() $false }
+        if (-not $st) { throw 'no local volume has 2 GiB free for the system state staging copy' }
+        $script:SsDir = Join-Path ($st.Drive + '\') 'RMMBackupStaging\systemstate'
+        Remove-Item -LiteralPath $script:SsDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $script:SsDir -Force | Out-Null
+        Protect-Dir $script:SsDir @()   # holds SAM / SECURITY
+        $root = New-SsShadow
+        $man = Export-SystemState $script:SsDir $root
+        Remove-SsShadow
+        foreach ($c in @($man.components)) {
+            $line = '{0}: {1}, {2} file(s), {3} bytes{4}' -f $c.name, $(if ($c.present) { 'captured' } else { 'not captured' }), $c.files, $c.bytes, $(if ($c.reason) { ' - ' + $c.reason } else { '' })
+            Log "system state component $line"
+        }
+        if ($man.missing_for_complete_state.Count -gt 0) {
+            $m = 'system state is incomplete, missing: ' + ($man.missing_for_complete_state -join ', ') + ' (recorded in manifest.json)'
+            Log $m; Add-Warn $m; $script:StateNote = $m
+        }
+        if ($script:StateFatal) { throw 'registry export failed - the system state is useless without the hives (see log)' }
+        if (Send-Folder $script:SsDir 'systemstate') { Set-HookResult $hook 'ok' }
+        else { $script:StepErrors += 'restic upload of the system state failed - see log'; Log $script:StepErrors[-1] }
+    } catch {
+        $script:StepErrors += ('systemstate failed: ' + $_.Exception.Message); Log $script:StepErrors[-1]
+    } finally {
+        Remove-SsShadow
+        Remove-SsStaging
+    }
+}
+
+# ---- file-based system state restore (no wbadmin on the target, or a file-based snapshot). It restores the folder and
+# says what is left to the operator; it never touches the registry, AD, SYSVOL or the boot files of the running system.
+function Get-ManualSsSteps($man, [string]$dir) {
+    $present = @(@($man.components) | Where-Object { $_.present } | ForEach-Object { [string]$_.name })
+    $s = @()
+    $s += "Restored folder: $dir (nothing was applied to this running system)."
+    if ($present -contains 'registry_hives') { $s += 'registry hives: boot WinRE / offline media, then copy registry\<NAME>.HIVE (+ .LOG1/.LOG2) over %SystemRoot%\System32\config\<NAME> (SYSTEM, SOFTWARE, SAM, SECURITY, DEFAULT). Not from the live system.' }
+    if ($present -contains 'registry_user_hives') { $s += 'user hives: registry\users\<profile>.NTUSER.DAT back to C:\Users\<profile>\NTUSER.DAT (offline, profile not loaded).' }
+    if ($present -contains 'cluster_hive') { $s += 'cluster hive: registry\CLUSDB.HIVE to C:\Windows\Cluster\CLUSDB (cluster service stopped, offline).' }
+    if ($present -contains 'sysvol') { $s += 'SYSVOL: restore sysvol\ to C:\Windows\SYSVOL with robocopy /B /COPY:DATSOU (authoritative or not is the operator''s decision).' }
+    if ($present -contains 'boot_files' -or $present -contains 'boot_esp') { $s += 'boot / BCD: restore boot\ (C:\Boot, bootmgr, Windows\Boot; boot\ESP to the EFI System Partition), or rebuild with bcdboot from WinRE.' }
+    if ($present -contains 'com_plus_registration') { $s += 'COM+ registration database: registration\ back to C:\Windows\registration (offline).' }
+    if ($present -contains 'wmi_repository') { $s += 'WMI repository: wbem-repository\ back to C:\Windows\System32\wbem\Repository (WMI service stopped / offline), or rebuild with winmgmt /salvagerepository.' }
+    foreach ($n in @('certlog', 'dhcp', 'dfsr', 'iis_config', 'scheduled_tasks')) { if ($present -contains $n) { $s += "${n}: restore its folder from the restored copy with the owning service stopped." } }
+    if ($present -contains 'ntds') { $s += 'ACTIVE DIRECTORY (domain controller): ntds\ holds ntds.dit and its edb logs. The agent cannot restore AD safely online. Restore AD with Microsoft''s documented procedure (DSRM, authoritative / non-authoritative restore) or a supported tool; do not copy ntds.dit over a running DC.' }
+    return @($s)
+}
+
+# Reports the manual path: warn + the systemstate_manual_restore_required check whose evidence lists the components left over.
+function Complete-ManualSsRestore([string]$dir, [string]$snapShort) {
+    $mf = Get-ChildItem -LiteralPath $dir -Recurse -Depth 3 -Filter 'manifest.json' -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+    $man = $null
+    if ($mf) { try { $man = Get-Content -LiteralPath $mf.FullName -Raw | ConvertFrom-Json } catch { $man = $null } }
+    if ($mf) { $dir = Split-Path -Parent $mf.FullName }
+    if (-not $man) { $man = [pscustomobject]@{ components = @() } ; Log 'no readable manifest.json in the snapshot; the operator must inspect the restored folder' }
+    $comps = @(@($man.components) | Where-Object { $_.present } | ForEach-Object { [string]$_.name })
+    if ($comps.Count -eq 0) { $comps = @('(manifest lists none - inspect the folder)') }
+    $steps = @(Get-ManualSsSteps $man $dir)
+    Log 'This host has no wbadmin.exe (or the snapshot is file-based): the files were restored, but the system state was NOT applied.'
+    foreach ($t in $steps) { Log "  manual: $t" }
+    Log ('check systemstate_manual_restore_required: warn - evidence: components left to the operator: ' + ($comps -join ', '))
+    Log 'The server was NOT rebooted and nothing was installed.'
+    Report-Done 'warn' ("systemstate_manual_restore_required: the system state of snapshot $snapShort was restored as files to $dir, not applied. Components left to the operator: " + ($comps -join ', ') + '. Registry hives must go back under %SystemRoot%\System32\config from WinRE/offline; SYSVOL, BCD/boot, COM+ regdb and the WMI repository are manual; for a domain controller AD must be restored from the NTDS copy with Microsoft''s procedure or a supported tool (not possible safely online).')
+}
+
+function Invoke-ManualSsRestore([string]$snap, [string]$srcHost) {
+    $so = Invoke-Restic @('snapshots', '--no-lock', '--json', $snap)
+    if (-not ((($so -join ' ') -cmatch '"systemstate"'))) { Fail "snapshot $($snap.Substring(0, 8)) is not tagged systemstate; nothing was restored" }
+    $st = Invoke-Restic @('stats', $snap, '--mode', 'restore-size', '--json')
+    $stm = [regex]::Match(($st -join ' '), '"total_size":\s*([0-9]+)')
+    if (-not $stm.Success) { Fail 'cannot determine the size of the snapshot; nothing was restored' }
+    $need = [int64]$stm.Groups[1].Value + 268435456
+    $stv = Find-Staging $need @() $false
+    if (-not $stv) { Fail "no local volume has $need bytes free for the restored system state files; nothing was restored" }
+    $dir = Join-Path ($stv.Drive + '\') ('RMMRestore\systemstate-' + $J.run_id)
+    if (Test-Path -LiteralPath $dir) { Fail "$dir already exists; nothing was restored" }
+    Log "file-based system state restore of snapshot $($snap.Substring(0, 8)) (source host $srcHost) to $dir ($($stv.Free) bytes free, need about $need)"
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Protect-Dir $dir @()
+    $o = Invoke-Restic @('restore', $snap, '--no-lock', '--json', '--verify', '--overwrite', 'never', '--target', $dir)
+    $rrc = $script:LastExit
+    $o | Where-Object { $_ -cmatch '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
+    $sum = $o | Where-Object { $_ -cmatch '"message_type":"summary"' } | Select-Object -Last 1
+    if ($sum) { $sj = $sum | ConvertFrom-Json; $script:ResFiles = [int64]$sj.files_restored; $script:ResBytes = [int64]$sj.bytes_restored }
+    if ($rrc -ne 0) { Fail "restic restore of the system state snapshot failed (exit $rrc); nothing was applied" }
+    Complete-ManualSsRestore $dir $snap.Substring(0, 8)
 }
 
 $mutex = New-Object Threading.Mutex($false, 'Global\RMMBackupRunner')
@@ -897,7 +1254,11 @@ try {
                 Fail "machine name mismatch: the system state is from '$srcHost' but this machine is '$here'. A system state can only be recovered onto a machine with the same name; nothing was restored"
             }
             $wb = Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue
-            if (-not $wb) { Fail 'wbadmin.exe not found - the Windows Server Backup feature is not installed on this host (nothing was installed); nothing was restored' }
+            if (-not $wb) {
+                # no wbadmin and nothing is installed: restore the snapshot as files and leave the OS-level steps to the operator
+                Invoke-ManualSsRestore $snap $srcHost
+                exit 0
+            }
             $so = Invoke-Restic @('snapshots', '--no-lock', '--json', $snap)
             if (-not ((($so -join ' ') -cmatch '"systemstate"'))) { Fail "snapshot $($snap.Substring(0, 8)) is not tagged systemstate; nothing was restored" }
             $st = Invoke-Restic @('stats', $snap, '--mode', 'restore-size', '--json')
@@ -922,7 +1283,16 @@ try {
                 if ($sum) { $sj = $sum | ConvertFrom-Json; $script:ResFiles = [int64]$sj.files_restored; $script:ResBytes = [int64]$sj.bytes_restored }
                 if ($rrc -ne 0) { Fail "restic restore of the system state snapshot failed (exit $rrc); nothing was applied" }
                 $wsb = @(Get-ChildItem -LiteralPath $stage -Directory -Recurse -Depth 3 -Filter 'WindowsImageBackup' -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
-                if ($wsb.Count -eq 0) { Fail 'the snapshot holds no WindowsImageBackup folder; nothing was applied' }
+                if ($wsb.Count -eq 0) {
+                    # a file-based snapshot (manifest.json): wbadmin cannot read it. Keep the restored files for the operator.
+                    $mfs = @(Get-ChildItem -LiteralPath $stage -Recurse -Depth 3 -Filter 'manifest.json' -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1)
+                    if ($mfs.Count -eq 0) { Fail 'the snapshot holds no WindowsImageBackup folder and no manifest.json; nothing was applied' }
+                    $keep = Join-Path ($vol + '\') ('RMMRestore\systemstate-' + $J.run_id)
+                    Move-Item -LiteralPath $stage -Destination $keep
+                    $script:KeepSs = $keep
+                    Log 'the snapshot is a file-based system state (no wbadmin format): wbadmin recovery is not possible for it'
+                    throw 'RMMSS-MANUAL'
+                }
                 # wbadmin reads a backup from the ROOT of a volume (or a share): move the restored folder there (same volume, instant)
                 if (Test-Path -LiteralPath $wsbRoot) { Fail "$wsbRoot already exists; nothing was applied" }
                 Move-Item -LiteralPath $wsb[0].FullName -Destination $wsbRoot
@@ -943,10 +1313,13 @@ try {
                 $wo = Invoke-Tool $wb.Source $wa
                 $ssRc = [int]$script:LastExit
                 @($wo) | Select-Object -Last 40 | ForEach-Object { Log "  wbadmin: $_" }
+            } catch {
+                if ($_.Exception.Message -cne 'RMMSS-MANUAL') { throw }
             } finally {
                 Remove-Item -LiteralPath $wsbRoot -Recurse -Force -ErrorAction SilentlyContinue
                 Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
             }
+            if ($script:KeepSs) { Complete-ManualSsRestore $script:KeepSs $snap.Substring(0, 8); exit 0 }
             if ($null -eq $ssRc) { Fail 'wbadmin did not run; nothing was applied' }
             if ($ssRc -eq 0) {
                 Log "check systemstate_applied: pass - evidence: wbadmin exit code $ssRc"
@@ -1133,8 +1506,12 @@ try {
             foreach ($nf in @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'System Volume Information')) { Add-Skip $nf 'excluded: paging, hibernation or system metadata' }
             if ($paths.Count -eq 0) { Fail 'all drives: no local fixed volume with a drive letter is left to back up' }
         } else {
+            $optional = @('C:\Users', 'C:\ProgramData', 'C:\inetpub', 'C:\Shares', 'C:\srv')   # the default set: absent on a host is normal
             foreach ($p in @($J.paths)) {
                 if (-not $p) { continue }
+                if (-not (Test-Path -LiteralPath $p) -and ($optional -contains ([string]$p).TrimEnd('\'))) {
+                    Log "default path $p does not exist on this host: skipped"; Add-Skip $p 'default path does not exist on this host'; continue
+                }
                 if (Test-NeverPath $p) { Log "skipping ${p}: runner folders, the repository, Windows\Temp and paging/hibernation files are never backed up"; Add-Skip $p 'excluded: runner, repository, temp or paging path'; continue }
                 if (Test-Path -LiteralPath $p) { $paths += $p } else { $missing += $p; Add-Skip $p 'path does not exist' }
             }
@@ -1142,6 +1519,7 @@ try {
             if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
         }
         $srcDrives = Get-SourceDrives $paths
+        Log ('effective paths (' + $paths.Count + '): ' + ($paths -join ' | '))
 
         # optional: Docker configs (never docker runtime data)
         $incDocker = ([string]$env:RMM_BACKUP_INCLUDE_DOCKER).Trim()
@@ -1166,6 +1544,7 @@ try {
             if (Test-VssWriters) {
                 # still back up: the shadow copy is taken anyway, but the result is flagged
                 $script:Consistency = 'inconsistent'
+                $script:VssWarned = $true
                 Log 'a VSS writer is in a failed state: this backup is marked inconsistent'
             }
         }
@@ -1220,6 +1599,21 @@ try {
         elseif ($rc -ne 0) { Fail "restic backup failed (exit $rc) - see log" }
         if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', '); Add-Warn ('missing paths: ' + ($missing -join ', ')) }
 
+        # file / byte count of every effective path in the snapshot (best effort; never fails the run)
+        $cntSnap = [string]$script:Stats.snapshot_id
+        if (Test-SnapId $cntSnap) {
+            foreach ($cp in $paths) {
+                try {
+                    $rp = '/' + ([string]$cp).Substring(0, 1) + $(if (([string]$cp).Length -gt 2) { ([string]$cp).Substring(2).Replace('\', '/').TrimEnd('/') } else { '' })
+                    $nf = [int64]0; $nb = [int64]0
+                    foreach ($ln in @(Invoke-Restic @('ls', '--no-lock', '--json', $cntSnap, $rp))) {
+                        if ($ln -cmatch '"type":"file"') { $nf++; if ($ln -cmatch '"size":(\d+)') { $nb += [int64]$Matches[1] } }
+                    }
+                    Log "path $cp : $nf file(s), $nb bytes in the snapshot"
+                } catch { Log "path ${cp}: count unavailable: $($_.Exception.Message)" }
+            }
+        }
+
         # delta against ONE parent: new/changed/unmodified from restic's summary, deleted from restic diff
         $newSnap = [string]$script:Stats.snapshot_id
         if ($parentId -and (Test-SnapId $newSnap)) {
@@ -1270,7 +1664,8 @@ try {
     # the same run id and tags as the file snapshot. Its errors are kept apart: they make the run `warn`, never `ok`, and
     # never hide a file snapshot that was taken.
     if ($DoState) {
-        Invoke-Wbadmin 'systemstate' $srcDrives
+        Invoke-SystemState $srcDrives
+        if ($script:VssFailed -and -not $script:VssWarned) { $script:VssWarned = $true; if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state'; Add-Warn 'a VSS writer was in a failed state: backup marked inconsistent' }
         $stateErrors = @($script:StepErrors)
         $script:StepErrors = @()
         if ($stateErrors.Count -gt 0) {
@@ -1279,10 +1674,12 @@ try {
             $m = 'system state failed: ' + ($stateErrors -join '; ')
             Add-Warn $m
             if ($status -ceq 'ok') { $status = 'warn' }
+            if ($script:StateFatal) { $status = 'error' }   # the registry export is the one component that must not fail
             $msg += '; ' + $m
             if ($DoFiles -and $script:FilesSnap) { $msg += ' (file snapshot ' + $script:FilesSnap.Substring(0, 8) + ' was taken)' }
         } elseif ($script:Stats.systemstate_snapshot_id) {
             $msg += '; system state snapshot ' + ([string]$script:Stats.systemstate_snapshot_id).Substring(0, 8)
+            if ($script:StateNote) { $msg += ' (' + $script:StateNote + ')' }
             if (-not $DoFiles) { $msg = $msg.TrimStart('; ') }
         }
     }
@@ -1331,6 +1728,8 @@ finally {
     try { Remove-SqlStaging } catch { }
     try { Remove-DockerExport } catch { }
     try { Remove-WsbDir } catch { }
+    try { Remove-SsShadow } catch { }
+    try { Remove-SsStaging } catch { }
     try { $mutex.ReleaseMutex() } catch { }
     Stop-BgJob $script:LiveJob; $script:LiveJob = $null
     Remove-Item $LiveOffFile -Force -ErrorAction SilentlyContinue

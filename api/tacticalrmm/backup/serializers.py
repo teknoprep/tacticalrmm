@@ -285,7 +285,11 @@ class BackupPolicySerializer(serializers.ModelSerializer):
         if not all_drives and os_target in ("any", "linux") and not lp:
             raise serializers.ValidationError({"paths": "Add at least one Linux path (or choose all drives, or set the job to Windows only)."})
         if needs_paths and os_target in ("any", "windows") and not wp:
-            raise serializers.ValidationError({"windows_paths": "Add at least one Windows path (or choose all drives, or set the job to Linux only)."})
+            # no Windows path named: the job gets the default set (C:\Users, C:\ProgramData, C:\inetpub, C:\Shares, C:\srv;
+            # the runner skips the ones that do not exist on a host)
+            from .logic import WINDOWS_DEFAULT_PATHS
+
+            data["windows_paths"] = list(WINDOWS_DEFAULT_PATHS)
         notify_mode = data.get("notify_mode", getattr(inst, "notify_mode", "none"))
         recipients = data.get("notify_recipients", getattr(inst, "notify_recipients", []))
         if notify_mode != "none" and not recipients:

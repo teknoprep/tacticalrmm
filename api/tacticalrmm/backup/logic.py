@@ -224,6 +224,10 @@ SETTING_DEFAULTS = {
 }
 OVERRIDE_FIELDS = tuple(SETTING_DEFAULTS)
 
+# The Windows file paths a job gets when it names none (in this order). The runner skips, with one log line each, any
+# that does not exist on the host at run time (never an error); with all_drives on, every fixed volume root is added.
+WINDOWS_DEFAULT_PATHS = ["C:\\Users", "C:\\ProgramData", "C:\\inetpub", "C:\\Shares", "C:\\srv"]
+
 
 def policy_settings(job: BackupPolicy, os_: str) -> dict:
     """The job's own values for one agent OS (paths and excludes are per OS)."""
@@ -296,6 +300,10 @@ def effective_settings(
         # legacy value (before migration 0020 / from an old client): the same as files + the checkbox
         eff["backuptype"] = "files"
         eff["include_systemstate"] = True
+    if os_ == "windows" and not eff["paths"] and not eff["all_drives"]:
+        # a system-state-only job needs no paths; any other Windows job with none gets the default set
+        if not (eff["include_systemstate"] and eff["backuptype"] == "files"):
+            eff["paths"] = list(WINDOWS_DEFAULT_PATHS)
     if os_ != "windows":
         eff["include_systemstate"] = False   # a Windows-only feature (the Linux runner logs and skips); never an error for a mixed-OS job
     if validate:
@@ -419,7 +427,7 @@ def read_document(obj, agent: "Agent") -> dict | None:
                 "mode": "restore",
                 "job": "restore system state",
                 "kind": "systemstate",
-                "source_host": obj.host,   # the machine name wbadmin must be given; the runner checks it against its own
+                "source_host": obj.host,   # the machine name wbadmin must be given (and the file-based path checks); the runner compares it with its own
                 "authoritative_sysvol": bool(obj.authoritative_sysvol),
                 "paths": [],
                 "target_path": "",
