@@ -125,6 +125,12 @@ class StorageBackendSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["modified_time"]
 
+    def get_timeout_minutes(self, obj):
+        """The per-run limit in force (the job's current value; 360 when the job is gone); None = no limit."""
+        from .logic import run_timeout_minutes
+
+        return run_timeout_minutes(obj.policy)
+
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None
 
@@ -318,6 +324,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
     age_hours = serializers.SerializerMethodField()
     snapshot_short = serializers.SerializerMethodField()
     summary = serializers.SerializerMethodField()
+    timeout_minutes = serializers.SerializerMethodField()
 
     class Meta:
         model = BackupRun
@@ -328,7 +335,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "duration_seconds", "message", "dispatch_after", "dispatched_at", "volumes_seen",
             "started_at", "finished_at", "created_time", "age_hours",
             "snapshot_short", "job_id", "files_changed", "files_unmodified", "files_deleted",
-            "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped", "summary",
+            "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped", "summary", "timeout_minutes",
         ]
 
     def get_client_name(self, obj):

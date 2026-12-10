@@ -942,13 +942,16 @@ class GetRunLog(APIView):
     def get(self, request, pk):
         run = get_object_or_404(_scoped_runs(request), pk=pk)
         from . import report
+        from .logic import run_timeout_minutes
 
+        tm = run_timeout_minutes(run.policy)   # None = no limit
         if "offset" in request.query_params:
             out = livelog.poll_payload(run, _offset(request))
             out["summary"] = report.run_summary(run)
+            out["timeout_minutes"] = tm
             return Response(out)
         return Response({"id": run.id, "log": run.log, "message": run.message, "status": run.status,
-                         "summary": report.run_summary(run)})
+                         "summary": report.run_summary(run), "timeout_minutes": tm})
 
 
 # --------------------------------------------------------------------------- browse a repository (runs on the agent)
