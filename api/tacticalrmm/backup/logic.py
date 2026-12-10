@@ -578,11 +578,29 @@ def dispatch(run: BackupRun, agent: "Agent") -> bool:
 
 
 def finish(run: BackupRun, status: str, message: str) -> None:
+    if run.cancel_requested and status in ("ok", "warn"):
+        # Stop was pressed: whatever the runner managed to report, this run is cancelled and its snapshot is not counted
+        status = "cancelled"
+        message = f"cancelled by {run.cancel_reason or 'an operator'}; the snapshot of this run is not counted"
+    extra = []
+    if status == "cancelled":
+        run.snapshot_id = ""
+        run.systemstate_snapshot_id = ""
+        run.snapshots = 0
+        run.bytes_added = 0
+        run.total_bytes = 0
+        run.files_new = 0
+        run.systemstate_bytes = run.systemstate_added = None
+        extra = ["snapshot_id", "systemstate_snapshot_id", "snapshots", "bytes_added", "total_bytes", "files_new",
+                 "systemstate_bytes", "systemstate_added"]
     run.status = status
     run.message = message[:2000]
     run.finished_at = timezone.now()
     run.token = None
-    run.save(update_fields=["status", "message", "finished_at", "token"])
+    run.current_action = {"ok": "finished", "warn": "finished", "error": "failed", "cancelled": "cancelled"}.get(status, run.current_action)
+    if status != "cancelled":
+        run.progress_pct = 100.0 if status in ("ok", "warn") else run.progress_pct
+    run.save(update_fields=["status", "message", "finished_at", "token", "current_action", "progress_pct", *extra])
     # every run ends with a forget (and on Sundays a prune): listings of that repository may be stale
     if run.backend_id and run.started_at and status in ("ok", "warn", "error"):
         invalidate_browse_cache(run.backend_id, run.agent_id)

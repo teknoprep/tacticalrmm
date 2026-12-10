@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from django.db import transaction
 from django.db.models import Q
-from django.http import Http404, HttpResponse
+from django.http import Http404, HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -18,7 +18,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import ai_validation, imagebrowse, livelog, logic, notify, report, serverrestore, validation
+from . import ai_validation, imagebrowse, livelog, logic, notify, report, serverrestore, stream, validation
 from .models import (
     AiValidationTemplate,
     BackupNotify,
@@ -934,7 +934,7 @@ class AgentLog(APIView):
             return Response({"detail": "chunk is larger than 64 KB"}, status=413)
         end = livelog.append(type(obj), obj.pk, offset, chunk)
         if end is None:
-            return Response({"offset": livelog.stream_end(obj), "closed": True})
+            return Response({"offset": livelog.sent_end(obj), "closed": True})
         return Response({"offset": end, "closed": False})
 
 
@@ -947,7 +947,10 @@ class AgentCancel(APIView):
         run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
-        return Response({"cancel": bool(getattr(run, "cancel_requested", False))})
+        cancel = bool(getattr(run, "cancel_requested", False))
+        return Response({"cancel": cancel, "by": (getattr(run, "cancel_reason", "") or "") if cancel else ""})
+
+    post = get   # a runner may POST its poll (same answer)
 
 
 class CancelRun(APIView):
@@ -962,8 +965,9 @@ class CancelRun(APIView):
             code = 200
         else:
             run.cancel_requested = True
+            run.cancel_reason = (getattr(request.user, "username", "") or "an operator")[:200]
             run.message = "stop requested; waiting for the agent to stop restic"
-            run.save(update_fields=["cancel_requested", "message"])
+            run.save(update_fields=["cancel_requested", "cancel_reason", "message"])
             code = 202
         run.refresh_from_db()
         return Response(BackupRunSerializer(run).data, status=code)
@@ -989,9 +993,26 @@ class GetRunLog(APIView):
             out = livelog.poll_payload(run, _offset(request))
             out["summary"] = report.run_summary(run)
             out["timeout_minutes"] = tm
+            out["progress"] = BackupRunSerializer(run).data
             return Response(out)
         return Response({"id": run.id, "log": run.log, "message": run.message, "status": run.status,
                          "summary": report.run_summary(run), "timeout_minutes": tm})
+
+
+class GetRunLogStream(APIView):
+    """Server-sent events: log chunks, progress, keepalives, done. See backup/stream.py."""
+    permission_classes = [IsAuthenticated, BackupPerms]
+
+    def get(self, request, pk):
+        run = get_object_or_404(_scoped_runs(request), pk=pk)
+        uid = request.user.pk
+        if stream.open_streams(uid) >= stream.MAX_STREAMS_PER_USER:
+            return Response({"detail": "too many live logs are open; close one and retry"}, status=429)
+        resp = StreamingHttpResponse(stream.event_stream(run.pk, _offset(request), user_id=uid),
+                                     content_type="text/event-stream")
+        resp["Cache-Control"] = "no-cache, no-transform"
+        resp["X-Accel-Buffering"] = "no"   # nginx: do not buffer the stream
+        return resp
 
 
 # --------------------------------------------------------------------------- browse a repository (runs on the agent)

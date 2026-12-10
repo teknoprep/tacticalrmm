@@ -297,6 +297,18 @@ class BackupRun(models.Model):
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
     log_bytes = models.BigIntegerField(default=0)   # absolute stream position of the end of `log` (live log)
+    # bytes the runner has sent: log_bytes minus the ##PROGRESS machine lines that are not stored
+    log_sent = models.BigIntegerField(default=0)
+    # live telemetry (parsed from the runner's ##PROGRESS lines)
+    current_action = models.CharField(max_length=200, blank=True, default="")
+    progress_pct = models.FloatField(null=True, blank=True)
+    progress_bytes_done = models.BigIntegerField(null=True, blank=True)
+    progress_bytes_total = models.BigIntegerField(null=True, blank=True)
+    progress_eta_seconds = models.IntegerField(null=True, blank=True)
+    progress_files_done = models.IntegerField(null=True, blank=True)
+    last_activity = models.DateTimeField(null=True, blank=True)   # last time the runner sent anything
+    cancel_reason = models.CharField(max_length=200, blank=True, default="")   # who pressed Stop
+    last_phase = models.CharField(max_length=200, blank=True, default="")
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
     notified_at = models.DateTimeField(null=True, blank=True)     # per-job result email handled (set before sending)

@@ -6,6 +6,7 @@ urlpatterns = [
     path("summary/", views.GetBackupSummary.as_view()),
     path("runs/", views.GetRunBackupRuns.as_view()),
     path("runs/<int:pk>/log/", views.GetRunLog.as_view()),
+    path("runs/<int:pk>/log/stream/", views.GetRunLogStream.as_view()),
     path("runs/<int:pk>/cancel/", views.CancelRun.as_view()),
     # "policies" in the API, "Jobs" in the UI
     path("policies/", views.GetAddJobs.as_view()),

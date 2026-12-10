@@ -6,7 +6,11 @@ end (`log_bytes`), so the position of the first stored byte is log_bytes - len(s
 When the front is trimmed, MARKER is stored as the first line (once) and is not part of the stream.
 """
 
+import json
+import math
+
 from django.db import transaction
+from django.utils import timezone
 
 LOG_CAP = 4 * 1024 * 1024     # hard cap per run
 POST_MAX = 65536              # what a runner may send in one post
@@ -14,6 +18,83 @@ READ_MAX = 1024 * 1024        # what one poll returns at most
 MARKER = "…log truncated…\n"
 _MARKER_B = MARKER.encode()
 TERMINAL = ("ok", "warn", "error", "cancelled")
+ACTIVE = ("dispatched", "running")
+PROGRESS_PREFIX = "##PROGRESS "
+STALL_AFTER = 180            # s without any log chunk from a run that has been reporting
+STALL_NEVER_REPORTED = 300   # s after start without a single chunk
+FINAL_ACTIONS = ("finished", "failed", "cancelled")
+# what a BackupRun keeps next to its log (every other model with a live log has none of these)
+TRACK_FIELDS = ["log_sent", "last_activity", "current_action", "progress_pct", "progress_bytes_done",
+                "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_phase"]
+
+
+def _int(v, top=2**62):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+        return None
+    return min(max(0, int(v)), top)
+
+
+def split_progress(text: str) -> tuple[str, list[dict]]:
+    """(text without its ##PROGRESS lines, the valid JSON objects of those lines). Never raises:
+    a malformed machine line is dropped, it is not worth a failed log write."""
+    if PROGRESS_PREFIX not in text:
+        return text, []
+    keep, items = [], []
+    for line in text.splitlines(keepends=True):
+        if not line.startswith(PROGRESS_PREFIX):
+            keep.append(line)
+            continue
+        try:
+            d = json.loads(line[len(PROGRESS_PREFIX):])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(d, dict):
+            items.append(d)
+    return "".join(keep), items
+
+
+def apply_progress(obj, items: list[dict]) -> None:
+    """The newest valid ##PROGRESS object sets the telemetry fields; keys it omits are cleared (a new phase)."""
+    for d in items[-1:]:
+        action = d.get("action")
+        if isinstance(action, str) and action.strip():
+            obj.current_action = action.strip()[:200]
+            if obj.current_action not in FINAL_ACTIONS:
+                obj.last_phase = obj.current_action
+        pct = d.get("pct")
+        ok = isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct)
+        obj.progress_pct = round(min(max(float(pct), 0.0), 100.0), 2) if ok else None
+        obj.progress_bytes_done = _int(d.get("done"))
+        obj.progress_bytes_total = _int(d.get("total"))
+        obj.progress_eta_seconds = _int(d.get("eta"), 10**9)
+        obj.progress_files_done = _int(d.get("files"), 2_000_000_000)
+
+
+def sent_end(obj) -> int:
+    """Absolute position, in the RUNNER's byte count, of what has been received (the runner resumes from it)."""
+    return max(int(getattr(obj, "log_sent", 0) or 0), stream_end(obj))
+
+
+def telemetry(d: dict, now=None) -> dict:
+    """The progress fields of a run (a dict with the model's field names) plus log_age_seconds and stalled."""
+    now = now or timezone.now()
+    la, st = d.get("last_activity"), d.get("started_at")
+    age = max(0, int((now - la).total_seconds())) if la else None
+    active = d.get("status") in ACTIVE
+    stalled = bool(active and ((la is not None and (now - la).total_seconds() > STALL_AFTER)
+                               or (la is None and st is not None and (now - st).total_seconds() > STALL_NEVER_REPORTED)))
+    return {
+        "status": d.get("status"),
+        "current_action": d.get("current_action") or "",
+        "progress_pct": d.get("progress_pct"),
+        "progress_bytes_done": d.get("progress_bytes_done"),
+        "progress_bytes_total": d.get("progress_bytes_total"),
+        "progress_eta_seconds": d.get("progress_eta_seconds"),
+        "progress_files_done": d.get("progress_files_done"),
+        "last_activity": la.isoformat() if la else None,
+        "log_age_seconds": age,
+        "stalled": stalled,
+    }
 
 
 def _split(log: str) -> tuple[bytes, bool]:
@@ -53,34 +134,53 @@ def mask(text: str, obj) -> str:
 
 
 def apply_chunk(obj, offset: int, chunk: str) -> int | None:
-    """Pure part of append(): mutate `obj` (log, log_bytes) in memory. None = the run is closed."""
+    """Pure part of append(): mutate `obj` in memory. Returns the runner-side stream end, None = the run is closed.
+
+    A BackupRun (it has `log_sent`) also gets its telemetry from the chunk: last_activity is bumped, the
+    ##PROGRESS lines are parsed into the progress fields and are NOT stored in the human log. Because
+    they are not stored, `log_bytes` (what the UI reads by offset) counts stored bytes and `log_sent`
+    counts what the runner sent; the runner resumes from the latter."""
     if obj.status in TERMINAL:
         return None
+    tracked = hasattr(obj, "log_sent")
+    if tracked:
+        obj.last_activity = timezone.now()
     raw = chunk.encode()[: POST_MAX * 4]
-    have = stream_end(obj)
+    have = sent_end(obj)
     end = offset + len(raw)
     if end <= have:
         return have                                  # a retry of something already stored
     if offset < have:                                # partial overlap: only the new bytes
         raw = raw[have - offset:]
     text = mask(raw.decode("utf-8", "ignore"), obj)
+    stored_before = stream_end(obj)
+    if tracked:
+        try:
+            text, items = split_progress(text)
+            apply_progress(obj, items)
+        except Exception:   # a machine line must never cost a log write
+            pass
     tail, marked = _split(obj.log)
     tail += text.encode()
     if len(tail) > LOG_CAP - len(_MARKER_B):
         tail = tail[-(LOG_CAP - len(_MARKER_B)):]
         marked = True
     obj.log = (MARKER if marked else "") + tail.decode("utf-8", "ignore")
-    obj.log_bytes = end
+    if tracked:
+        obj.log_bytes = stored_before + len(text.encode())
+        obj.log_sent = end
+    else:
+        obj.log_bytes = end
     return end
 
 
 def append(model, pk: int, offset: int, chunk: str) -> int | None:
     """Append one chunk at `offset` to row `pk` of `model`. Returns the new stream end, or None when closed."""
     with transaction.atomic():
-        obj = model.objects.select_for_update().select_related("backend").get(pk=pk)
+        obj = model.objects.select_for_update(of=("self",)).select_related("backend").get(pk=pk)
         end = apply_chunk(obj, offset, chunk)
         if end is not None:
-            obj.save(update_fields=["log", "log_bytes"])
+            obj.save(update_fields=["log", "log_bytes"] + (TRACK_FIELDS if hasattr(obj, "log_sent") else []))
         return end
 
 
@@ -112,7 +212,7 @@ def apply_final(obj, final_text: str) -> None:
     """The runner's closing report carries the last lines. Keep the streamed log when it already
     holds them (it is the longer one); otherwise (streaming failed) the report's tail replaces it.
     The caller saves "log" and "log_bytes"."""
-    final_text = final_text or ""
+    final_text = split_progress(final_text or "")[0]   # the closing tail may still hold machine lines
     probe = final_text.strip()[-300:]
     if int(obj.log_bytes or 0) > 0 and (not probe or probe in (obj.log or "")):
         return

@@ -124,6 +124,62 @@ json_str() {
   printf '"%s"' "$s"
 }
 num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+# ---------------------------------------------------------------- progress telemetry
+# `##PROGRESS {json}` lines go into the log next to the human lines; the server parses them out of the live log and does
+# not store them. Keys (all optional but action): action, pct (0-100), done / total (bytes), eta (s), files.
+PHASE=""
+progress_line() { # action [pct done total eta files]; empty argument = not known
+  local a=${1//[^A-Za-z0-9 ,.()\/+:_-]/}; shift
+  local line="##PROGRESS {\"action\":\"$a\""
+  [ -n "${1:-}" ] && line+=",\"pct\":$1"
+  [ -n "${2:-}" ] && line+=",\"done\":$2"
+  [ -n "${3:-}" ] && line+=",\"total\":$3"
+  [ -n "${4:-}" ] && line+=",\"eta\":$4"
+  [ -n "${5:-}" ] && line+=",\"files\":$5"
+  line+="}"
+  if [ "$FREEZE_ACTIVE" = 1 ]; then LOGBUF+="$line"$'\n'; else printf '%s\n' "$line" >> "$LOG"; fi
+  return 0
+}
+phase() { PHASE="$1"; progress_line "$1"; }
+hum_bytes() { awk -v b="${1:-0}" 'BEGIN{split("B KiB MiB GiB TiB",u," ");i=1;while(b>=1024&&i<5){b/=1024;i++}printf (i==1?"%d %s":"%.1f %s"),b,u[i]}'; }
+hum_secs() { local s=${1:-0}; if [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s/3600)) $((s%3600/60)); elif [ "$s" -ge 60 ]; then printf '%dm%02ds' $((s/60)) $((s%60)); else printf '%ds' "$s"; fi; }
+jnum() { printf '%s' "$1" | sed -n "s/.*\"$2\": *\([0-9][0-9.eE+-]*\).*/\1/p" | head -n 1; }
+# one background follower per restic run: restic writes its --json status lines to $1; every ~2 s the newest one becomes a
+# human line plus a ##PROGRESS line (cap: one per 2 s, so the log does not flood)
+PROG_PID=""
+progress_watch_start() { # file
+  progress_watch_stop
+  local f=$1 act=${2:-${PHASE:-backing up files}}
+  (
+    trap 'exit 0' TERM
+    last=""
+    while :; do
+      sleep 2 & wait $!
+      st=$(tail -c 16384 "$f" 2>/dev/null | grep '"message_type":"status"' | tail -n 1)
+      [ -n "$st" ] && [ "$st" != "$last" ] || continue
+      last=$st
+      pf=$(jnum "$st" percent_done); bd=$(jnum "$st" bytes_done); bt=$(jnum "$st" total_bytes)
+      eta=$(jnum "$st" seconds_remaining); fd=$(jnum "$st" files_done)
+      pct=""; [ -n "$pf" ] && pct=$(awk -v p="$pf" 'BEGIN{printf "%.1f", p*100}')
+      bd=${bd%%.*}; bt=${bt%%.*}; eta=${eta%%.*}; fd=${fd%%.*}
+      hl="progress: ${act}"; [ -n "$pct" ] && hl+=" ${pct}%"
+      [ -n "$bd" ] && hl+=" $(hum_bytes "$bd")"; [ -n "$bt" ] && [ "${bt:-0}" -gt 0 ] && hl+=" of $(hum_bytes "$bt")"
+      [ -n "$fd" ] && hl+=", $fd files"; [ -n "$eta" ] && hl+=", ETA $(hum_secs "$eta")"
+      printf '%s %s\n' "$(date -u +%FT%TZ)" "$hl" >> "$LOG"
+      a=${act//[^A-Za-z0-9 ,.()\/+:_-]/}
+      l="##PROGRESS {\"action\":\"$a\""
+      [ -n "$pct" ] && l+=",\"pct\":$pct"; [ -n "$bd" ] && l+=",\"done\":$bd"; [ -n "$bt" ] && l+=",\"total\":$bt"
+      [ -n "$eta" ] && l+=",\"eta\":$eta"; [ -n "$fd" ] && l+=",\"files\":$fd"
+      printf '%s}\n' "$l" >> "$LOG"
+    done
+  ) 9>&- >/dev/null 2>&1 &
+  PROG_PID=$!
+}
+progress_watch_stop() {
+  if [ -n "$PROG_PID" ]; then kill "$PROG_PID" 2>/dev/null; wait "$PROG_PID" 2>/dev/null; PROG_PID=""; fi
+  return 0
+}
 nnum() { case "$1" in ''|*[!0-9]*) echo null ;; *) echo "$1" ;; esac; }   # unknown stays null
 warns_json() {
   local out="[" w first=1
@@ -260,8 +316,18 @@ VOLUMES_JSON='[]'
 REPORTED=0
 report_done() { # status message
   local status="$1" msg="$2" dur=$(( $(date +%s) - T0 ))
-  if [ -e "$CANCEL_FLAG" ]; then status=cancelled; msg="cancelled by the operator (restic stopped, snapshots and mounts cleaned up)"; fi
+  progress_watch_stop
+  local act=finished
+  if [ -e "$CANCEL_FLAG" ]; then
+    local by; by=$(head -c 100 "$CANCEL_FLAG" 2>/dev/null | tr -cd 'A-Za-z0-9._@ -')
+    status=cancelled; act=cancelled; msg="cancelled by ${by:-an operator} at ${PHASE:-start} (restic stopped, snapshots and mounts cleaned up)"
+    # restic unlocks the repository itself on SIGINT; if a lock survived the stop, remove it once (stale locks only)
+    if [ "$MODE" = backup ] && [ -n "${RESTIC_REPOSITORY:-}" ] && type r >/dev/null 2>&1; then
+      timeout 120 "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} unlock >>"$LOG" 2>&1 </dev/null || true
+    fi
+  elif [ "$status" = error ]; then act=failed; fi
   log "result: $status — $msg"
+  progress_line "$act" 100
   live_final_flush   # everything up to and including the result line reaches the live log before the report
   if [ "$MODE" != backup ]; then report_read "$status" "$msg"; REPORTED=1; return 0; fi
   local body
@@ -694,9 +760,11 @@ image_backup() { # one restic snapshot per snapshotted LV (stdin), then the meta
   for lv in "${SNAP_LVS[@]}"; do
     vg=${lv%/*}; n=${lv#*/}; name="$vg-$n.img"; js="$BASE/work/image-$vg-$n.json"
     log "image backup: /dev/$vg/rmmb_$n -> $name"
+    phase "image pass: $name"
+    progress_watch_start "$js" "image pass"
     r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag image ${LIMIT[@]+"${LIMIT[@]}"} \
       --stdin-from-command --stdin-filename "$name" -- dd "if=/dev/$vg/rmmb_$n" bs=4M status=none > "$js" 2>>"$LOG"
-    rc=$?
+    rc=$?; progress_watch_stop
     summary=$(grep '"message_type":"summary"' "$js" | tail -n 1)
     [ $rc -eq 0 ] || { grep '"message_type":"error"' "$js" | head -n 5 >> "$LOG"; IMG_FAIL="image of $lv failed (exit $rc)"; return 1; }
     sid=$(field snapshot_id)
@@ -816,15 +884,15 @@ if [ "$MODE" != list ] && [ "$MODE" != media ] && command -v flock >/dev/null &&
 fi
 
 # ---------------------------------------------------------------- cancel (Stop button)
-# Every 15 s ask the API whether the operator stopped this run. If so: flag file, stop restic (and
-# its children) and TERM the runner, whose trap runs the normal cleanup (thaw, hooks, LVM snapshots).
+# Every 10 s ask the API whether the operator stopped this run. If so: flag file (holds who), SIGINT to restic (and
+# its children), then TERM the runner, whose trap runs the normal cleanup (thaw, hooks, LVM snapshots).
 MAIN_PID=$$
 descendants() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; descendants "$c"; done; }
-stop_restic() {
-  local p comm
+stop_restic() { # [signal]: SIGINT first (restic unlocks the repository and drops the unfinished snapshot), TERM later
+  local sig=${1:-INT} p comm
   for p in $(descendants "$MAIN_PID"); do
     comm=$(cat "/proc/$p/comm" 2>/dev/null) || continue
-    case $comm in restic*) kill -TERM "$p" 2>/dev/null ;; esac
+    case $comm in restic*) kill -"$sig" "$p" 2>/dev/null ;; esac
   done
 }
 start_cancel_poller() {
@@ -832,13 +900,18 @@ start_cancel_poller() {
     trap 'exit 0' TERM
     termed=0
     while :; do
-      if [ "$termed" = 0 ]; then sleep 15 & else sleep 2 & fi
+      if [ "$termed" = 0 ]; then sleep 10 & else sleep 2 & fi
       wait $!
-      if [ "$termed" = 1 ]; then stop_restic; continue; fi
-      if http_get "$API/backup/agent/cancel/" 2>/dev/null | grep -q '"cancel": *true'; then
-        : > "$CANCEL_FLAG"
-        printf '%s %s\n' "$(date -u +%FT%TZ)" "cancel requested: stopping restic" >> "$LOG"
-        stop_restic
+      if [ "$termed" -gt 0 ]; then   # asked politely already: after ~20 s without an exit, TERM
+        termed=$((termed + 1)); [ "$termed" -gt 10 ] && stop_restic TERM
+        continue
+      fi
+      ans=$(http_get "$API/backup/agent/cancel/" 2>/dev/null)
+      if printf '%s' "$ans" | grep -q '"cancel": *true'; then
+        by=$(printf '%s' "$ans" | sed -n 's/.*"by": *"\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._@ -')
+        printf '%s\n' "${by:-an operator}" > "$CANCEL_FLAG"
+        printf '%s %s\n' "$(date -u +%FT%TZ)" "cancel requested by ${by:-an operator}: stopping restic" >> "$LOG"
+        stop_restic INT
         kill -TERM "$MAIN_PID" 2>/dev/null
         termed=1
       fi
@@ -1184,10 +1257,12 @@ log "repository: ${RESTIC_REPOSITORY%%@*}"
 
 r() { "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} "$@"; }
 
+phase "opening the repository"
 if ! r cat config >/dev/null 2>>"$LOG"; then
   # list and restore only ever read: a missing repository is an error, never a reason to create one
   [ "$MODE" = backup ] || fail "no repository found for this host on this location (nothing was created)"
   log "no repository yet — initialising"
+  phase "repo init"
   if ! r init >>"$LOG" 2>&1; then
     # behind restic, rclone only says "exit status 1"; ask rclone directly for the real cause
     # (e.g. 'failed to make FTP connection ... 530'). Lines naming pass/obscure never leave the host.
@@ -1478,6 +1553,7 @@ docker_export() {
 if [ "$INCLUDE_DOCKER" = 1 ]; then
   if [ "$DOCKER_DETECTED" = true ]; then
     log "including Docker configs in this backup"
+    phase "docker config export"
     if docker_export; then
       for p in /docker /etc/docker ${DOCKER_PROJECTS[@]+"${DOCKER_PROJECTS[@]}"}; do
         [ -e "$p" ] || continue
@@ -1495,6 +1571,7 @@ fi
 # off by default. The same enumeration as the scan is run NOW, so a drive plugged in since the job was saved is found
 # (all) and a selected one that was unplugged is skipped (selected). Fixed volumes that were picked stay in the ordinary pass.
 MEDIA_MODE=$(cfg INCLUDE_MEDIA none | tr A-Z a-z)
+[ "$MEDIA_MODE" = none ] || phase "media enumeration"
 MEDIA_INCL=(); MEDIA_FIXED=(); MEDIA_FAILED=""
 case "$MEDIA_MODE" in
   all|selected)
@@ -1521,27 +1598,54 @@ LIMIT=()
 field() { printf '%s' "$summary" | sed -n "s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p"; }
 
 # Consistent backup: snapshot first (none = skip all of this, exactly the old live backup)
-if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then prepare_snapshots; fi
+if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then phase "LVM snapshot / freeze"; prepare_snapshots; fi
 [ "$HOOKS_STAGED" = 1 ] && [ -d "$BASE/hooks" ] && printf '%s\n' "$BASE/hooks" >> "$BASE/work/paths"
 
+# --json is what the live progress and the summary parse; an ancient restic without it falls back to its text summary
+RJSON=--json
+"$RESTIC" backup --help 2>&1 | grep -q -e '--json' || { RJSON=""; log "this restic has no backup --json: live progress is limited to phases"; }
+
 live_backup() {
-  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} \
+  progress_watch_start "$BASE/work/backup.json" "backing up files"
+  r backup $RJSON --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} \
     ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} \
     --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
     > "$BASE/work/backup.json" 2>>"$LOG"
+  local rc=$?; progress_watch_stop; return $rc
 }
 snapshot_backup() { # restic inside the namespace that shows the snapshots at the original mount points
-  local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
+  local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup $RJSON --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
     ${JOBTAG[@]+"${JOBTAG[@]}"} ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
   build_ns_plan
   mkdir -p "$BASE/work/tmp"
+  progress_watch_start "$BASE/work/backup.json" "backing up files"
   TMPDIR="$BASE/work/tmp" unshare --mount --propagation private bash -c "$NS_INNER" rmmb-ns "$TMPD/plan" "$TMPD/nr" "${cmd[@]}" \
     > "$BASE/work/backup.json" 2>>"$LOG"
+  local rc=$?; progress_watch_stop; return $rc
+}
+
+# text summary of a restic without --json: sets the same S_* values the JSON summary does
+size_bytes() { awk -v n="$1" -v u="$2" 'BEGIN{m["B"]=1;m["KiB"]=1024;m["MiB"]=1048576;m["GiB"]=1073741824;m["TiB"]=1099511627776;printf "%.0f", n*(u in m?m[u]:1)}'; }
+text_summary() { # file
+  local f=$1 l n u
+  S_SNAP=$(sed -n 's/.*snapshot \([0-9a-f]\{8,64\}\) saved.*/\1/p' "$f" | tail -n 1)
+  l=$(grep 'Added to the repository:' "$f" | tail -n 1)
+  n=$(printf '%s' "$l" | sed -n 's/.*(\([0-9.]*\) \([KMGT]*i*B\) stored).*/\1 \2/p'); [ -n "$n" ] || n=$(printf '%s' "$l" | sed -n 's/.*repository: \([0-9.]*\) \([KMGT]*i*B\).*/\1 \2/p')
+  [ -n "$n" ] && S_ADDED=$(size_bytes ${n% *} ${n#* })
+  l=$(grep 'processed [0-9]* files' "$f" | tail -n 1)
+  n=$(printf '%s' "$l" | sed -n 's/.*processed [0-9]* files, \([0-9.]*\) \([KMGT]*i*B\).*/\1 \2/p')
+  [ -n "$n" ] && S_TOTAL=$(size_bytes ${n% *} ${n#* })
+  S_TOTAL_FILES=$(printf '%s' "$l" | sed -n 's/.*processed \([0-9]*\) files.*/\1/p')
+  l=$(grep '^Files:' "$f" | tail -n 1)
+  S_FILES_NEW=$(printf '%s' "$l" | sed -n 's/.*Files: *\([0-9]*\) new.*/\1/p')
+  S_CHANGED=$(printf '%s' "$l" | sed -n 's/.* \([0-9]*\) changed.*/\1/p')
+  S_UNMOD=$(printf '%s' "$l" | sed -n 's/.* \([0-9]*\) unmodified.*/\1/p')
 }
 
 rc=0; STATUS=ok; MSG=""
 if [ "$IMAGE_MODE" != image ]; then
   log "backup starting"
+  phase "file pass"
   if [ "$USE_SNAP" = 1 ]; then
     log "backing up the snapshots (original paths, read-only)"
     snapshot_backup; rc=$?
@@ -1561,6 +1665,7 @@ if [ "$IMAGE_MODE" != image ]; then
   S_TOTAL=$(field total_bytes_processed)
   S_FILES_NEW=$(field files_new); S_SNAP=$(field snapshot_id)
   S_CHANGED=$(field files_changed); S_UNMOD=$(field files_unmodified); S_TOTAL_FILES=$(field total_files_processed)
+  if [ -z "$RJSON" ]; then text_summary "$BASE/work/backup.json"; tail -n 40 "$BASE/work/backup.json" >> "$LOG"; fi
   grep '"message_type":"error"' "$BASE/work/backup.json" | head -n 20 >> "$LOG"
   # restic error items -> skipped paths (what could not be read)
   while IFS=$'\t' read -r ip ir; do
@@ -1610,9 +1715,11 @@ elif [ ${#MEDIA_INCL[@]} -gt 0 ]; then
   MROOTS=(); for line in "${MEDIA_INCL[@]}"; do IFS=$MEDIA_SEP read -r k p d f z fr l <<< "$line"; MROOTS+=("$p"); done
   media_excludes "${MROOTS[@]}" > "$BASE/work/media-excludes"
   log "media backup starting (live, no snapshot): ${MROOTS[*]}"
+  phase "media pass"
+  progress_watch_start "$BASE/work/media.json" "media pass"
   r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag media \
     ${LIMIT[@]+"${LIMIT[@]}"} --exclude-file "$BASE/work/media-excludes" "${MROOTS[@]}" > "$BASE/work/media.json" 2>>"$LOG"
-  mrc=$?
+  mrc=$?; progress_watch_stop
   summary=$(grep '"message_type":"summary"' "$BASE/work/media.json" | tail -n 1)
   grep '"message_type":"error"' "$BASE/work/media.json" | head -n 20 >> "$LOG"
   M_SNAP=$(field snapshot_id); M_ADDED=$(field data_added_packed); [ -n "$M_ADDED" ] || M_ADDED=$(field data_added); M_TOTAL=$(field total_bytes_processed)
@@ -1654,6 +1761,7 @@ fi
 # ---------------------------------------------------------------- retention + validation
 FORGET=(forget --host "$J_HOST" --tag rmm-backup --keep-daily "$J_KEEP_DAILY" --keep-weekly "$J_KEEP_WEEKLY" --keep-monthly "$J_KEEP_MONTHLY")
 [ "$J_PRUNE" = 1 ] && FORGET+=(--prune)
+phase "$([ "$J_PRUNE" = 1 ] && echo 'forget / prune' || echo 'forget (retention)')"
 log "retention: ${FORGET[*]}"
 if ! r "${FORGET[@]}" >>"$LOG" 2>&1; then STATUS=warn; MSG="$MSG; retention failed"; warn_add "retention (forget) failed"; fi
 # extract snapshots (files copied out of an image for a restore, host rmm-extract) are never touched by the forget above
@@ -1662,6 +1770,7 @@ r forget --host rmm-extract --tag rmm-extract --keep-within 2d >>"$LOG" 2>&1 || 
 
 CHECK=(check)
 [ -n "$J_CHECK_SUBSET" ] && CHECK+=("--read-data-subset=$J_CHECK_SUBSET")
+phase "check"
 log "validation: ${CHECK[*]}"
 if ! r "${CHECK[@]}" >>"$LOG" 2>&1; then
   STATUS=error; MSG="$MSG; REPOSITORY CHECK FAILED — do not trust this repo until investigated"
@@ -1669,6 +1778,7 @@ else
   MSG="$MSG; check ok${J_CHECK_SUBSET:+ (read $J_CHECK_SUBSET of data)}"
 fi
 
+phase "report"
 S_SNAPS=$(r snapshots --host "$J_HOST" --json 2>>"$LOG" | grep -o '"short_id"' | wc -l)
 report_done "$STATUS" "$MSG"
 [ "$STATUS" = error ] && exit 1

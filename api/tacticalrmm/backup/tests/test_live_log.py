@@ -125,7 +125,8 @@ class LiveLogEndpointTests(TacticalTestCase):
         self.authenticate()
         self.setup_coresettings()
         exp = timezone.now() + timedelta(hours=2)
-        self.run_a = baker.make("backup.BackupRun", token=TOKEN_A, token_expires=exp, status="running", log="", log_bytes=0)
+        cl = baker.make("clients.Client")   # the log view only shows runs of a client the user may see
+        self.run_a = baker.make("backup.BackupRun", client=cl, token=TOKEN_A, token_expires=exp, status="running", log="", log_bytes=0)
         self.run_b = baker.make("backup.BackupRun", token=TOKEN_B, token_expires=exp, status="running", log="", log_bytes=0)
 
     def post(self, token, offset, chunk, header=True):

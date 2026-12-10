@@ -157,6 +157,8 @@ def health(run, now=None) -> str:
         return "running"
     if run.status == "error":
         return "failing"
+    if run.status == "cancelled":
+        return "warn"   # an operator stopped it: the host has no fresh backup, so never "ok"
     ref = run.finished_at or run.started_at or run.created_time
     if ((now or timezone.now()) - ref) > timedelta(hours=STALE_HOURS):
         return "stale"

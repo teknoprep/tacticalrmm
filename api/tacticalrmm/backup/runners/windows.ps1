@@ -122,6 +122,52 @@ function Log([string]$msg) {
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
+# ---- progress telemetry: `##PROGRESS {json}` lines in the log (the server parses them out of the live log and does not
+# store them). Keys: action, pct (0-100), done / total (bytes), eta (s), files. Unknown ones are left out.
+$script:Phase = ''
+$script:LastProgAt = $null
+function Send-Progress([string]$action, $pct, $done, $total, $eta, $files) {
+    try {
+        $o = [ordered]@{ action = ($action -replace '[^A-Za-z0-9 ,.()/+:_-]', '') }
+        if ($null -ne $pct) { $o.pct = $pct }
+        if ($null -ne $done) { $o.done = $done }
+        if ($null -ne $total) { $o.total = $total }
+        if ($null -ne $eta) { $o.eta = $eta }
+        if ($null -ne $files) { $o.files = $files }
+        Add-Content -Path $LogFile -Value ('##PROGRESS ' + ($o | ConvertTo-Json -Compress)) -Encoding UTF8
+    } catch { }
+}
+function Set-Phase([string]$name) { $script:Phase = $name; Send-Progress $name $null $null $null $null $null }
+function Format-Size([double]$b) {
+    $u = @('B', 'KiB', 'MiB', 'GiB', 'TiB'); $i = 0
+    while ($b -ge 1024 -and $i -lt 4) { $b = $b / 1024; $i++ }
+    if ($i -eq 0) { return ('{0:N0} {1}' -f $b, $u[$i]) }
+    return ('{0:N1} {1}' -f $b, $u[$i])
+}
+# One restic --json status line -> one compact human line + one ##PROGRESS line, at most once every 2 s.
+function Write-ResticStatus([string]$ln) {
+    $now = Get-Date
+    if ($script:LastProgAt -and (($now - $script:LastProgAt).TotalSeconds -lt 2)) { return }
+    $script:LastProgAt = $now
+    try {
+        $st = $ln | ConvertFrom-Json
+        $act = $script:Phase; if (-not $act) { $act = 'backing up files' }
+        $pct = $null; if ($null -ne $st.percent_done) { $pct = [Math]::Round([double]$st.percent_done * 100, 1) }
+        $done = $null; if ($null -ne $st.bytes_done) { $done = [int64]$st.bytes_done }
+        $total = $null; if ($null -ne $st.total_bytes -and [int64]$st.total_bytes -gt 0) { $total = [int64]$st.total_bytes }
+        $eta = $null; if ($null -ne $st.seconds_remaining) { $eta = [int]$st.seconds_remaining }
+        $files = $null; if ($null -ne $st.files_done) { $files = [int64]$st.files_done }
+        $h = 'progress: ' + $act
+        if ($null -ne $pct) { $h += " $pct%" }
+        if ($null -ne $done) { $h += ' ' + (Format-Size $done) }
+        if ($null -ne $total) { $h += ' of ' + (Format-Size $total) }
+        if ($null -ne $files) { $h += ", $files files" }
+        if ($null -ne $eta) { $h += ', ETA ' + [TimeSpan]::FromSeconds($eta).ToString('hh\:mm\:ss') }
+        Add-Content -Path $LogFile -Value ('{0} {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $h) -Encoding UTF8
+        Send-Progress $act $pct $done $total $eta $files
+    } catch { }
+}
+
 # JSON for one string value (PS 5.1 ConvertTo-Json on a bare string gives a quoted JSON string)
 function Json-Str([string]$v) { return (ConvertTo-Json -InputObject ([string]$v) -Compress) }
 
@@ -220,8 +266,18 @@ function Stop-LiveFlusher {   # stop the job, then send the rest inline; call be
 }
 
 function Report-Done([string]$status, [string]$message) {
-    if (Test-Path $CancelFlag) { $status = 'cancelled'; $message = 'cancelled by the operator (restic stopped, staging cleaned up)' }
+    $act = 'finished'
+    if (Test-Path $CancelFlag) {
+        $by = ''
+        try { $by = ([string](Get-Content -Path $CancelFlag -TotalCount 1 -ErrorAction SilentlyContinue) -replace '[^A-Za-z0-9._@ -]', '').Trim() } catch { }
+        if (-not $by) { $by = 'an operator' }
+        $at = $script:Phase; if (-not $at) { $at = 'start' }
+        $status = 'cancelled'; $act = 'cancelled'
+        $message = "cancelled by $by at $at (restic stopped, staging cleaned up)"
+        Invoke-CancelUnlock
+    } elseif ($status -eq 'error') { $act = 'failed' }
     Log "result: $status - $message"
+    Send-Progress $act 100 $null $null $null $null
     Stop-LiveFlusher
     if ($Mode -cne 'backup') { Report-Read $status $message; $script:Reported = $true; return }
     $tail = (Get-Content -Path $LogFile -Tail 300 -ErrorAction SilentlyContinue) -join "`n"
@@ -292,22 +348,43 @@ function Test-Cancelled {
     if ((Test-Path $CancelFlag) -and (-not $script:Reported)) { Fail 'cancelled by the operator' }
 }
 
-# Every 15 s ask the API whether the operator stopped this run; if so write the flag file and keep
-# stopping restic until the runner has unwound. Runs as a background job, stopped in 'finally'.
+# restic was stopped: it normally unlocks the repository itself; if a lock survived the stop remove it once (stale locks only).
+$script:UnlockDone = $false
+function Invoke-CancelUnlock {
+    if ($script:UnlockDone -or $Mode -cne 'backup' -or -not $Restic -or -not (Test-Path $Restic) -or -not $env:RESTIC_REPOSITORY) { return }
+    $script:UnlockDone = $true
+    try {
+        $ua = @($ResticOpts + @('unlock')) | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+        $up = Start-Process -FilePath $Restic -ArgumentList $ua -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $Work 'unlock.out') -RedirectStandardError (Join-Path $Work 'unlock.err')
+        if (-not $up.WaitForExit(120000)) { try { $up.Kill() } catch { } }
+        Add-Content -Path $LogFile -Value ('{0} restic unlock after the stop: exit {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $up.ExitCode) -Encoding UTF8
+    } catch { }
+    Remove-Item (Join-Path $Work 'unlock.out'), (Join-Path $Work 'unlock.err') -Force -ErrorAction SilentlyContinue
+}
+
+# Every 10 s ask the API whether the operator stopped this run; if so write the flag file (it holds who) and stop restic:
+# first a polite close request, after ~16 s without an exit Stop-Process, repeated until the runner has unwound.
+# Runs as a background job, stopped in 'finally'.
 function Start-CancelPoller {
     $sb = {
         param([string]$api, [string]$tok, [string]$flag)
         $h = @{ 'X-Backup-Token' = $tok }
         $stop = $false
+        $ticks = 0
         while ($true) {
-            if ($stop) { Start-Sleep -Seconds 2 } else { Start-Sleep -Seconds 15 }
+            if ($stop) { Start-Sleep -Seconds 2 } else { Start-Sleep -Seconds 10 }
             if (-not $stop) {
                 try {
                     $r = Invoke-RestMethod -Uri "$api/backup/agent/cancel/" -Headers $h -UseBasicParsing
-                    if ($r.cancel -eq $true) { Set-Content -Path $flag -Value 'cancel'; $stop = $true }
+                    if ($r.cancel -eq $true) { Set-Content -Path $flag -Value ([string]$r.by); $stop = $true }
                 } catch { }
             }
-            if ($stop) { Get-Process -Name 'restic-*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+            if ($stop) {
+                $ticks++
+                $procs = @(Get-Process -Name 'restic-*' -ErrorAction SilentlyContinue)
+                if ($ticks -eq 1) { foreach ($p in $procs) { try { & taskkill.exe /PID $p.Id 2>&1 | Out-Null } catch { } } }
+                elseif ($ticks -ge 8) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue }
+            }
         }
     }
     try {
@@ -322,7 +399,10 @@ function Invoke-Tool([string]$exe, [string[]]$arguments) {
     # PS 5.1 turns redirected native stderr into errors; under 'Stop' that would abort the run
     $ErrorActionPreference = 'Continue'
     $errFile = Join-Path $Work 'stderr.txt'
-    $out = & $exe @arguments 2> $errFile
+    # restic --json status lines are turned into live progress as they arrive and are not kept in the result
+    $out = & $exe @arguments 2> $errFile | ForEach-Object {
+        if (([string]$_).StartsWith('{"message_type":"status"')) { Write-ResticStatus ([string]$_) } else { $_ }
+    }
     $script:LastExit = $LASTEXITCODE
     if (Test-Path $errFile) {
         Get-Content $errFile | Select-Object -Last 200 | ForEach-Object { Add-Content -Path $LogFile -Value $_ -Encoding UTF8 }
@@ -776,6 +856,7 @@ function Send-Folder([string]$dir, [string]$kind) {
     if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
     $a += $dir
     Log "uploading $dir through restic (tag $kind)"
+    Set-Phase "uploading $kind"
     $o = Invoke-Restic $a
     $rc = $script:LastExit
     $o | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 10 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
@@ -798,6 +879,7 @@ function Send-Folder([string]$dir, [string]$kind) {
 
 # wbadmin step: kind is 'systemstate' or 'image'. Never installs anything; records failures in StepErrors.
 function Invoke-Wbadmin([string]$kind, [string[]]$srcDrives) {
+    Set-Phase "$kind pass (wbadmin)"
     $hook = 'wbadmin:' + $kind
     Set-HookResult $hook 'failed'
     $wb = Get-Command 'wbadmin.exe' -ErrorAction SilentlyContinue
@@ -899,6 +981,7 @@ function Copy-SsTree([string]$src, [string]$dst) {
 }
 
 function New-SsShadow {
+    Set-Phase 'VSS shadow copy (system state)'
     $vol = ([string]$env:SystemDrive) + '\'
     $res = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $vol; Context = 'ClientAccessible' }
     if ([int]$res.ReturnValue -ne 0) { throw "Win32_ShadowCopy.Create returned $($res.ReturnValue)" }
@@ -951,6 +1034,7 @@ function Export-SystemState([string]$stage, [string]$root) {
     $isDc = Test-DcHost $root
     $svcHas = { param($n) [bool](Get-Service -Name $n -ErrorAction SilentlyContinue) }
 
+    Set-Phase 'registry export'
     # 1. registry hives from the shadow copy (the one component whose absence makes the state useless)
     $regErr = @(); $regBytes = [int64]0; $regFiles = 0
     foreach ($n in @('SYSTEM', 'SOFTWARE', 'SAM', 'SECURITY', 'DEFAULT')) {
@@ -971,6 +1055,7 @@ function Export-SystemState([string]$stage, [string]$root) {
         reason = $(if ($uFiles -eq 0) { 'no user profile hive found' } elseif ($uErr -gt 0) { "$uErr profile hive(s) could not be copied" } else { '' }); source = 'shadow copy' }
     Log "system state: registry $regFiles hive(s) $regBytes bytes, $uFiles user hive(s)"
 
+    if ($isDc) { Set-Phase 'AD DS export' }
     # 2. Active Directory (only on a domain controller). ntdsutil is NOT run.
     $ntds = @{ name = 'ntds'; group = 'ntds'; expected = $isDc; present = $false; files = 0; bytes = [int64]0; reason = ''; source = 'shadow copy' }
     if (-not $isDc) { $ntds.reason = 'not a domain controller (NTDS service and ntds.dit not both present)' }
@@ -1080,6 +1165,7 @@ function Export-SystemState([string]$stage, [string]$root) {
 
 # The state step: shadow copy -> staging -> manifest -> Send-Folder (tag systemstate). Failures go to StepErrors.
 function Invoke-SystemState([string[]]$srcDrives) {
+    Set-Phase 'system-state pass'
     $hook = 'wbadmin:systemstate'   # hook key kept for the API / report (it now names the system-state step)
     Set-HookResult $hook 'failed'
     $script:StateFatal = $false
@@ -1289,11 +1375,13 @@ try {
 
     function Invoke-Restic([string[]]$a) { return Invoke-Tool $Restic ($ResticOpts + $a) }
 
+    Set-Phase 'opening the repository'
     Invoke-Restic @('cat', 'config') | Out-Null
     if ($script:LastExit -ne 0) {
         # list and restore only read: a missing repository is an error, never a reason to create one
         if ($Mode -cne 'backup') { Fail 'no repository found for this host on this location (nothing was created)' }
         Log 'no repository yet - initialising'
+        Set-Phase 'repo init'
         Invoke-Restic @('init') | Out-Null
         if ($script:LastExit -ne 0) {
             # behind restic, rclone only says "exit status 1"; ask rclone directly for the real cause
@@ -1631,6 +1719,7 @@ try {
     $mediaFailed = ''
     if ($MediaMode -cin @('all', 'selected')) {
         Log "removable and network media: $MediaMode"
+        Set-Phase 'media enumeration'
         $entries = @()
         if ($MediaMode -ceq 'selected') {
             try { $entries = @((Get-Setting 'media_paths' '[]') | ConvertFrom-Json) } catch { $mediaFailed = 'cannot read the media selection (RMM_BACKUP_MEDIA_PATHS is not valid JSON)'; Log "media: $mediaFailed" }
@@ -1704,6 +1793,7 @@ try {
 
         # consistency: the file snapshot is always a VSS shadow copy (crash consistent at least)
         Log "consistency mode: $ConsMode"
+        Set-Phase 'VSS writer check'
         if ($ConsMode -cne 'none') {
             $script:Consistency = 'crash'
             if (Test-VssWriters) {
@@ -1714,6 +1804,7 @@ try {
             }
         }
         if ($ConsMode -ceq 'app') {
+            Set-Phase 'SQL hooks'
             foreach ($h in $SqlHooks) { Invoke-SqlHook $h $srcDrives }
             if ($script:SqlStageDir -and (@(Get-ChildItem -LiteralPath $script:SqlStageDir -Filter '*.bak' -File -ErrorAction SilentlyContinue).Count -gt 0)) {
                 $paths += (Split-Path -Parent $script:SqlStageDir)
@@ -1733,6 +1824,7 @@ try {
         $bargs += @('--files-from', $pathsFile, '--exclude-file', $exclFile)
         if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
         Log 'backup starting (VSS)'
+        Set-Phase 'file pass (VSS shadow copy)'
         $out = Invoke-Restic $bargs
         $rc = $script:LastExit
         $summary = $out | Where-Object { $_ -match '"message_type":"summary"' } | Select-Object -Last 1
@@ -1841,6 +1933,7 @@ try {
             if ([int]$J.limit_upload_kib -gt 0) { $margs += @('--limit-upload', [string]$J.limit_upload_kib) }
             $margs += @('--files-from', $mPaths, '--exclude-file', $mExcl)
             Log ('media backup starting (live, no VSS): ' + ($mRoots -join ' | '))
+            Set-Phase 'media pass'
             $mout = Invoke-Restic $margs
             $mrc = [int]$script:LastExit
             $mout | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 20 | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
@@ -1890,6 +1983,7 @@ try {
     $forget = @('forget', '--host', $J.host, '--tag', 'rmm-backup', '--keep-daily', [string]$J.keep_daily, '--keep-weekly', [string]$J.keep_weekly,
         '--keep-monthly', [string]$J.keep_monthly)
     if ($J.prune) { $forget += '--prune' }
+    Set-Phase $(if ($J.prune) { 'forget / prune' } else { 'forget (retention)' })
     Log ('retention: ' + ($forget -join ' '))
     Invoke-Restic $forget | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     if ($script:LastExit -ne 0) { $status = 'warn'; $msg += '; retention failed'; Add-Warn 'retention (forget) failed' }
@@ -1899,6 +1993,7 @@ try {
 
     $check = @('check')
     if ($J.check_subset) { $check += "--read-data-subset=$($J.check_subset)" }
+    Set-Phase 'check'
     Log ('validation: ' + ($check -join ' '))
     Invoke-Restic $check | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
     if ($script:LastExit -ne 0) {
@@ -1908,6 +2003,7 @@ try {
         if ($J.check_subset) { $msg += " (read $($J.check_subset) of data)" }
     }
 
+    Set-Phase 'report'
     $snaps = Invoke-Restic @('snapshots', '--host', $J.host, '--json')
     try { $script:Stats.snapshots = @(($snaps -join '') | ConvertFrom-Json).Count } catch { }
 

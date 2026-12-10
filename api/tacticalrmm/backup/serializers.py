@@ -391,6 +391,8 @@ class BackupRunSerializer(serializers.ModelSerializer):
     snapshot_short = serializers.SerializerMethodField()
     summary = serializers.SerializerMethodField()
     timeout_minutes = serializers.SerializerMethodField()
+    log_age_seconds = serializers.SerializerMethodField()
+    stalled = serializers.SerializerMethodField()
 
     class Meta:
         model = BackupRun
@@ -403,7 +405,23 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "started_at", "finished_at", "created_time", "age_hours",
             "snapshot_short", "job_id", "files_changed", "files_unmodified", "files_deleted",
             "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped", "summary", "timeout_minutes",
+            "cancel_requested", "cancel_reason", "last_phase", "current_action", "progress_pct", "progress_bytes_done",
+            "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_activity",
+            "log_age_seconds", "stalled",
         ]
+
+    def _tel(self, obj):
+        from . import livelog
+
+        return livelog.telemetry({f: getattr(obj, f, None) for f in (
+            "status", "started_at", "last_activity", "current_action", "progress_pct", "progress_bytes_done",
+            "progress_bytes_total", "progress_eta_seconds", "progress_files_done")})
+
+    def get_log_age_seconds(self, obj):
+        return self._tel(obj)["log_age_seconds"]
+
+    def get_stalled(self, obj):
+        return self._tel(obj)["stalled"]
 
     def get_client_name(self, obj):
         return obj.client.name if obj.client else None
