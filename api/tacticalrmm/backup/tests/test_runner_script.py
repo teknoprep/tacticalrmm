@@ -40,7 +40,39 @@ class RunnerScriptAstTests(SimpleTestCase):
         scripts = sorted(RUN.glob("*.ps1"))
         self.assertTrue(scripts)
         for s in scripts:
-            self.assertEqual(_pwsh(s), [], s.name)
+            out = _pwsh(s)
+            warns = [x for x in out if x.startswith("WARN ")]
+            self.assertEqual([x for x in out if x not in warns], [], s.name)
+            self.assertEqual(warns, [], s.name)   # a returning function must not leave a bare emitter statement behind
+
+    def test_guard_flags_a_function_that_logs_and_returns(self):
+        """The guard itself: the 2026 bug shape must be reported, the Note / Out-Null shapes must not."""
+        import tempfile
+        bad = (
+            "function Log([string]$m) { Write-Output $m }\n"
+            "function Note([string]$m) { Write-Host $m }\n"
+            "function Bad { Log 'x'; return $false }\n"
+            "function Good { Note 'x'; return [bool]$false }\n"
+            "function Good2 { Log 'x' | Out-Null; return $false }\n"
+            "if (Bad) { 'inconsistent' }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "t.ps1").write_text(bad)
+            eng = shutil.which("pwsh")
+            if eng:
+                cmd = [eng, "-NoProfile", "-File", str(CHECK), str(Path(d) / "t.ps1")]
+            else:
+                eng = shutil.which("podman") or shutil.which("docker")
+                if not eng:
+                    raise SkipTest("neither pwsh nor podman/docker available")
+                cmd = [eng, "run", "--rm", "-v", f"{CHECK.parent}:/b:ro,Z", "-v", f"{d}:/t:ro,Z", IMAGE, "pwsh", "-NoProfile", "-File", "/b/runner_ast_check.ps1", "/t/t.ps1"]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if r.returncode != 0 and not r.stdout.strip():
+                raise SkipTest(f"powershell not runnable: {r.stderr[-200:]}")
+        lines = r.stdout.splitlines()
+        self.assertTrue(any(x.startswith("LOGRETURN function Bad") for x in lines), r.stdout)
+        self.assertTrue(any(x.startswith("LOGCONSUMED Bad") for x in lines), r.stdout)
+        self.assertFalse(any("Good" in x for x in lines), r.stdout)
 
     def test_windows_runner_has_no_function_r_and_no_template_braces(self):
         ps = (RUN / "windows.ps1").read_text()
@@ -87,3 +119,41 @@ class RunnerLogResetTests(SimpleTestCase):
         sh = (RUN / "linux.sh").read_text()
         self.assertIn("live_giveup", sh)
         self.assertIn('stat -c %s "$LOG"', sh)
+
+
+class ReturnValuePollutionTests(SimpleTestCase):
+    """Headless reproduction of the run-9 defect: Write-Output inside a function that `return $false`s makes
+    `if (f)` true (an object[] is truthy); the fixed shape (Note + [bool]) is false."""
+
+    SCRIPT = (
+        "function Log([string]$m) { Write-Output $m }\n"
+        "function Note([string]$m) { Write-Host $m }\n"
+        "function Broken { $failed = $false; Log 'writer a: Stable'; Log 'check vss_writers: pass'; return $failed }\n"
+        "function Fixed { $failed = $false; Note 'writer a: Stable'; Note 'check vss_writers: pass'; return [bool]$failed }\n"
+        "$b = if (Broken) { 'True' } else { 'False' }; 'BROKEN_IF=' + $b;\n"
+        "'BROKEN_TYPE=' + (Broken).GetType().Name;\n"
+        "$f = if (Fixed) { 'True' } else { 'False' }; 'FIXED_IF=' + $f;\n"
+        "'FIXED_TYPE=' + (Fixed).GetType().Name\n"
+    )
+
+    def test_if_on_a_logging_function_is_true_and_fixed_shape_is_false(self):
+        eng = shutil.which("pwsh")
+        if eng:
+            cmd = [eng, "-NoProfile", "-Command", self.SCRIPT]
+        else:
+            eng = shutil.which("podman") or shutil.which("docker")
+            if not eng:
+                raise SkipTest("neither pwsh nor podman/docker available")
+            cmd = [eng, "run", "--rm", IMAGE, "pwsh", "-NoProfile", "-Command", self.SCRIPT]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0 and not r.stdout.strip():
+            raise SkipTest(f"powershell not runnable: {r.stderr[-200:]}")
+        out = [x for x in r.stdout.splitlines() if "=" in x and x.split("=")[0].startswith(("BROKEN", "FIXED"))]
+        self.assertEqual(out, ["BROKEN_IF=True", "BROKEN_TYPE=Object[]", "FIXED_IF=False", "FIXED_TYPE=Boolean"], r.stdout + r.stderr)
+
+    def test_runner_defines_note_and_test_vss_writers_returns_bool(self):
+        ps = (RUN / "windows.ps1").read_text()
+        self.assertIn("function Note([string]$msg)", ps)
+        body = ps.split("function Test-VssWriters")[1].split("\nfunction ")[0]
+        self.assertNotRegex(body, r"\bLog[ (]")
+        self.assertIn("return [bool]$failed", body)

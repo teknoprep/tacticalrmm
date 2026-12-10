@@ -121,6 +121,15 @@ function Log([string]$msg) {
     Write-Output $line
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
+# Side-effect-only log line for use INSIDE any function whose return value is consumed: Log writes to the output
+# stream, so a bare Log in such a function pollutes its result (an array of log strings is always truthy).
+# Note writes the same line to the log file and to the host (Write-Host, still in the script's console output / live log)
+# but never to the output stream, so the function's return value stays exactly what it returns.
+function Note([string]$msg) {
+    $line = '{0} {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $msg
+    Write-Host $line
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8
+}
 
 # ---- progress telemetry: `##PROGRESS {json}` lines in the log (the server parses them out of the live log and does not
 # store them). Keys: action, pct (0-100), done / total (bytes), eta (s), files. Unknown ones are left out.
@@ -541,7 +550,7 @@ function ConvertTo-MediaVolumes($disks, $smb) {
     return $out
 }
 function Get-MediaVolumes {
-    $disks = @(); try { $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop) } catch { Log ('media: Win32_LogicalDisk failed: ' + $_.Exception.Message) }
+    $disks = @(); try { $disks = @(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop) } catch { Note ('media: Win32_LogicalDisk failed: ' + $_.Exception.Message) }
     $smb = @(); try { $smb = @(Get-SmbMapping -ErrorAction Stop) } catch { }
     return @(ConvertTo-MediaVolumes $disks $smb)
 }
@@ -767,7 +776,7 @@ function Get-VssWriterList([string[]]$lines) {
     return @($r | Where-Object { $_.state })
 }
 function Test-VssWriters {
-    if ($script:VssChecked) { return $script:VssFailed }   # once per run: the system-state pass reuses the file pass's answer
+    if ($script:VssChecked) { return [bool]$script:VssFailed }   # once per run: the system-state pass reuses the file pass's answer
     $script:VssChecked = $true
     $failed = $false
     try {
@@ -777,28 +786,28 @@ function Test-VssWriters {
             $list = @(Get-VssWriterList $lines)
             $bad = @($list | Where-Object { $_.state -cmatch '^Failed' })
             $trans = @($list | Where-Object { $_.state -cmatch '^Waiting' })
-            if ($list.Count -eq 0) { Log ('vssadmin list writers: no writer state could be read: ' + (($lines | Select-Object -First 3) -join ' | ')); break }
+            if ($list.Count -eq 0) { Note ('vssadmin list writers: no writer state could be read: ' + (($lines | Select-Object -First 3) -join ' | ')); break }
             if ($bad.Count -gt 0 -or $trans.Count -eq 0 -or $try -eq 3) { break }
-            Log ("VSS writers: $($trans.Count) in a transient state (" + (($trans | ForEach-Object { $_.name + ': ' + $_.state }) -join '; ') + "); re-query $($try + 1) of 3 in 5 s")
+            Note ("VSS writers: $($trans.Count) in a transient state (" + (($trans | ForEach-Object { $_.name + ': ' + $_.state }) -join '; ') + "); re-query $($try + 1) of 3 in 5 s")
             Start-Sleep -Seconds 5
         }
         $script:VssWriters = @($list | ForEach-Object { @{ name = $_.name; state = $_.state; hr = $_.hr } })
         $sql = ''
         foreach ($w in $list) {
             if ($w.name -ceq 'SqlServerWriter') { $sql = $w.state }
-            if ($w.state -cmatch '^Failed') { Log "VSS writer FAILED: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
-            else { Log "VSS writer: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
+            if ($w.state -cmatch '^Failed') { Note "VSS writer FAILED: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
+            else { Note "VSS writer: $($w.name) - $($w.state) (hr/last error: $($w.hr))" }
         }
         $failed = ($bad.Count -gt 0)
         if ($list.Count -gt 0) {
             $ev = (($list | ForEach-Object { $_.name + '=' + $_.state + ' (' + $_.hr + ')' }) -join '; ')
-            if ($failed) { Log "check vss_writers: warn - evidence: $ev" } else { Log "check vss_writers: pass - evidence: $ev" }
+            if ($failed) { Note "check vss_writers: warn - evidence: $ev" } else { Note "check vss_writers: pass - evidence: $ev" }
         }
-        if ($list.Count -gt 0 -and $SqlHooks.Count -gt 0 -and -not $sql) { Log 'VSS: SqlServerWriter is not listed although SQL Server hooks are configured' }
-        elseif ($sql -and $sql -cnotmatch '^Stable') { Log "VSS: SqlServerWriter is not Stable ($sql)" }
-    } catch { Log "vssadmin list writers failed: $($_.Exception.Message)" }
-    $script:VssFailed = $failed
-    return $failed
+        if ($list.Count -gt 0 -and $SqlHooks.Count -gt 0 -and -not $sql) { Note 'VSS: SqlServerWriter is not listed although SQL Server hooks are configured' }
+        elseif ($sql -and $sql -cnotmatch '^Stable') { Note "VSS: SqlServerWriter is not Stable ($sql)" }
+    } catch { Note "vssadmin list writers failed: $($_.Exception.Message)" }
+    $script:VssFailed = [bool]$failed
+    return [bool]$failed
 }
 
 function Find-SqlCmd {
@@ -906,7 +915,7 @@ function Send-Folder([string]$dir, [string]$kind) {
     $a = @('backup', '--json', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)") + @(Get-JobTag) + @('--tag', $kind)
     if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
     $a += $dir
-    Log "uploading $dir through restic (tag $kind)"
+    Note "uploading $dir through restic (tag $kind)"
     Set-Phase "uploading $kind"
     $o = Invoke-Restic $a
     $rc = $script:LastExit
@@ -925,7 +934,7 @@ function Send-Folder([string]$dir, [string]$kind) {
             $script:Stats.systemstate_added = [int64]$add
         }
     }
-    return ($rc -eq 0 -or $rc -eq 3)
+    return [bool]($rc -eq 0 -or $rc -eq 3)
 }
 
 # wbadmin step: kind is 'systemstate' or 'image'. Never installs anything; records failures in StepErrors.
@@ -1044,8 +1053,8 @@ function New-SsShadow {
     $o = Invoke-Merged 'cmd.exe' @('/c', 'mklink', '/d', ('"' + $link + '"'), ('"' + [string]$sc.DeviceObject + '\"'))
     if (-not (Test-Path -LiteralPath (Join-Path $link 'Windows\System32\config'))) { throw "cannot open the shadow copy: $((@($o) | Select-Object -Last 2) -join ' | ')" }
     $script:SsLink = $link
-    Log "system state: shadow copy $($script:SsShadowId) of $vol opened at $link"
-    return $link
+    Note "system state: shadow copy $($script:SsShadowId) of $vol opened at $link"
+    return [string]$link
 }
 
 function Remove-SsShadow {
@@ -1090,7 +1099,7 @@ function Export-SystemState([string]$stage, [string]$root) {
     $regErr = @(); $regBytes = [int64]0; $regFiles = 0
     foreach ($n in @('SYSTEM', 'SOFTWARE', 'SAM', 'SECURITY', 'DEFAULT')) {
         try { $regBytes += (Copy-SsHive (Join-Path $cfg $n) (Join-Path $regDir ($n + '.HIVE'))); $regFiles++ }
-        catch { $regErr += "$n : $($_.Exception.Message)"; Log "system state: registry hive $n FAILED: $($_.Exception.Message)" }
+        catch { $regErr += "$n : $($_.Exception.Message)"; Note "system state: registry hive $n FAILED: $($_.Exception.Message)" }
     }
     $comps += @{ name = 'registry_hives'; group = 'registry_hives'; expected = $true; present = ($regErr.Count -eq 0); files = $regFiles; bytes = $regBytes
         reason = $(if ($regErr.Count -gt 0) { 'export failed: ' + ($regErr -join '; ') } else { '' }); source = 'shadow copy' }
@@ -1100,11 +1109,11 @@ function Export-SystemState([string]$stage, [string]$root) {
         $nt = Join-Path $u.FullName 'NTUSER.DAT'
         if (-not (Test-Path -LiteralPath $nt -ErrorAction SilentlyContinue)) { continue }
         try { $uBytes += (Copy-SsHive $nt (Join-Path $regDir ('users\' + $u.Name + '.NTUSER.DAT'))); $uFiles++ }
-        catch { $uErr++; Log "system state: NTUSER.DAT of $($u.Name) not copied: $($_.Exception.Message)" }
+        catch { $uErr++; Note "system state: NTUSER.DAT of $($u.Name) not copied: $($_.Exception.Message)" }
     }
     $comps += @{ name = 'registry_user_hives'; group = 'registry_user_hives'; expected = $false; present = ($uFiles -gt 0); files = $uFiles; bytes = $uBytes
         reason = $(if ($uFiles -eq 0) { 'no user profile hive found' } elseif ($uErr -gt 0) { "$uErr profile hive(s) could not be copied" } else { '' }); source = 'shadow copy' }
-    Log "system state: registry $regFiles hive(s) $regBytes bytes, $uFiles user hive(s)"
+    Note "system state: registry $regFiles hive(s) $regBytes bytes, $uFiles user hive(s)"
 
     if ($isDc) { Set-Phase 'AD DS export' }
     # 2. Active Directory (only on a domain controller). ntdsutil is NOT run.
@@ -1122,8 +1131,8 @@ function Export-SystemState([string]$stage, [string]$root) {
             $d = Get-DirStat $ndst
             $ntds.present = $true; $ntds.files = $d.files; $ntds.bytes = $d.bytes; $ntds.db_state = $st
             $ntds.note = $(if ($st -ceq 'clean_shutdown') { 'directory database was cleanly shut down' } else { "directory database state: $st (a snapshot of a running DC is normally dirty; the edb logs are included for replay)" })
-            Log "system state: AD DS ntds.dit copied ($($d.bytes) bytes), $($ntds.note)"
-        } catch { $ntds.reason = 'copy failed: ' + $_.Exception.Message; Log "system state: AD DS copy FAILED: $($_.Exception.Message)" }
+            Note "system state: AD DS ntds.dit copied ($($d.bytes) bytes), $($ntds.note)"
+        } catch { $ntds.reason = 'copy failed: ' + $_.Exception.Message; Note "system state: AD DS copy FAILED: $($_.Exception.Message)" }
     }
     $comps += $ntds
 
@@ -1146,7 +1155,7 @@ function Export-SystemState([string]$stage, [string]$root) {
         if (-not (Test-Path -LiteralPath $src)) { $c.reason = $(if ($df.why -and -not $exp) { $df.why } else { 'not present on this host' }) }
         else {
             try { Copy-SsTree $src (Join-Path $stage $df.dst); $d = Get-DirStat (Join-Path $stage $df.dst); $c.present = $true; $c.files = $d.files; $c.bytes = $d.bytes }
-            catch { $c.reason = 'copy failed: ' + $_.Exception.Message; Log "system state: $($df.name) copy FAILED: $($_.Exception.Message)" }
+            catch { $c.reason = 'copy failed: ' + $_.Exception.Message; Note "system state: $($df.name) copy FAILED: $($_.Exception.Message)" }
         }
         $comps += $c
     }
