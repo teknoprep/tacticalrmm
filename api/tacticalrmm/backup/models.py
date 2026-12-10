@@ -265,6 +265,17 @@ class BackupRun(models.Model):
     docker_containers = models.PositiveIntegerField(default=0)
     volumes_seen = models.JSONField(default=list, blank=True)     # [{"path","fstype","size"}] local drives the runner found
     duration_seconds = models.PositiveIntegerField(default=0)
+    # run summary. null = the runner did not report it (old rows, failed diff): shown as "unknown", never guessed
+    job_id = models.PositiveIntegerField(null=True, blank=True)
+    files_changed = models.BigIntegerField(null=True, blank=True)
+    files_unmodified = models.BigIntegerField(null=True, blank=True)
+    files_deleted = models.BigIntegerField(null=True, blank=True)
+    bytes_new_files = models.BigIntegerField(null=True, blank=True)
+    bytes_removed = models.BigIntegerField(null=True, blank=True)
+    total_files = models.BigIntegerField(null=True, blank=True)
+    diff_parent = models.CharField(max_length=64, blank=True, default="")   # full snapshot id the delta was measured against
+    warnings = models.JSONField(default=list, blank=True)                   # max 50 strings
+    skipped = models.JSONField(default=list, blank=True)                    # max 200 {path, reason}
     message = models.TextField(blank=True, default="")
     log = models.TextField(blank=True, default="")
     started_at = models.DateTimeField(null=True, blank=True)

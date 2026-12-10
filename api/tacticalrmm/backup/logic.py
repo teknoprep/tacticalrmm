@@ -273,6 +273,16 @@ def unscheduled_agent_ids(job: BackupPolicy) -> set[str]:
     )
 
 
+def parent_snapshot(run: BackupRun) -> str | None:
+    """Full id of the newest ok/warn run of the same job+agent, or None. Restic's delta is measured against it."""
+    prev = (
+        BackupRun.objects.filter(policy_id=run.policy_id, agent_id=run.agent_id, status__in=["ok", "warn"])
+        .exclude(pk=run.pk).exclude(snapshot_id="")
+        .order_by("-created_time").only("snapshot_id").first()
+    )
+    return prev.snapshot_id if prev and HEX64.match(prev.snapshot_id) else None
+
+
 def job_document(run: BackupRun, agent: "Agent") -> dict:
     """Everything the runner needs. Only ever served to the holder of this run's token.
 
@@ -304,6 +314,8 @@ def job_document(run: BackupRun, agent: "Agent") -> dict:
         "rmm_backup_backuptype": eff["backuptype"],
         "rmm_backup_systemstate": eff["include_systemstate"],
         "rmm_backup_all_drives": eff["all_drives"],
+        "rmm_backup_job_id": job.id,
+        "rmm_backup_parent": parent_snapshot(run),
         "rmm_backup_db_hooks": json.dumps(eff["db_hooks"] or [], separators=(",", ":")),
         "rmm_backup_freeze_max": job.freeze_max_seconds,
         "rmm_backup_cow_percent": job.cow_percent,

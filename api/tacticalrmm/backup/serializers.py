@@ -312,6 +312,8 @@ class BackupRunSerializer(serializers.ModelSerializer):
     backend_name = serializers.SerializerMethodField()
     policy_name = serializers.SerializerMethodField()
     age_hours = serializers.SerializerMethodField()
+    snapshot_short = serializers.SerializerMethodField()
+    summary = serializers.SerializerMethodField()
 
     class Meta:
         model = BackupRun
@@ -321,6 +323,8 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "trigger", "bytes_added", "total_bytes", "files_new", "snapshots", "snapshot_id",
             "duration_seconds", "message", "dispatch_after", "dispatched_at", "volumes_seen",
             "started_at", "finished_at", "created_time", "age_hours",
+            "snapshot_short", "job_id", "files_changed", "files_unmodified", "files_deleted",
+            "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped", "summary",
         ]
 
     def get_client_name(self, obj):
@@ -334,6 +338,14 @@ class BackupRunSerializer(serializers.ModelSerializer):
 
     def get_policy_name(self, obj):
         return obj.policy.name if obj.policy else None
+
+    def get_snapshot_short(self, obj):
+        return (obj.snapshot_id or "")[:8]
+
+    def get_summary(self, obj):
+        from . import report
+
+        return report.run_summary(obj)
 
     def get_age_hours(self, obj):
         ref = obj.finished_at or obj.started_at or obj.created_time

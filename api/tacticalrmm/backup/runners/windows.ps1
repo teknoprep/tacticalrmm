@@ -73,6 +73,16 @@ $CancelFlag = Join-Path $Work "cancel-$PID.flag"
 Remove-Item $CancelFlag -Force -ErrorAction SilentlyContinue
 $script:PollJob = $null
 $script:Stats = @{ bytes_added = 0; total_bytes = 0; files_new = 0; snapshots = 0; snapshot_id = '' }
+# run summary: $null = unknown (sent as null)
+$script:Sum = @{ files_changed = $null; files_unmodified = $null; files_deleted = $null; bytes_new_files = $null; bytes_removed = $null; total_files = $null; diff_parent = '' }
+$script:Warns = @()
+$script:Skipped = @()
+function Add-Warn([string]$m) { if ($script:Warns.Count -lt 50) { $script:Warns += ([string]$m).Substring(0, [Math]::Min(500, ([string]$m).Length)) } }
+function Add-Skip([string]$path, [string]$reason) {
+    if ($script:Skipped.Count -lt 200) {
+        $script:Skipped += @{ path = ([string]$path).Substring(0, [Math]::Min(500, ([string]$path).Length)); reason = ([string]$reason).Substring(0, [Math]::Min(200, ([string]$reason).Length)) }
+    }
+}
 $script:Consistency = 'none'
 $script:SnapBackend = 'vss'
 $script:FreezeMs = 0
@@ -137,6 +147,15 @@ function Report-Done([string]$status, [string]$message) {
         snapshots        = [int64]$script:Stats.snapshots
         snapshot_id      = $script:Stats.snapshot_id
         duration_seconds = [int]((Get-Date) - $T0).TotalSeconds
+        files_changed    = $script:Sum.files_changed
+        files_unmodified = $script:Sum.files_unmodified
+        files_deleted    = $script:Sum.files_deleted
+        bytes_new_files  = $script:Sum.bytes_new_files
+        bytes_removed    = $script:Sum.bytes_removed
+        total_files      = $script:Sum.total_files
+        diff_parent      = [string]$script:Sum.diff_parent
+        warnings         = @($script:Warns)
+        skipped          = @($script:Skipped)
         consistency_achieved = $script:Consistency
         snapshot_backend = $script:SnapBackend
         freeze_ms        = [int]$script:FreezeMs
@@ -508,8 +527,13 @@ function Remove-WsbDir {
 }
 
 # restic backup of one folder (system state or image staging); returns $true on success.
+function Get-JobTag {
+    $id = Get-Setting 'job_id' ''
+    if ($id -cmatch '^[0-9]+$') { return @('--tag', "job-$id") }
+    return @()
+}
 function Send-Folder([string]$dir, [string]$kind) {
-    $a = @('backup', '--json', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)", '--tag', $kind)
+    $a = @('backup', '--json', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)") + @(Get-JobTag) + @('--tag', $kind)
     if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
     $a += $dir
     Log "uploading $dir through restic (tag $kind)"
@@ -522,7 +546,7 @@ function Send-Folder([string]$dir, [string]$kind) {
         $add = $x.data_added; if ($null -ne $x.data_added_packed) { $add = $x.data_added_packed }
         $script:Stats.bytes_added = [int64]$script:Stats.bytes_added + [int64]$add
         $script:Stats.total_bytes = [int64]$script:Stats.total_bytes + [int64]$x.total_bytes_processed
-        if ($x.snapshot_id -and -not $script:Stats.snapshot_id) { $script:Stats.snapshot_id = ([string]$x.snapshot_id).Substring(0, 8) }
+        if ($x.snapshot_id -and -not $script:Stats.snapshot_id) { $script:Stats.snapshot_id = [string]$x.snapshot_id }
     }
     return ($rc -eq 0 -or $rc -eq 3)
 }
@@ -888,16 +912,18 @@ try {
                 if ($stg) { $excludeDrives += $stg.Drive.ToUpper(); Log "all drives: $($stg.Drive) is kept for staging (system state / SQL dumps) and is not backed up as a source" }
             }
             foreach ($v in $vols) {
-                if ($excludeDrives -contains $v.Drive.ToUpper()) { Log "all drives: skipping $($v.Drive) (staging or repository volume)"; continue }
+                if ($excludeDrives -contains $v.Drive.ToUpper()) { Log "all drives: skipping $($v.Drive) (staging or repository volume)"; Add-Skip ($v.Drive + '\') 'excluded: staging or repository volume'; continue }
                 $paths += ($v.Drive + '\')
             }
             Log ('all drives: ' + ($paths -join ', '))
+            foreach ($nd in @($script:NeverDirs)) { if ($nd) { Add-Skip ([string]$nd) 'excluded: backup runner files, repository or Windows temp' } }
+            foreach ($nf in @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'System Volume Information')) { Add-Skip $nf 'excluded: paging, hibernation or system metadata' }
             if ($paths.Count -eq 0) { Fail 'all drives: no local fixed volume with a drive letter is left to back up' }
         } else {
             foreach ($p in @($J.paths)) {
                 if (-not $p) { continue }
-                if (Test-NeverPath $p) { Log "skipping ${p}: runner folders, the repository, Windows\Temp and paging/hibernation files are never backed up"; continue }
-                if (Test-Path -LiteralPath $p) { $paths += $p } else { $missing += $p }
+                if (Test-NeverPath $p) { Log "skipping ${p}: runner folders, the repository, Windows\Temp and paging/hibernation files are never backed up"; Add-Skip $p 'excluded: runner, repository, temp or paging path'; continue }
+                if (Test-Path -LiteralPath $p) { $paths += $p } else { $missing += $p; Add-Skip $p 'path does not exist' }
             }
             if ($paths.Count -eq 0) { Fail ("none of the job's paths exist on this host (or all are excluded system paths): " + (@($J.paths) -join ', ')) }
             if ($missing.Count -gt 0) { Log ('skipping paths that do not exist: ' + ($missing -join ', ')) }
@@ -943,8 +969,11 @@ try {
         $never = @($script:NeverDirs) + @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys', 'System Volume Information')
         [IO.File]::WriteAllLines($exclFile, [string[]](@($never) + @($J.excludes | Where-Object { $_ })))
 
-        $bargs = @('backup', '--json', '--use-fs-snapshot', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)",
-            '--files-from', $pathsFile, '--exclude-file', $exclFile)
+        $parentId = ([string](Get-Setting 'parent' '')).ToLower()
+        if (-not (Test-SnapId $parentId)) { $parentId = '' }
+        $bargs = @('backup', '--json', '--use-fs-snapshot', '--host', $J.host, '--tag', 'rmm-backup', '--tag', "run-$($J.run_id)") + @(Get-JobTag)
+        if ($parentId) { $bargs += @('--parent', $parentId) }
+        $bargs += @('--files-from', $pathsFile, '--exclude-file', $exclFile)
         if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
         Log 'backup starting (VSS)'
         $out = R $bargs
@@ -957,25 +986,77 @@ try {
             $script:Stats.bytes_added = if ($null -ne $s.data_added_packed) { $s.data_added_packed } else { $s.data_added }
             $script:Stats.total_bytes = $s.total_bytes_processed
             $script:Stats.files_new = $s.files_new
-            if ($s.snapshot_id) { $script:Stats.snapshot_id = $s.snapshot_id.Substring(0, 8) }
+            if ($s.snapshot_id) { $script:Stats.snapshot_id = [string]$s.snapshot_id }
+            if ($null -ne $s.files_changed) { $script:Sum.files_changed = [int64]$s.files_changed }
+            if ($null -ne $s.files_unmodified) { $script:Sum.files_unmodified = [int64]$s.files_unmodified }
+            if ($null -ne $s.total_files_processed) { $script:Sum.total_files = [int64]$s.total_files_processed }
         }
-        $msg = "snapshot $($script:Stats.snapshot_id)"
-        if ($rc -eq 3) { $status = 'warn'; $msg += ', but some files could not be read (see log)' }
+        # restic error items -> skipped paths
+        foreach ($el in @($out | Where-Object { $_ -match '"message_type":"error"' } | Select-Object -First 200)) {
+            try {
+                $eo = $el | ConvertFrom-Json
+                if ($eo.item) {
+                    $why = 'could not be read'
+                    if ($eo.error.message) { $why = [string]$eo.error.message } elseif ($eo.error.Op) { $why = [string]$eo.error.Op + ' failed' }
+                    Add-Skip ([string]$eo.item) $why
+                }
+            } catch { }
+        }
+        $msg = 'snapshot ' + ([string]$script:Stats.snapshot_id).Substring(0, [Math]::Min(8, ([string]$script:Stats.snapshot_id).Length))
+        if ($rc -eq 3) { $status = 'warn'; $msg += ', but some files could not be read (see log)'; Add-Warn 'some files could not be read (restic exit 3)' }
         elseif ($rc -ne 0) { Fail "restic backup failed (exit $rc) - see log" }
-        if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', ') }
+        if ($missing.Count -gt 0) { $status = 'warn'; $msg += '; missing paths: ' + ($missing -join ', '); Add-Warn ('missing paths: ' + ($missing -join ', ')) }
+
+        # delta against ONE parent: new/changed/unmodified from restic's summary, deleted from restic diff
+        $newSnap = [string]$script:Stats.snapshot_id
+        if ($parentId -and (Test-SnapId $newSnap)) {
+            $script:Sum.diff_parent = $parentId
+            Log ('diff against parent ' + $parentId.Substring(0, 8))
+            $diffOk = $false
+            try {
+                $dOut = Join-Path $Work 'diff.out'; $dErr = Join-Path $Work 'diff.err'
+                $dargs = @($ResticOpts + @('diff', '--json', $parentId, $newSnap)) | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+                $dp = Start-Process -FilePath $Restic -ArgumentList $dargs -NoNewWindow -PassThru -RedirectStandardOutput $dOut -RedirectStandardError $dErr
+                if ($dp.WaitForExit(900000)) {
+                    $dp.WaitForExit()
+                    $st = Select-String -Path $dOut -Pattern '"message_type":"statistics"' -SimpleMatch -ErrorAction SilentlyContinue | Select-Object -Last 1
+                    if ($dp.ExitCode -eq 0 -and $st) {
+                        $so = $st.Line | ConvertFrom-Json
+                        if ($null -ne $so.removed.files -and $null -ne $so.removed.bytes) {
+                            $script:Sum.files_deleted = [int64]$so.removed.files
+                            $script:Sum.bytes_removed = [int64]$so.removed.bytes
+                            if ($null -ne $so.added.bytes) { $script:Sum.bytes_new_files = [int64]$so.added.bytes }
+                            $diffOk = $true
+                        }
+                    }
+                } else {
+                    try { $dp.Kill() } catch { }
+                    Log 'restic diff timed out after 15 minutes'
+                }
+            } catch { Log ('restic diff error: ' + $_.Exception.Message) }
+            Remove-Item $dOut, $dErr -Force -ErrorAction SilentlyContinue
+            if (-not $diffOk) {
+                $script:Sum.files_deleted = $null; $script:Sum.bytes_removed = $null; $script:Sum.bytes_new_files = $null
+                Add-Warn ('restic diff against parent ' + $parentId.Substring(0, 8) + ' failed: deleted files unknown')
+            }
+        } elseif (Test-SnapId $newSnap) {
+            # first backup of this job on this host: everything is new, nothing was deleted
+            $script:Sum.files_deleted = 0; $script:Sum.bytes_removed = 0
+            if ($summary) { $script:Sum.bytes_new_files = [int64]$s.total_bytes_processed }
+        }
         # the dumps are in the repository now
         Remove-SqlStaging
         Remove-DockerExport
         $failedHooks = @($script:HookResults.Keys | Where-Object { $script:HookResults[$_] -ceq 'failed' })
-        if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', ') }
-        if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state' }
+        if ($failedHooks.Count -gt 0) { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; hooks failed: ' + ($failedHooks -join ', '); Add-Warn ('hooks failed: ' + ($failedHooks -join ', ')) }
+        if ($script:Consistency -ceq 'inconsistent') { if ($status -ceq 'ok') { $status = 'warn' }; $msg += '; VSS writer in failed state'; Add-Warn 'a VSS writer was in a failed state: backup marked inconsistent' }
     }
 
     # ------------------------------------------------------------ system state + bare-metal image
     # systemstate type: this is the whole backup (wbadmin into the staging folder, then restic of that folder)
     if ($DoState) {
         Invoke-Wbadmin 'systemstate' $srcDrives
-        if ($BackupType -ceq 'systemstate' -and $script:HookResults['wbadmin:systemstate'] -ceq 'ok') { $msg = "system state snapshot $($script:Stats.snapshot_id)" }
+        if ($BackupType -ceq 'systemstate' -and $script:HookResults['wbadmin:systemstate'] -ceq 'ok') { $msg = ('system state snapshot ' + ([string]$script:Stats.snapshot_id).Substring(0, [Math]::Min(8, ([string]$script:Stats.snapshot_id).Length))) }
     }
     if ($DoImage) { Invoke-Wbadmin 'image' $srcDrives }
     if ($script:StepErrors.Count -gt 0) { $status = 'error'; $msg += '; ' + ($script:StepErrors -join '; ') }
@@ -986,7 +1067,7 @@ try {
     if ($J.prune) { $forget += '--prune' }
     Log ('retention: ' + ($forget -join ' '))
     R $forget | ForEach-Object { Add-Content -Path $LogFile -Value $_ }
-    if ($script:LastExit -ne 0) { $status = 'warn'; $msg += '; retention failed' }
+    if ($script:LastExit -ne 0) { $status = 'warn'; $msg += '; retention failed'; Add-Warn 'retention (forget) failed' }
 
     $check = @('check')
     if ($J.check_subset) { $check += "--read-data-subset=$($J.check_subset)" }

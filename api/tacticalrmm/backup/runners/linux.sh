@@ -69,6 +69,11 @@ rm -f "$CANCEL_FLAG"
 
 # consistency state (reported even when the feature is off)
 ACHIEVED=none; SNAP_BACKEND=none; FREEZE_MS=0
+# run summary (reported on every backup; empty = unknown, sent as null)
+S_CHANGED=""; S_UNMOD=""; S_DELETED=""; S_BYTES_NEW=""; S_BYTES_REMOVED=""; S_TOTAL_FILES=""; DIFF_PARENT=""
+WARNS=(); SKIP_P=(); SKIP_R=()
+warn_add() { [ ${#WARNS[@]} -lt 50 ] && WARNS+=("$(printf '%s' "$1" | cut -c1-500)"); return 0; }
+skip_add() { [ ${#SKIP_P[@]} -lt 200 ] && { SKIP_P+=("$(printf '%s' "$1" | cut -c1-500)"); SKIP_R+=("$(printf '%s' "$2" | cut -c1-200)"); }; return 0; }
 declare -A HOOK_RES=(); HOOK_ORDER=()
 FREEZE_ACTIVE=0; LOGBUF=""
 # docker state (reported on every run)
@@ -111,6 +116,20 @@ json_str() {
   printf '"%s"' "$s"
 }
 num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+nnum() { case "$1" in ''|*[!0-9]*) echo null ;; *) echo "$1" ;; esac; }   # unknown stays null
+warns_json() {
+  local out="[" w first=1
+  for w in ${WARNS[@]+"${WARNS[@]}"}; do [ "$first" = 1 ] || out+=","; first=0; out+="$(json_str "$w")"; done
+  printf '%s]' "$out"
+}
+skipped_json() {
+  local out="[" i first=1
+  for i in "${!SKIP_P[@]}"; do
+    [ "$first" = 1 ] || out+=","; first=0
+    out+="{\"path\":$(json_str "${SKIP_P[$i]}"),\"reason\":$(json_str "${SKIP_R[$i]}")}"
+  done
+  printf '%s]' "$out"
+}
 
 hook_results_json() {
   local out="{" n first=1
@@ -174,6 +193,9 @@ report_done() { # status message
   body+="\"bytes_added\":$(num "${S_ADDED:-0}"),\"total_bytes\":$(num "${S_TOTAL:-0}"),"
   body+="\"files_new\":$(num "${S_FILES_NEW:-0}"),\"snapshots\":$(num "${S_SNAPS:-0}"),"
   body+="\"snapshot_id\":$(json_str "${S_SNAP:-}"),\"duration_seconds\":$dur,"
+  body+="\"files_changed\":$(nnum "$S_CHANGED"),\"files_unmodified\":$(nnum "$S_UNMOD"),\"files_deleted\":$(nnum "$S_DELETED"),"
+  body+="\"bytes_new_files\":$(nnum "$S_BYTES_NEW"),\"bytes_removed\":$(nnum "$S_BYTES_REMOVED"),\"total_files\":$(nnum "$S_TOTAL_FILES"),"
+  body+="\"diff_parent\":$(json_str "$DIFF_PARENT"),\"warnings\":$(warns_json),\"skipped\":$(skipped_json),"
   body+="\"consistency_achieved\":$(json_str "$ACHIEVED"),\"snapshot_backend\":$(json_str "$SNAP_BACKEND"),"
   body+="\"freeze_ms\":$(num "$FREEZE_MS"),\"hook_results\":$(hook_results_json),"
   body+="\"docker_detected\":$DOCKER_DETECTED,\"docker_projects\":$(docker_projects_json),\"docker_containers\":$(num "$DOCKER_CONTAINERS"),"
@@ -596,7 +618,7 @@ image_backup() { # one restic snapshot per snapshotted LV (stdin), then the meta
   for lv in "${SNAP_LVS[@]}"; do
     vg=${lv%/*}; n=${lv#*/}; name="$vg-$n.img"; js="$BASE/work/image-$vg-$n.json"
     log "image backup: /dev/$vg/rmmb_$n -> $name"
-    r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image ${LIMIT[@]+"${LIMIT[@]}"} \
+    r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag image ${LIMIT[@]+"${LIMIT[@]}"} \
       --stdin-from-command --stdin-filename "$name" -- dd "if=/dev/$vg/rmmb_$n" bs=4M status=none > "$js" 2>>"$LOG"
     rc=$?
     summary=$(grep '"message_type":"summary"' "$js" | tail -n 1)
@@ -606,7 +628,7 @@ image_backup() { # one restic snapshot per snapshotted LV (stdin), then the meta
     S_ADDED=$(( $(num "${S_ADDED:-0}") + $(num "$(field data_added_packed)") ))
     S_TOTAL=$(( $(num "${S_TOTAL:-0}") + $(num "$(field total_bytes_processed)") ))
     S_FILES_NEW=$(( $(num "${S_FILES_NEW:-0}") + $(num "$(field files_new)") ))
-    [ -n "${S_SNAP:-}" ] || S_SNAP=${sid:0:8}
+    [ -n "${S_SNAP:-}" ] || S_SNAP=$sid
     if [ "${RMM_BACKUP_TEST_VERIFY_IMAGE:-}" = 1 ]; then   # TEST ONLY
       h1=$(r dump "$sid" "/$name" 2>>"$LOG" | sha256sum | cut -d' ' -f1)
       h2=$(dd "if=/dev/$vg/rmmb_$n" bs=4M status=none | sha256sum | cut -d' ' -f1)
@@ -631,7 +653,7 @@ meta_backup() {
   cp -p /etc/fstab "$md/fstab" 2>/dev/null
   { lvs -a -o+devices,lv_uuid; echo; vgs; echo; pvs; } > "$md/lvm.txt" 2>&1
   { findmnt; echo; cat /proc/mounts; } > "$md/mounts.txt" 2>&1
-  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" --tag image-meta "$md" > "$BASE/work/meta.json" 2>>"$LOG" \
+  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag image-meta "$md" > "$BASE/work/meta.json" 2>>"$LOG" \
     || { log "metadata backup failed"; return 1; }
   log "metadata backed up"
   return 0
@@ -1114,12 +1136,21 @@ missing=()
 if [ "$ALL_DRIVES" = 1 ] || ! printf '%s' "$J_PATHS" | grep -q '[^[:space:]]'; then
   log "all drives: backing up every local filesystem found (each one separately, never crossing into another)"
   for v in ${VOLS[@]+"${VOLS[@]}"}; do printf '%s\n' "${v%%$'\t'*}" >> "$BASE/work/paths"; done
+  for v in "${HARD_EXCL[@]}"; do
+    [ -e "$v" ] || continue
+    case $v in
+      /dev|/proc|/sys|/run) skip_add "$v" "excluded: pseudo filesystem" ;;
+      /tmp|/var/tmp) skip_add "$v" "excluded: scratch space" ;;
+      "$BASE"/*) skip_add "$v" "excluded: backup runner files" ;;
+      *) skip_add "$v" "excluded: the backup repository itself" ;;
+    esac
+  done
   [ -s "$BASE/work/paths" ] || fail "all drives: no local filesystem was found to back up (findmnt saw none of ext4/xfs/btrfs/vfat/ntfs/zfs/f2fs)"
 else
   while IFS= read -r p; do
     [ -z "$p" ] && continue
-    if path_excluded "$p"; then log "skipping $p: device, pseudo-filesystem, scratch and runner paths are never backed up"; continue; fi
-    if [ -e "$p" ]; then printf '%s\n' "$p" >> "$BASE/work/paths"; else missing+=("$p"); fi
+    if path_excluded "$p"; then log "skipping $p: device, pseudo-filesystem, scratch and runner paths are never backed up"; skip_add "$p" "excluded: device, pseudo filesystem, scratch or runner path"; continue; fi
+    if [ -e "$p" ]; then printf '%s\n' "$p" >> "$BASE/work/paths"; else missing+=("$p"); skip_add "$p" "path does not exist"; fi
   done <<< "$J_PATHS"
 fi
 { printf '%s\n' "${HARD_EXCL[@]}"; printf '%s\n' "$J_EXCLUDES" | sed '/^$/d'; } > "$BASE/work/excludes"
@@ -1174,6 +1205,9 @@ if [ "$INCLUDE_DOCKER" = 1 ]; then
   fi
 fi
 
+JOBTAG=(); PARENT_ARG=()
+case "$(cfg JOB_ID "")" in ''|*[!0-9]*) ;; *) JOBTAG=(--tag "job-$(cfg JOB_ID "")") ;; esac
+PARENT=$(cfg PARENT ""); is_hex64 "$PARENT" && PARENT_ARG=(--parent "$PARENT") || PARENT=""
 LIMIT=()
 [ "$(num "$J_LIMIT_UPLOAD_KIB")" -gt 0 ] && LIMIT=(--limit-upload "$J_LIMIT_UPLOAD_KIB")
 
@@ -1184,13 +1218,14 @@ if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then prepare_snapshot
 [ "$HOOKS_STAGED" = 1 ] && [ -d "$BASE/hooks" ] && printf '%s\n' "$BASE/hooks" >> "$BASE/work/paths"
 
 live_backup() {
-  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${LIMIT[@]+"${LIMIT[@]}"} \
+  r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} \
+    ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} \
     --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
     > "$BASE/work/backup.json" 2>>"$LOG"
 }
 snapshot_backup() { # restic inside the namespace that shows the snapshots at the original mount points
   local cmd=("$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" \
-    ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
+    ${JOBTAG[@]+"${JOBTAG[@]}"} ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
   build_ns_plan
   mkdir -p "$BASE/work/tmp"
   TMPDIR="$BASE/work/tmp" unshare --mount --propagation private bash -c "$NS_INNER" rmmb-ns "$TMPD/plan" "$TMPD/nr" "${cmd[@]}" \
@@ -1217,21 +1252,51 @@ if [ "$IMAGE_MODE" != image ]; then
   # counts tree metadata uncompressed, so on a first run it exceeds the bytes processed
   S_ADDED=$(field data_added_packed); [ -n "$S_ADDED" ] || S_ADDED=$(field data_added)
   S_TOTAL=$(field total_bytes_processed)
-  S_FILES_NEW=$(field files_new); S_SNAP=$(field snapshot_id); S_SNAP=${S_SNAP:0:8}
+  S_FILES_NEW=$(field files_new); S_SNAP=$(field snapshot_id)
+  S_CHANGED=$(field files_changed); S_UNMOD=$(field files_unmodified); S_TOTAL_FILES=$(field total_files_processed)
   grep '"message_type":"error"' "$BASE/work/backup.json" | head -n 20 >> "$LOG"
+  # restic error items -> skipped paths (what could not be read)
+  while IFS=$'\t' read -r ip ir; do
+    [ -n "$ip" ] && skip_add "$ip" "${ir:-could not be read}"
+  done < <(grep '"message_type":"error"' "$BASE/work/backup.json" | head -n 200 | sed -n \
+    's/.*"error":{"message":"\(\([^"\\]\|\\.\)*\)".*"item":"\(\([^"\\]\|\\.\)*\)".*/\3\t\1/p; s/.*"error":{"Op":"\([^"]*\)","Path":"\(\([^"\\]\|\\.\)*\)".*"item":"\(\([^"\\]\|\\.\)*\)".*/\4\t\1 failed/p' \
+    | sed 's/\\\\/\\/g; s/\\"/"/g')
 
-  MSG="snapshot ${S_SNAP:-?}"
+  MSG="snapshot ${S_SNAP:0:8}"; [ -n "$S_SNAP" ] || MSG="snapshot ?"
   case $rc in
     0) ;;
-    3) STATUS=warn; MSG="snapshot ${S_SNAP:-?}, but some files could not be read (see log)" ;;
+    3) STATUS=warn; MSG="$MSG, but some files could not be read (see log)"; warn_add "some files could not be read (restic exit 3)" ;;
     *) fail "restic backup failed (exit $rc) — see log" ;;
   esac
-  [ ${#missing[@]} -gt 0 ] && { STATUS=warn; MSG="$MSG; missing paths: ${missing[*]}"; }
+  [ ${#missing[@]} -gt 0 ] && { STATUS=warn; MSG="$MSG; missing paths: ${missing[*]}"; warn_add "missing paths: ${missing[*]}"; }
+
+  # delta against ONE parent: new/changed/unmodified from restic's own summary, deleted from restic diff
+  if [ -n "$PARENT" ] && is_hex64 "$S_SNAP"; then
+    DIFF_PARENT=$PARENT
+    log "diff against parent ${PARENT:0:8}"
+    timeout 900 "$RESTIC" ${RESTIC_OPTS[@]+"${RESTIC_OPTS[@]}"} diff --json "$PARENT" "$S_SNAP" 2>>"$LOG" \
+      | grep '"message_type":"statistics"' | tail -n 1 > "$BASE/work/diff.stats"
+    drc=${PIPESTATUS[0]}
+    dstat=$(cat "$BASE/work/diff.stats" 2>/dev/null); rm -f "$BASE/work/diff.stats"
+    rem=$(printf '%s' "$dstat" | sed -n 's/.*"removed":{\([^}]*\)}.*/\1/p')
+    add=$(printf '%s' "$dstat" | sed -n 's/.*"added":{\([^}]*\)}.*/\1/p')
+    rf=$(printf '%s' "$rem" | sed -n 's/.*"files":\([0-9]*\).*/\1/p'); rb=$(printf '%s' "$rem" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
+    ab=$(printf '%s' "$add" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
+    if [ "$drc" = 0 ] && [ -n "$rf" ] && [ -n "$rb" ]; then
+      S_DELETED=$rf; S_BYTES_REMOVED=$rb; S_BYTES_NEW=$ab
+    else
+      S_DELETED=""; S_BYTES_REMOVED=""; S_BYTES_NEW=""
+      warn_add "restic diff against parent ${PARENT:0:8} failed (exit $drc): deleted files unknown"
+      log "restic diff failed (exit $drc); deleted files are unknown"
+    fi
+  elif is_hex64 "$S_SNAP"; then
+    S_DELETED=0; S_BYTES_REMOVED=0; S_BYTES_NEW=$(field total_bytes_processed)   # first backup of this job: everything is new
+  fi
 fi
 
 if [ "$IMAGE_MODE" != off ] && [ "$USE_SNAP" = 1 ]; then
   if ! image_backup; then fail "$IMG_FAIL — see log"; fi
-  meta_backup || { STATUS=warn; MSG="$MSG; image metadata backup failed"; }
+  meta_backup || { STATUS=warn; MSG="$MSG; image metadata backup failed"; warn_add "image metadata backup failed"; }
   if [ "$IMAGE_MODE" = image ]; then MSG="image snapshot(s) ${IMG_SNAPS[*]}"; else MSG="$MSG; image snapshot(s) ${IMG_SNAPS[*]}"; fi
 fi
 
@@ -1248,9 +1313,9 @@ rm -rf "$DOCKER_EXPORT"   # the export is in the repository now
 consistency_cleanup   # snapshots, scratch and staging are done with; the repo is all that remains
 if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then
   MSG="$MSG; consistency: $ACHIEVED ($SNAP_BACKEND$([ "$USE_SNAP" = 1 ] && echo ", frozen $FREEZE_MS ms"))"
-  if [ "$ACHIEVED" = inconsistent ] && [ "$STATUS" = ok ]; then STATUS=warn; fi
+  if [ "$ACHIEVED" = inconsistent ]; then warn_add "backup is not consistent (snapshot or freeze did not hold)"; [ "$STATUS" = ok ] && STATUS=warn; fi
   for n in ${HOOK_ORDER[@]+"${HOOK_ORDER[@]}"}; do
-    [ "${HOOK_RES[$n]}" = ok ] || { [ "$STATUS" = ok ] && STATUS=warn; MSG="$MSG; hook $n FAILED"; }
+    [ "${HOOK_RES[$n]}" = ok ] || { [ "$STATUS" = ok ] && STATUS=warn; MSG="$MSG; hook $n FAILED"; warn_add "hook $n failed"; }
   done
 fi
 
@@ -1258,7 +1323,7 @@ fi
 FORGET=(forget --host "$J_HOST" --keep-daily "$J_KEEP_DAILY" --keep-weekly "$J_KEEP_WEEKLY" --keep-monthly "$J_KEEP_MONTHLY")
 [ "$J_PRUNE" = 1 ] && FORGET+=(--prune)
 log "retention: ${FORGET[*]}"
-if ! r "${FORGET[@]}" >>"$LOG" 2>&1; then STATUS=warn; MSG="$MSG; retention failed"; fi
+if ! r "${FORGET[@]}" >>"$LOG" 2>&1; then STATUS=warn; MSG="$MSG; retention failed"; warn_add "retention (forget) failed"; fi
 
 CHECK=(check)
 [ -n "$J_CHECK_SUBSET" ] && CHECK+=("--read-data-subset=$J_CHECK_SUBSET")

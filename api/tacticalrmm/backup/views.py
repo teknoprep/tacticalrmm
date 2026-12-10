@@ -706,6 +706,35 @@ class AgentReport(APIView):
         return out
 
     @staticmethod
+    def _nullable_count(value):
+        """A count the runner measured, or None (unknown). Never defaults to 0."""
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            return min(max(0, int(value)), 2**62)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    def _warnings(value) -> list:
+        if not isinstance(value, list):
+            return []
+        return [x.strip()[:500] for x in value if isinstance(x, str) and x.strip()][:50]
+
+    @staticmethod
+    def _skipped(value) -> list:
+        if not isinstance(value, list):
+            return []
+        out = []
+        for v in value:
+            if len(out) >= 200:
+                break
+            if isinstance(v, dict) and isinstance(v.get("path"), str) and v["path"].strip():
+                reason = v.get("reason")
+                out.append({"path": v["path"].strip()[:500], "reason": reason.strip()[:200] if isinstance(reason, str) else ""})
+        return out
+
+    @staticmethod
     def _docker_projects(value) -> list:
         if not isinstance(value, list):
             return []
@@ -797,7 +826,14 @@ class AgentReport(APIView):
                 setattr(run, f, max(0, int(d.get(f) or 0)))
             except (TypeError, ValueError):
                 pass
-        run.snapshot_id = str(d.get("snapshot_id", ""))[:64]
+        run.snapshot_id = str(d.get("snapshot_id", "")).strip()[:64]
+        run.job_id = run.policy_id
+        for f in ("files_changed", "files_unmodified", "files_deleted", "bytes_new_files", "bytes_removed", "total_files"):
+            setattr(run, f, self._nullable_count(d.get(f)))
+        parent = str(d.get("diff_parent") or "").strip().lower()
+        run.diff_parent = parent if logic.HEX64.match(parent) else ""
+        run.warnings = self._warnings(d.get("warnings"))
+        run.skipped = self._skipped(d.get("skipped"))
         run.log = str(d.get("log", ""))[-65536:]
         run.consistency_achieved = self._choice(d.get("consistency_achieved"), self.CONSISTENCY_VALUES)
         run.snapshot_backend = self._choice(d.get("snapshot_backend"), self.SNAPSHOT_BACKENDS)
@@ -809,7 +845,8 @@ class AgentReport(APIView):
         run.docker_seen_at = timezone.now() if run.docker_detected else None
         run.volumes_seen = self._volumes_seen(d.get("volumes_seen"))
         run.save(update_fields=[
-            *self.INT_FIELDS, "snapshot_id", "log",
+            *self.INT_FIELDS, "snapshot_id", "log", "job_id", "files_changed", "files_unmodified", "files_deleted",
+            "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped",
             "consistency_achieved", "snapshot_backend", "freeze_ms", "hook_results",
             "docker_detected", "docker_projects", "docker_containers", "docker_seen_at", "volumes_seen",
         ])

@@ -76,6 +76,76 @@ def run_warnings(run) -> list[str]:
     return out
 
 
+def format_duration(seconds) -> str:
+    """3725 -> '1h 2m 5s'. None -> 'unknown'."""
+    if seconds is None:
+        return "unknown"
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m {sec}s"
+    return f"{m}m {sec}s" if m else f"{sec}s"
+
+
+def run_summary(run) -> dict:
+    """What a finished run changed, from the numbers the runner measured. Deterministic: no AI, no guessing.
+
+    A value the runner did not report is None and is rendered as 'unknown' — never as 0. It does not
+    touch health(): a missing or failed diff never makes a run worse.
+    """
+    if run is None:
+        return {}
+    measured = getattr(run, "total_files", None) is not None or getattr(run, "files_changed", None) is not None
+    finished = run.status in ("ok", "warn", "error", "cancelled") and run.finished_at is not None
+    files = {
+        "total": run.total_files,
+        "new": run.files_new if measured else None,
+        "changed": run.files_changed,
+        "unmodified": run.files_unmodified,
+        "deleted": run.files_deleted,
+    }
+    nbytes = {"new": run.bytes_new_files, "removed": run.bytes_removed}
+    parent = run.diff_parent or ""
+    if files["new"] is None and files["changed"] is None and files["deleted"] is None:
+        changes = "unknown"
+    else:
+        part = lambda sign, v: f"{sign}{'?' if v is None else v}"  # noqa: E731
+        changes = f"{part('+', files['new'])} {part('~', files['changed'])} {part('-', files['deleted'])}"
+        if nbytes["new"] is not None or nbytes["removed"] is not None:
+            b = lambda v: "?" if v is None else human_bytes(v)  # noqa: E731
+            changes += f" (new {b(nbytes['new'])}, removed {b(nbytes['removed'])})"
+    return {
+        "duration_seconds": run.duration_seconds if finished else None,
+        "duration": format_duration(run.duration_seconds if finished else None),
+        "files": files,
+        "bytes": nbytes,
+        "parent": parent,
+        "parent_short": parent[:8],
+        "warnings": list(run.warnings or []),
+        "skipped": list(run.skipped or []),
+        "changes": changes,
+    }
+
+
+def summary_lines(run) -> list[str]:
+    """Plain-text lines for the email: changes, duration, warnings and skipped paths (capped)."""
+    s = run_summary(run)
+    if not s:
+        return []
+    f = s["files"]
+    show = lambda v: "unknown" if v is None else f"{v}"  # noqa: E731
+    out = [f"changes: {s['changes']}; files total {show(f['total'])}, unmodified {show(f['unmodified'])}; "
+           f"duration {s['duration']}; parent {s['parent_short'] or 'none'}"]
+    out += [f"warning: {w}" for w in s["warnings"][:5]]
+    if len(s["warnings"]) > 5:
+        out.append(f"… {len(s['warnings']) - 5} more warning(s)")
+    out += [f"skipped: {x['path']} ({x['reason'] or 'no reason given'})" for x in s["skipped"][:10]]
+    if len(s["skipped"]) > 10:
+        out.append(f"… {len(s['skipped']) - 10} more skipped path(s)")
+    return out
+
+
 def health(run, now=None) -> str:
     if run is None:
         return "never"
@@ -214,6 +284,9 @@ def build(agents, jobs, days: int = 7) -> dict:
                     "last_good": r["last_good"], "total_bytes": run.total_bytes if run else 0,
                     "snapshots": run.snapshots if run else 0, "message": run.message[:300] if run else "",
                     "warnings": run_warnings(run),
+                    "changes": run_summary(run).get("changes", ""),
+                    "duration": run_summary(run).get("duration", "") if run else "",
+                    "skipped_count": len(run.skipped or []) if run else "",
                 }
             )
 
@@ -255,14 +328,14 @@ def to_csv(report: dict) -> str:
     buf = io.StringIO()
     w = csv.writer(buf)
     cols = ["client_name", "site_name", "host", "os", "job", "health", "last_status", "last_run",
-            "last_good", "total_bytes", "snapshots", "message"]
+            "last_good", "total_bytes", "snapshots", "changes", "duration", "skipped_count", "message"]
     w.writerow(cols)
     for r in report["rows"]:
         w.writerow([_fmt(r[c]) for c in cols])
     for p in report["problems"]:
         if p["health"] == "unprotected":
             w.writerow([p["client_name"], p["site_name"], p["host"], "", "", "unprotected", "", "", "", "", "",
-                        p["message"]])
+                        "", "", "", p["message"]])
     return buf.getvalue()
 
 

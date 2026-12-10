@@ -146,6 +146,8 @@ def render_run_results(job: BackupPolicy, runs) -> tuple[str, str]:
         lines.append(f"- {client}{r.host}: {STATUS_WORD.get(r.status, r.status)} at {when}")
         if r.message:
             lines.append("    " + r.message.replace("\n", " ")[:500])
+        if r.status in ("ok", "warn", "error"):
+            lines += ["    " + x for x in report.summary_lines(r)]
     lines += ["", "The full run log is on the Backup tab, History.",
               "You get this because the job's Email results setting names you as a recipient."]
     return subject, "\n".join(lines)
