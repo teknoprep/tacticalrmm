@@ -132,10 +132,21 @@ function Note([string]$msg) {
 }
 
 # ---- progress telemetry: `##PROGRESS {json}` lines in the log (the server parses them out of the live log and does not
-# store them). Keys: action, pct (0-100), done / total (bytes), eta (s), files. Unknown ones are left out.
+# store them). Keys: action, pct (0-100), done / total (bytes), eta (s), files, and the throughput keys: speed (bytes/s over the
+# last sample window), avg (bytes/s since the current target started), run_avg (bytes/s over the whole run so far), target (the
+# volume / path being backed up). Unknown ones are left out.
 $script:Phase = ''
 $script:LastProgAt = $null
-function Send-Progress([string]$action, $pct, $done, $total, $eta, $files) {
+$script:Target = ''          # what is being backed up right now
+$script:TgtFixed = $false    # true: the target is set by the step (image / system state), not guessed from restic's current files
+$script:TgtT0 = $null        # when the current target started
+$script:TgtD0 = [int64]0     # restic bytes_done when it started
+$script:PrevT = $null        # previous sample (time, bytes_done)
+$script:PrevD = [int64]0
+$script:RunT0 = $null        # first target of the run
+$script:Carry = [int64]0     # bytes of earlier restic runs of this job (bytes_done restarts at 0 with each one)
+$script:Cand = ''
+function Send-Progress([string]$action, $pct, $done, $total, $eta, $files, $speed = $null, $avg = $null, $target = $null, $runAvg = $null) {
     try {
         $o = [ordered]@{ action = ($action -replace '[^A-Za-z0-9 ,.()/+:_-]', '') }
         if ($null -ne $pct) { $o.pct = $pct }
@@ -143,10 +154,42 @@ function Send-Progress([string]$action, $pct, $done, $total, $eta, $files) {
         if ($null -ne $total) { $o.total = $total }
         if ($null -ne $eta) { $o.eta = $eta }
         if ($null -ne $files) { $o.files = $files }
+        if ($null -ne $speed) { $o.speed = [int64]$speed }
+        if ($null -ne $avg) { $o.avg = [int64]$avg }
+        if ($null -ne $runAvg) { $o.run_avg = [int64]$runAvg }
+        if ($target) { $o.target = (([string]$target) -replace '[\x00-\x1f"]', '').Trim() }
         Add-Content -Path $LogFile -Value ('##PROGRESS ' + ($o | ConvertTo-Json -Compress)) -Encoding UTF8
     } catch { }
 }
-function Set-Phase([string]$name) { $script:Phase = $name; Send-Progress $name $null $null $null $null $null }
+function Set-Phase([string]$name) { $script:Phase = $name; Send-Progress $name $null $null $null $null $null $null $null $script:Target }
+# A new target (the next volume of an image, the folder being uploaded, a drive the file pass moved to): resets the per-target
+# average and says so with a ##PROGRESS line of its own.
+function Set-Target([string]$t, [bool]$fixed = $false, [int64]$baseDone = 0) {
+    $now = Get-Date
+    $script:Target = $t; $script:TgtFixed = $fixed; $script:TgtT0 = $now; $script:TgtD0 = $baseDone
+    $script:PrevT = $null; $script:PrevD = $baseDone; $script:Cand = ''
+    if (-not $script:RunT0) { $script:RunT0 = $now }
+    $act = $script:Phase; if (-not $act) { $act = 'backing up files' }
+    Send-Progress $act $null $null $null $null $null $null $null $t $null
+}
+# The drive restic is reading, when its status line names a file with a drive letter (C:\x or /C/x); '' when it cannot be told.
+function Get-StatusTarget($st) {
+    try {
+        $cf = @($st.current_files)
+        if ($cf.Count -gt 0) {
+            $f = [string]$cf[0]
+            if ($f -cmatch '^([A-Za-z]):[\\/]') { return ($Matches[1].ToUpper() + ':\') }
+            if ($f -cmatch '^[\\/]([A-Za-z])[\\/]') { return ($Matches[1].ToUpper() + ':\') }
+        }
+    } catch { }
+    return ''
+}
+# The job's common root: the single drive all paths are on, otherwise the drives listed. Never a guess about one file.
+function Get-JobRoot($paths) {
+    $d = @(@($paths) | ForEach-Object { if ([string]$_ -match '^([A-Za-z]):') { $Matches[1].ToUpper() + ':\' } } | Select-Object -Unique)
+    if ($d.Count -eq 0) { return 'all paths' }
+    return ($d -join ', ')
+}
 function Format-Size([double]$b) {
     $u = @('B', 'KiB', 'MiB', 'GiB', 'TiB'); $i = 0
     while ($b -ge 1024 -and $i -lt 4) { $b = $b / 1024; $i++ }
@@ -166,14 +209,40 @@ function Write-ResticStatus([string]$ln) {
         $total = $null; if ($null -ne $st.total_bytes -and [int64]$st.total_bytes -gt 0) { $total = [int64]$st.total_bytes }
         $eta = $null; if ($null -ne $st.seconds_remaining) { $eta = [int]$st.seconds_remaining }
         $files = $null; if ($null -ne $st.files_done) { $files = [int64]$st.files_done }
+        # throughput, computed here from (done, now): speed over the last sample window, avg since the target started
+        $speed = $null; $avg = $null; $runAvg = $null
+        if ($null -ne $done) {
+            if ($done -lt $script:PrevD) { $script:Carry += $script:PrevD; $script:TgtD0 = 0; $script:PrevT = $null }   # a new restic run
+            if (-not $script:TgtT0) { $script:TgtT0 = $now; $script:TgtD0 = 0 }
+            if (-not $script:RunT0) { $script:RunT0 = $now }
+            if ($script:PrevT) {
+                $dt = ($now - $script:PrevT).TotalSeconds
+                if ($dt -gt 0.2) { $speed = [int64][Math]::Max(0, ($done - $script:PrevD) / $dt) }
+            }
+            $ta = ($now - $script:TgtT0).TotalSeconds
+            if ($ta -gt 0.5) { $avg = [int64][Math]::Max(0, ($done - $script:TgtD0) / $ta) }
+            $ra = ($now - $script:RunT0).TotalSeconds
+            if ($ra -gt 0.5) { $runAvg = [int64][Math]::Max(0, ($script:Carry + $done) / $ra) }
+            $script:PrevT = $now; $script:PrevD = [int64]$done
+        }
+        # files mode: the drive of the file restic is on now (only when it names one, and it must hold for two samples)
+        if (-not $script:TgtFixed -and $null -ne $done) {
+            $c = Get-StatusTarget $st
+            if ($c -and $c -cne $script:Target) {
+                if ($c -ceq $script:Cand) { Set-Target $c $false ([int64]$done); $script:PrevT = $now; $avg = $null } else { $script:Cand = $c }
+            } elseif ($c) { $script:Cand = '' }
+        }
         $h = 'progress: ' + $act
+        if ($script:Target) { $h += ' [' + $script:Target + ']' }
         if ($null -ne $pct) { $h += " $pct%" }
         if ($null -ne $done) { $h += ' ' + (Format-Size $done) }
         if ($null -ne $total) { $h += ' of ' + (Format-Size $total) }
         if ($null -ne $files) { $h += ", $files files" }
+        if ($null -ne $speed) { $h += ', ' + (Format-Size $speed) + '/s' }
+        if ($null -ne $avg) { $h += ', avg ' + (Format-Size $avg) + '/s' }
         if ($null -ne $eta) { $h += ', ETA ' + [TimeSpan]::FromSeconds($eta).ToString('hh\:mm\:ss') }
         Add-Content -Path $LogFile -Value ('{0} {1}' -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $h) -Encoding UTF8
-        Send-Progress $act $pct $done $total $eta $files
+        Send-Progress $act $pct $done $total $eta $files $speed $avg $script:Target $runAvg
     } catch { }
 }
 
@@ -916,6 +985,9 @@ function Send-Folder([string]$dir, [string]$kind) {
     if ([int]$J.limit_upload_kib -gt 0) { $a += @('--limit-upload', [string]$J.limit_upload_kib) }
     $a += $dir
     Note "uploading $dir through restic (tag $kind)"
+    if ($kind -cne 'image' -and $kind -cne 'systemstate') { Set-Target $dir $true }
+    elseif (-not $script:TgtFixed) { Set-Target ([string]$env:SystemDrive + '\') $true }
+    else { $script:TgtT0 = Get-Date; $script:TgtD0 = 0; $script:PrevT = $null; $script:PrevD = [int64]0 }
     Set-Phase "uploading $kind"
     $o = Invoke-Restic $a
     $rc = $script:LastExit
@@ -960,6 +1032,7 @@ function Invoke-Wbadmin([string]$kind, [string[]]$srcDrives) {
         Log $script:StepErrors[-1]; return
     }
     $target = $st.Drive
+    Set-Target ($sys + '\') $true   # wbadmin reads the system volume; the upload that follows keeps this target
     if ($kind -ceq 'image') {
         $wa = @('start', 'backup', '-allCritical', ('-include:' + $sys), ('-backupTarget:' + $target), '-vssCopy', '-quiet')
     } else {
@@ -1884,6 +1957,7 @@ try {
         $bargs += @('--files-from', $pathsFile, '--exclude-file', $exclFile)
         if ([int]$J.limit_upload_kib -gt 0) { $bargs += @('--limit-upload', [string]$J.limit_upload_kib) }
         Log 'backup starting (VSS)'
+        Set-Target (Get-JobRoot $paths) $false
         Set-Phase 'file pass (VSS shadow copy)'
         $out = Invoke-Restic $bargs
         $rc = $script:LastExit

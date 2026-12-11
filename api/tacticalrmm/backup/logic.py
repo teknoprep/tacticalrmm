@@ -597,6 +597,13 @@ def finish(run: BackupRun, status: str, message: str) -> None:
     run.message = message[:2000]
     run.finished_at = timezone.now()
     run.token = None
+    if run.progress_avg_bps is None and status in ("ok", "warn") and run.total_bytes and run.started_at:
+        # no runner sample: the record of the speed is what the whole run moved over its duration
+        from . import livelog
+
+        run.progress_avg_bps = livelog.derive_avg(run.total_bytes, run.started_at, run.finished_at)
+        if run.progress_avg_bps is not None:
+            extra.append("progress_avg_bps")
     run.current_action = {"ok": "finished", "warn": "finished", "error": "failed", "cancelled": "cancelled"}.get(status, run.current_action)
     if status != "cancelled":
         run.progress_pct = 100.0 if status in ("ok", "warn") else run.progress_pct

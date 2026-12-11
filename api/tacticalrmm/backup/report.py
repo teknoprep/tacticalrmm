@@ -129,6 +129,12 @@ def run_summary(run) -> dict:
         "warnings": list(run.warnings or []),
         "skipped": list(run.skipped or []),
         "changes": changes,
+        # how fast the run went: the last sample the runner reported, kept after the run finished
+        "throughput": {
+            "target": getattr(run, "progress_target", "") or "",
+            "speed_bps": getattr(run, "progress_speed_bps", None),
+            "avg_bps": getattr(run, "progress_avg_bps", None),
+        },
     }
 
 

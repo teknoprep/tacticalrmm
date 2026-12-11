@@ -127,8 +127,11 @@ num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 
 # ---------------------------------------------------------------- progress telemetry
 # `##PROGRESS {json}` lines go into the log next to the human lines; the server parses them out of the live log and does
-# not store them. Keys (all optional but action): action, pct (0-100), done / total (bytes), eta (s), files.
+# not store them. Keys (all optional but action): action, pct (0-100), done / total (bytes), eta (s), files, and the throughput
+# keys speed (bytes/s over the last sample window), avg (bytes/s since the current target started), run_avg (bytes/s over the
+# whole run so far), target (the volume / source path being backed up; stays on the phase lines that follow).
 PHASE=""
+PROG_TARGET=""
 progress_line() { # action [pct done total eta files]; empty argument = not known
   local a=${1//[^A-Za-z0-9 ,.()\/+:_-]/}; shift
   local line="##PROGRESS {\"action\":\"$a\""
@@ -137,6 +140,7 @@ progress_line() { # action [pct done total eta files]; empty argument = not know
   [ -n "${3:-}" ] && line+=",\"total\":$3"
   [ -n "${4:-}" ] && line+=",\"eta\":$4"
   [ -n "${5:-}" ] && line+=",\"files\":$5"
+  [ -n "$PROG_TARGET" ] && line+=",\"target\":$(json_str "$PROG_TARGET")"
   line+="}"
   if [ "$FREEZE_ACTIVE" = 1 ]; then LOGBUF+="$line"$'\n'; else printf '%s\n' "$line" >> "$LOG"; fi
   return 0
@@ -148,12 +152,19 @@ jnum() { printf '%s' "$1" | sed -n "s/.*\"$2\": *\([0-9][0-9.eE+-]*\).*/\1/p" | 
 # one background follower per restic run: restic writes its --json status lines to $1; every ~2 s the newest one becomes a
 # human line plus a ##PROGRESS line (cap: one per 2 s, so the log does not flood)
 PROG_PID=""
-progress_watch_start() { # file
+# Throughput is computed here from (done, now). 3rd argument = the target (volume / path root); 4th = "attr": restic's
+# current_files may then move the target to the longest source path that holds the file (it must hold for two samples).
+# Without a file in the status line the target stays the one given, nothing is invented.
+progress_watch_start() { # file [action] [target] [attr]
   progress_watch_stop
-  local f=$1 act=${2:-${PHASE:-backing up files}}
+  local f=$1 act=${2:-${PHASE:-backing up files}} tgt=${3:-} attr=${4:-}
+  local paths="$BASE/work/paths" carry=0
+  [ -n "$tgt" ] && PROG_TARGET=$tgt
+  [ -s "$BASE/work/prog.carry" ] && carry=$(num "$(cat "$BASE/work/prog.carry" 2>/dev/null)")
+  [ -n "${RUN_T0:-}" ] || RUN_T0=$(date +%s)
   (
     trap 'exit 0' TERM
-    last=""
+    last=""; t0=$(date +%s); d0=0; pt=$t0; pd=0; cand=""; cur=$tgt; rt0=$RUN_T0
     while :; do
       sleep 2 & wait $!
       st=$(tail -c 16384 "$f" 2>/dev/null | grep '"message_type":"status"' | tail -n 1)
@@ -163,14 +174,39 @@ progress_watch_start() { # file
       eta=$(jnum "$st" seconds_remaining); fd=$(jnum "$st" files_done)
       pct=""; [ -n "$pf" ] && pct=$(awk -v p="$pf" 'BEGIN{printf "%.1f", p*100}')
       bd=${bd%%.*}; bt=${bt%%.*}; eta=${eta%%.*}; fd=${fd%%.*}
-      hl="progress: ${act}"; [ -n "$pct" ] && hl+=" ${pct}%"
+      now=$(date +%s); spd=""; avg=""; ravg=""
+      if [ -n "$bd" ]; then
+        [ "$bd" -lt "$pd" ] && { d0=0; pd=0; }
+        if [ "$attr" = attr ] && [ -s "$paths" ]; then
+          cf=$(printf '%s' "$st" | sed -n 's/.*"current_files": *\["\([^"]*\)".*/\1/p' | head -n 1)
+          c=""
+          if [ -n "$cf" ]; then
+            while IFS= read -r sp; do
+              [ -n "$sp" ] || continue
+              case "$cf" in "$sp"|"${sp%/}"/*) [ ${#sp} -gt ${#c} ] && c=$sp ;; esac
+            done < "$paths"
+          fi
+          if [ -n "$c" ] && [ "$c" != "$cur" ]; then
+            if [ "$c" = "$cand" ]; then cur=$c; t0=$now; d0=$bd; cand=""; else cand=$c; fi
+          elif [ -n "$c" ]; then cand=""; fi
+        fi
+        dt=$((now-pt)); [ "$dt" -ge 1 ] && { spd=$(( (bd-pd)/dt )); [ "$spd" -lt 0 ] && spd=0; }
+        ta=$((now-t0)); [ "$ta" -ge 1 ] && { avg=$(( (bd-d0)/ta )); [ "$avg" -lt 0 ] && avg=0; }
+        tr=$((now-rt0)); [ "$tr" -ge 1 ] && ravg=$(( (carry+bd)/tr ))
+        pt=$now; pd=$bd
+        printf '%s\n' "$bd" > "$BASE/work/prog.last"
+      fi
+      hl="progress: ${act}"; [ -n "$cur" ] && hl+=" [$cur]"; [ -n "$pct" ] && hl+=" ${pct}%"
       [ -n "$bd" ] && hl+=" $(hum_bytes "$bd")"; [ -n "$bt" ] && [ "${bt:-0}" -gt 0 ] && hl+=" of $(hum_bytes "$bt")"
+      [ -n "$spd" ] && hl+=", $(hum_bytes "$spd")/s"; [ -n "$avg" ] && hl+=", avg $(hum_bytes "$avg")/s"
       [ -n "$fd" ] && hl+=", $fd files"; [ -n "$eta" ] && hl+=", ETA $(hum_secs "$eta")"
       printf '%s %s\n' "$(date -u +%FT%TZ)" "$hl" >> "$LOG"
       a=${act//[^A-Za-z0-9 ,.()\/+:_-]/}
       l="##PROGRESS {\"action\":\"$a\""
       [ -n "$pct" ] && l+=",\"pct\":$pct"; [ -n "$bd" ] && l+=",\"done\":$bd"; [ -n "$bt" ] && l+=",\"total\":$bt"
       [ -n "$eta" ] && l+=",\"eta\":$eta"; [ -n "$fd" ] && l+=",\"files\":$fd"
+      [ -n "$spd" ] && l+=",\"speed\":$spd"; [ -n "$avg" ] && l+=",\"avg\":$avg"; [ -n "$ravg" ] && l+=",\"run_avg\":$ravg"
+      [ -n "$cur" ] && l+=",\"target\":$(json_str "$cur")"
       printf '%s}\n' "$l" >> "$LOG"
     done
   ) 9>&- >/dev/null 2>&1 &
@@ -178,6 +214,11 @@ progress_watch_start() { # file
 }
 progress_watch_stop() {
   if [ -n "$PROG_PID" ]; then kill "$PROG_PID" 2>/dev/null; wait "$PROG_PID" 2>/dev/null; PROG_PID=""; fi
+  # the bytes of this restic run join the run-level total (the next restic run counts from 0 again)
+  if [ -s "$BASE/work/prog.last" ]; then
+    printf '%s\n' $(( $(num "$(cat "$BASE/work/prog.carry" 2>/dev/null)") + $(num "$(cat "$BASE/work/prog.last" 2>/dev/null)") )) > "$BASE/work/prog.carry"
+    rm -f "$BASE/work/prog.last"
+  fi
   return 0
 }
 nnum() { case "$1" in ''|*[!0-9]*) echo null ;; *) echo "$1" ;; esac; }   # unknown stays null
@@ -783,8 +824,9 @@ image_backup() { # one restic snapshot per snapshotted LV (stdin), then the meta
   for lv in "${SNAP_LVS[@]}"; do
     vg=${lv%/*}; n=${lv#*/}; name="$vg-$n.img"; js="$BASE/work/image-$vg-$n.json"
     log "image backup: /dev/$vg/rmmb_$n -> $name"
+    PROG_TARGET="/dev/$vg/$n"
     phase "image pass: $name"
-    progress_watch_start "$js" "image pass"
+    progress_watch_start "$js" "image pass" "/dev/$vg/$n"
     r backup --json --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag image ${LIMIT[@]+"${LIMIT[@]}"} \
       --stdin-from-command --stdin-filename "$name" -- dd "if=/dev/$vg/rmmb_$n" bs=4M status=none > "$js" 2>>"$LOG"
     rc=$?; progress_watch_stop
@@ -1516,6 +1558,7 @@ VOLUMES_JSON=$(volumes_json)
 [ "$MODE" = backup ] && log "volumes seen: ${#VOLS[@]} local filesystem(s)"
 
 : > "$BASE/work/paths"; : > "$BASE/work/excludes"
+rm -f "$BASE/work/prog.carry" "$BASE/work/prog.last"
 missing=()
 if [ "$ALL_DRIVES" = 1 ] || ! printf '%s' "$J_PATHS" | grep -q '[^[:space:]]'; then
   log "all drives: backing up every local filesystem found (each one separately, never crossing into another)"
@@ -1628,8 +1671,19 @@ if [ "$CONSISTENCY" != none ] || [ "$IMAGE_MODE" != off ]; then phase "LVM snaps
 RJSON=--json
 "$RESTIC" backup --help 2>&1 | grep -q -e '--json' || { RJSON=""; log "this restic has no backup --json: live progress is limited to phases"; }
 
+# the job's common root: the one source path, or the longest directory all of them share
+paths_root() {
+  local r="" p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    p=${p%/}; [ -n "$p" ] || p=/
+    if [ -z "$r" ]; then r=$p; continue; fi
+    while [ "$r" != / ] && [ "$p" != "$r" ] && [ "${p#"$r"/}" = "$p" ]; do r=$(dirname "$r"); done
+  done < "$BASE/work/paths"
+  printf '%s' "${r:-/}"
+}
 live_backup() {
-  progress_watch_start "$BASE/work/backup.json" "backing up files"
+  progress_watch_start "$BASE/work/backup.json" "backing up files" "$(paths_root)" attr
   r backup $RJSON --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} \
     ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} \
     --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes" \
@@ -1641,7 +1695,7 @@ snapshot_backup() { # restic inside the namespace that shows the snapshots at th
     ${JOBTAG[@]+"${JOBTAG[@]}"} ${PARENT_ARG[@]+"${PARENT_ARG[@]}"} ${LIMIT[@]+"${LIMIT[@]}"} --files-from "$BASE/work/paths" --exclude-file "$BASE/work/excludes")
   build_ns_plan
   mkdir -p "$BASE/work/tmp"
-  progress_watch_start "$BASE/work/backup.json" "backing up files"
+  progress_watch_start "$BASE/work/backup.json" "backing up files" "$(paths_root)" attr
   TMPDIR="$BASE/work/tmp" unshare --mount --propagation private bash -c "$NS_INNER" rmmb-ns "$TMPD/plan" "$TMPD/nr" "${cmd[@]}" \
     > "$BASE/work/backup.json" 2>>"$LOG"
   local rc=$?; progress_watch_stop; return $rc
@@ -1739,7 +1793,7 @@ elif [ ${#MEDIA_INCL[@]} -gt 0 ]; then
   media_excludes "${MROOTS[@]}" > "$BASE/work/media-excludes"
   log "media backup starting (live, no snapshot): ${MROOTS[*]}"
   phase "media pass"
-  progress_watch_start "$BASE/work/media.json" "media pass"
+  progress_watch_start "$BASE/work/media.json" "media pass" "$(IFS=,; printf '%s' "${MROOTS[*]}")"
   r backup --json --one-file-system --host "$J_HOST" --tag rmm-backup --tag "run-$J_RUN_ID" ${JOBTAG[@]+"${JOBTAG[@]}"} --tag media \
     ${LIMIT[@]+"${LIMIT[@]}"} --exclude-file "$BASE/work/media-excludes" "${MROOTS[@]}" > "$BASE/work/media.json" 2>>"$LOG"
   mrc=$?; progress_watch_stop

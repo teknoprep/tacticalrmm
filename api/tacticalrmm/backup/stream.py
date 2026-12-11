@@ -28,7 +28,8 @@ MAX_STREAMS_PER_USER = 4
 _OPEN = defaultdict(int)         # user id -> streams open now (only touched from the event loop thread)
 
 _COLS = ["status", "message", "log_bytes", "started_at", "last_activity", "current_action", "progress_pct",
-         "progress_bytes_done", "progress_bytes_total", "progress_eta_seconds", "progress_files_done"]
+         "progress_bytes_done", "progress_bytes_total", "progress_eta_seconds", "progress_files_done",
+         "progress_speed_bps", "progress_avg_bps", "progress_target"]
 
 
 def open_streams(user_id) -> int:

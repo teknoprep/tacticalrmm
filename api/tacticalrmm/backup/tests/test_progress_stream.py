@@ -269,3 +269,36 @@ class SnapshotTests(TacticalTestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r["Content-Type"], "text/event-stream")
         self.assertEqual(r["X-Accel-Buffering"], "no")
+
+
+@mock.patch("backup.livelog.secrets_of", return_value=[])
+class ThroughputTests(SimpleTestCase):
+    def test_speed_avg_and_target_are_parsed(self, _):
+        o = run_obj()
+        livelog.apply_chunk(o, 0, '##PROGRESS {"action":"image pass","done":5000,"speed":2500,"avg":2000,"run_avg":1900,"target":"C:\\\\","bogus":1}\n')
+        self.assertEqual((o.progress_speed_bps, o.progress_avg_bps, o.progress_target), (2500, 2000, "C:\\"))
+
+    def test_negative_and_junk_become_null(self, _):
+        o = run_obj()
+        livelog.apply_chunk(o, 0, '##PROGRESS {"action":"x","done":10,"speed":-5,"avg":"fast","target":42}\n')
+        self.assertEqual((o.progress_speed_bps, o.progress_avg_bps, o.progress_target), (None, None, ""))
+
+    def test_old_runner_gets_a_derived_average(self, _):
+        o = run_obj(started_at=timezone.now() - timedelta(seconds=100))
+        livelog.apply_chunk(o, 0, '##PROGRESS {"action":"backing up files","done":1000000}\n')
+        self.assertIsNone(o.progress_speed_bps)
+        self.assertTrue(9000 <= o.progress_avg_bps <= 10000)
+        self.assertEqual(o.progress_target, "")
+
+    def test_phase_and_closing_lines_keep_target_and_avg(self, _):
+        o = run_obj()
+        livelog.apply_chunk(o, 0, '##PROGRESS {"action":"backing up files","done":10,"speed":7,"avg":8,"target":"/var/www"}\n')
+        end = livelog.sent_end(o)
+        livelog.apply_chunk(o, end, '##PROGRESS {"action":"finished","pct":100}\n')
+        self.assertEqual((o.progress_avg_bps, o.progress_target, o.progress_speed_bps), (8, "/var/www", 7))
+
+    def test_stream_columns_and_telemetry_carry_the_fields(self, _):
+        for f in ("progress_speed_bps", "progress_avg_bps", "progress_target"):
+            self.assertIn(f, stream._COLS)
+        t = livelog.telemetry({"status": "running", "progress_speed_bps": 1, "progress_avg_bps": 2, "progress_target": "C:\\"})
+        self.assertEqual((t["progress_speed_bps"], t["progress_avg_bps"], t["progress_target"]), (1, 2, "C:\\"))

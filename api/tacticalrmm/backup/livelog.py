@@ -28,13 +28,29 @@ STALL_NEVER_REPORTED = 300   # s after start without a single chunk
 FINAL_ACTIONS = ("finished", "failed", "cancelled")
 # what a BackupRun keeps next to its log (every other model with a live log has none of these)
 TRACK_FIELDS = ["log_sent", "last_activity", "current_action", "progress_pct", "progress_bytes_done",
-                "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_phase"]
+                "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_phase",
+                "progress_speed_bps", "progress_avg_bps", "progress_target"]
 
 
 def _int(v, top=2**62):
     if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
         return None
     return min(max(0, int(v)), top)
+
+
+def derive_avg(done, since, now=None):
+    """bytes/s from `done` bytes since `since`, or None (no start time, nothing done, or under 2 s: too noisy)."""
+    if not done or since is None:
+        return None
+    secs = ((now or timezone.now()) - since).total_seconds()
+    return int(done / secs) if secs >= 2 else None
+
+
+def _rate(v):
+    """bytes/s: a negative or non-numeric value is None (not 0: 'unknown' is not 'idle')."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v < 0:
+        return None
+    return _int(v)
 
 
 def split_progress(text: str) -> tuple[str, list[dict]]:
@@ -71,6 +87,25 @@ def apply_progress(obj, items: list[dict]) -> None:
         obj.progress_bytes_total = _int(d.get("total"))
         obj.progress_eta_seconds = _int(d.get("eta"), 10**9)
         obj.progress_files_done = _int(d.get("files"), 2_000_000_000)
+        # throughput. Unknown keys are ignored, negatives / junk become None. A line without them (a phase change, the
+        # closing line) keeps the target and the average: they are the record of how fast the run went; only the
+        # instantaneous speed is dropped when nothing is moving.
+        has_speed, has_avg = "speed" in d, "avg" in d
+        speed, avg = _rate(d.get("speed")), _rate(d.get("avg"))
+        target = d.get("target")
+        if isinstance(target, str) and target.strip():
+            target = "".join(ch for ch in target if ch.isprintable()).strip()[:200]
+            if target:
+                obj.progress_target = target
+        if has_speed:
+            obj.progress_speed_bps = speed
+        elif obj.current_action not in FINAL_ACTIONS and obj.progress_bytes_done is None:
+            obj.progress_speed_bps = None
+        if has_avg:
+            obj.progress_avg_bps = avg
+        elif not has_speed and obj.progress_bytes_done is not None:
+            # an old runner: derive the average from (done, time since the run started) so the field is rarely empty
+            obj.progress_avg_bps = derive_avg(obj.progress_bytes_done, getattr(obj, "started_at", None))
 
 
 def sent_end(obj) -> int:
@@ -94,6 +129,9 @@ def telemetry(d: dict, now=None) -> dict:
         "progress_bytes_total": d.get("progress_bytes_total"),
         "progress_eta_seconds": d.get("progress_eta_seconds"),
         "progress_files_done": d.get("progress_files_done"),
+        "progress_speed_bps": d.get("progress_speed_bps"),
+        "progress_avg_bps": d.get("progress_avg_bps"),
+        "progress_target": d.get("progress_target") or "",
         "last_activity": la.isoformat() if la else None,
         "log_age_seconds": age,
         "stalled": stalled,

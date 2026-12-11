@@ -407,6 +407,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "bytes_new_files", "bytes_removed", "total_files", "diff_parent", "warnings", "skipped", "summary", "timeout_minutes",
             "cancel_requested", "cancel_reason", "last_phase", "current_action", "progress_pct", "progress_bytes_done",
             "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_activity",
+            "progress_speed_bps", "progress_avg_bps", "progress_target",
             "log_age_seconds", "stalled",
         ]
 
@@ -415,7 +416,8 @@ class BackupRunSerializer(serializers.ModelSerializer):
 
         return livelog.telemetry({f: getattr(obj, f, None) for f in (
             "status", "started_at", "last_activity", "current_action", "progress_pct", "progress_bytes_done",
-            "progress_bytes_total", "progress_eta_seconds", "progress_files_done")})
+            "progress_bytes_total", "progress_eta_seconds", "progress_files_done",
+            "progress_speed_bps", "progress_avg_bps", "progress_target")})
 
     def get_log_age_seconds(self, obj):
         return self._tel(obj)["log_age_seconds"]

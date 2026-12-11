@@ -306,6 +306,9 @@ class BackupRun(models.Model):
     progress_bytes_total = models.BigIntegerField(null=True, blank=True)
     progress_eta_seconds = models.IntegerField(null=True, blank=True)
     progress_files_done = models.IntegerField(null=True, blank=True)
+    progress_speed_bps = models.BigIntegerField(null=True, blank=True)   # bytes/s over the runner's last sample window
+    progress_avg_bps = models.BigIntegerField(null=True, blank=True)     # bytes/s since the current target started
+    progress_target = models.CharField(max_length=200, blank=True, default="")   # the volume / path being backed up
     last_activity = models.DateTimeField(null=True, blank=True)   # last time the runner sent anything
     cancel_reason = models.CharField(max_length=200, blank=True, default="")   # who pressed Stop
     last_phase = models.CharField(max_length=200, blank=True, default="")
