@@ -215,6 +215,11 @@ class GetRunBackupRuns(APIView):
             ).exists():
                 results.append({"host": agent.hostname, "result": "already queued or running"})
                 continue
+            busy = logic.host_busy_run(agent.agent_id)
+            if busy is not None:
+                logic.logger.info("host %s already has run %s in progress, skipped", agent.hostname, busy.pk)
+                results.append({"host": agent.hostname, "result": f"host already has run {busy.pk} in progress, skipped"})
+                continue
             run = logic.new_run(job, agent, "manual")
             sent = logic.dispatch(run, agent)
             run.refresh_from_db()
@@ -970,6 +975,11 @@ class AgentCancel(APIView):
         run = _obj_for_token(request)
         if run is None or run.status not in ("dispatched", "running"):
             return Response({"detail": "invalid or expired token"}, status=403)
+        if isinstance(run, BackupRun):
+            try:   # one UPDATE by pk: no row lock held, never fails the poll
+                BackupRun.objects.filter(pk=run.pk).update(last_heartbeat=timezone.now())
+            except Exception:   # noqa: BLE001
+                logging.getLogger(__name__).warning("heartbeat write failed for run %s", run.pk, exc_info=True)
         cancel = bool(getattr(run, "cancel_requested", False))
         return Response({"cancel": cancel, "by": (getattr(run, "cancel_reason", "") or "") if cancel else ""})
 

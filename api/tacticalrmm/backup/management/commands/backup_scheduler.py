@@ -83,6 +83,10 @@ class Command(BaseCommand):
         self.expire(now)
         self.expire_reads(now)
         try:
+            logic.reap_runs(dry=self.dry, log=self.log)
+        except Exception as e:  # the reaper must never stop the scheduler
+            self.stderr.write(f"reaper failed: {e!r}")
+        try:
             self.validation_tick(now)
         except Exception as e:  # validation must never stop backups
             self.stderr.write(f"validation failed: {e!r}")
@@ -145,6 +149,10 @@ class Command(BaseCommand):
                     if BackupRun.objects.filter(
                         policy=job, agent_id=a.agent_id, status__in=["pending", "dispatched", "running"]
                     ).exists():
+                        continue
+                    busy = logic.host_busy_run(a.agent_id)
+                    if busy is not None:
+                        self.log(f"host {a.hostname} already has run {busy.pk} in progress, skipped")
                         continue
                     after = slot + timedelta(seconds=random.randint(0, max(0, job.jitter_seconds)))
                     logic.new_run(job, a, "schedule", dispatch_after=max(after, now))

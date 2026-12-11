@@ -310,6 +310,7 @@ class BackupRun(models.Model):
     progress_avg_bps = models.BigIntegerField(null=True, blank=True)     # bytes/s since the current target started
     progress_target = models.CharField(max_length=200, blank=True, default="")   # the volume / path being backed up
     last_activity = models.DateTimeField(null=True, blank=True)   # last time the runner sent anything
+    last_heartbeat = models.DateTimeField(null=True, blank=True)  # last GET /backup/agent/cancel/ poll (written by the endpoint only)
     cancel_reason = models.CharField(max_length=200, blank=True, default="")   # who pressed Stop
     last_phase = models.CharField(max_length=200, blank=True, default="")
     started_at = models.DateTimeField(null=True, blank=True)

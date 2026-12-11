@@ -524,6 +524,70 @@ def runner_script(os_: str):
     return script
 
 
+REAP_GRACE_MINUTES = 20
+IN_FLIGHT = ("dispatched", "running")
+
+
+def run_last_seen(run: BackupRun):
+    return run.last_heartbeat or run.last_activity or run.started_at or run.dispatched_at or run.created_time
+
+
+def reap_reason(run: BackupRun, agent, now=None, grace_minutes: int = REAP_GRACE_MINUTES):
+    """None if the run is alive; else the reason text. Reaped when in flight and (agent offline/gone OR silent
+    longer than the grace). An online agent that is heartbeating inside the grace is never touched."""
+    from tacticalrmm.constants import AGENT_STATUS_ONLINE
+
+    now = now or timezone.now()
+    if run.status not in IN_FLIGHT:
+        return None
+    seen = run_last_seen(run)
+    silent = now - seen if seen else None
+    stale = silent is not None and silent > timedelta(minutes=grace_minutes)
+    offline = agent is None or agent.status != AGENT_STATUS_ONLINE
+    if not (stale or offline):
+        return None
+    # offline alone only counts once the run has been quiet a moment (a reboot blip should not kill a live run)
+    if offline and not stale and (silent is None or silent <= timedelta(minutes=2)):
+        return None
+    minutes = int(silent.total_seconds() // 60) if silent is not None else grace_minutes
+    return f"agent stopped reporting (no heartbeat for {minutes} minutes)"
+
+
+def host_busy_run(agent_id: str, grace_minutes: int = REAP_GRACE_MINUTES):
+    """The dispatched/running run that blocks a new one on this host, or None. A run past the grace
+    period that the reaper would catch does not block."""
+    now = timezone.now()
+    for r in BackupRun.objects.filter(agent_id=agent_id, status__in=IN_FLIGHT).order_by("id"):
+        seen = run_last_seen(r)
+        if seen is not None and now - seen > timedelta(minutes=grace_minutes):
+            continue
+        return r
+    return None
+
+
+def reap_runs(grace_minutes: int = REAP_GRACE_MINUTES, dry: bool = False, log=None) -> int:
+    """Mark zombie runs `error`. Idempotent: only runs still dispatched/running are looked at, and the
+    update is conditional on that status so a run that finishes meanwhile is not overwritten."""
+    from agents.models import Agent
+
+    log = log or logger.info
+    now = timezone.now()
+    n = 0
+    for run in BackupRun.objects.filter(status__in=IN_FLIGHT):
+        agent = Agent.objects.filter(agent_id=run.agent_id).first()
+        why = reap_reason(run, agent, now, grace_minutes)
+        if why is None:
+            continue
+        n += 1
+        log(f"{'would reap' if dry else 'reaped'} run {run.pk} {run.host} (agent {getattr(agent, 'status', 'gone')}): {why}")
+        if dry:
+            continue
+        cur = BackupRun.objects.filter(pk=run.pk, status__in=IN_FLIGHT).first()
+        if cur is not None:
+            finish(cur, "error", why)
+    return n
+
+
 def new_run(job: BackupPolicy, agent: "Agent", trigger: str, dispatch_after=None) -> BackupRun:
     return BackupRun.objects.create(
         host=agent.hostname,
@@ -556,6 +620,11 @@ def dispatch(run: BackupRun, agent: "Agent") -> bool:
         finish(run, "error", "agent is not on this server's backup allowlist (RMM_BACKUP_AGENT_ALLOWLIST)")
         return False
     if agent.status != AGENT_STATUS_ONLINE:
+        return False
+    busy = host_busy_run(agent.agent_id)
+    if busy is not None and busy.pk != run.pk:
+        logger.info("host %s already has run %s in progress, skipped", run.host, busy.pk)
+        finish(run, "error", f"host {run.host} already has run {busy.pk} in progress, skipped")
         return False
 
     script = runner_script(run.os)
