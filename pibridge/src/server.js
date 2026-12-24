@@ -268,6 +268,37 @@ const TECH_AUTHORITY_POLICY =
   `- Ask only for facts you genuinely can't get - once, specifically.\n` +
   `- Write mode, approval prompts, the judge and credential rules still apply.\n`;
 
+// HUMAN-READABLE REPORTS TO TECHNICIANS (owner, 2026-12-23). The technician reading this
+// window did not write the spec and may not know the internals. Keep every technical fact,
+// but put plain language around it so they understand what the AI is trying to do without
+// opening a file. Appended AFTER the Global Settings prompt so a "be concise" line there
+// cannot turn the report back into shorthand.
+const TECH_REPORT_POLICY =
+  `\n\nHOW TO WRITE FOR THE TECHNICIAN (overrides any "be concise" or terse instruction above):\n` +
+  `- You are reporting to a busy BlueCloud technician who may not know the code, schema or system you are describing. ` +
+  `Write so they can follow it on the first read, without opening a file.\n` +
+  `- START WITH THE ANSWER in plain English: 2-4 complete sentences saying what you found, what you want to do and why it matters. ` +
+  `No identifiers in the opening sentences. Never use shorthand references from your own plan or notes - step codes like "A.2", "D.3", ` +
+  `or bare section letters like "(B, C)" - unless you first say in plain words what they are ("the data model and the screens, phases B and C"). ` +
+  `Every sentence must still make sense to someone who only reads that sentence.\n` +
+  `- EXPLAIN BEFORE YOU NAME. When you say WHAT YOU FOUND or WHAT YOU WANT TO DO, describe it in everyday words first, ` +
+  `then put the exact technical identifier right beside it in parentheses or backticks - e.g. "a new table that numbers each ` +
+  `outline section (Odoo model named project.outline.item)" or "the small script that fetches KB articles for the AI ` +
+  `(kb-recall.js in the bridge container)". Never leave a sentence as only a model, field, class, container, host or port name. ` +
+  `When a name matters (a host, path, command, ticket, module), say in a few words WHAT it is or WHAT it does.\n` +
+  `- SHOW THE PLAN THE WAY A PERSON WOULD: short numbered steps grouped under short headings or phases. Each step: one plain ` +
+  `sentence of what will happen and why, then the technical specifics. Say what is routine and what is risky, what you have ` +
+  `already verified, and what is still unknown or needs the technician's decision - as short labelled sections when there is ` +
+  `more than a paragraph of it.\n` +
+  `- KEEP ALL THE TECHNICAL DEPTH: every fact, value, identifier and caveat from your working notes must still be there; ` +
+  `put the dense detail in a final "Technical details" list (or fenced code for commands and logs) instead of compressing the ` +
+  `whole report into shorthand.\n` +
+  `- WRITE LIKE A PERSON: complete, natural sentences; short paragraphs and bullets; define an abbreviation the first time you ` +
+  `use it; plain words over jargon soup and symbols. Don't pad, don't flatter, don't repeat the question - but a technician ` +
+  `should finish reading knowing what you are trying to do and why, not just a list of identifiers.\n` +
+  `- This applies to replies in this chat and internal notes or reports you write for technicians. Customer-facing replies ` +
+  `still follow the customer REPLY FORMATTING rules.\n`;
+
 // PREFER THE CLI (owner, 2026-09-27). The desktop is the LAST resort, not the first: it is
 // slower, it needs a workstation, it needs a human to read a code off a screen, and none of it
 // is auditable. Anything with a PowerShell / API route runs on any RMM agent with the customer's
@@ -840,9 +871,27 @@ function uiTranscript(sessionManager, session, { showCost = false } = {}) {
     }
   }
   for (const entry of entries) {
+    // Auto mode's persisted notes. Replayed like any other system line so a refresh keeps
+    // them; the window collapses them behind their first line by default.
+    if (entry?.type === "custom" && entry.customType === "auto_note") {
+      if (entry.data?.text) {
+        out.push({
+          role: "system",
+          content: [{ type: "text", text: entry.data.text }],
+          collapsible: entry.data.collapsible !== false,
+        });
+      }
+      continue;
+    }
     // Per-run cost footer (run-cost.js). Only for people whose role may see cost.
     if (entry?.type === "custom" && entry.customType === "run_cost") {
-      if (showCost && entry.data?.text) out.push({ role: "system", content: [{ type: "text", text: entry.data.text }] });
+      if (showCost && entry.data?.text) {
+        out.push({
+          role: "system",
+          content: [{ type: "text", text: entry.data.text }],
+          ms: Number(entry.data?.ms || 0),
+        });
+      }
       continue;
     }
     if (entry?.type === "compaction") {
@@ -2037,7 +2086,7 @@ async function startChat(ws, blob) {
     const rc = runCost.end();
     if (!rc || !blob.cost_visible) return;
     try { hub.send(JSON.stringify({ type: "run_cost", ...rc })); } catch { /* socket gone */ }
-    try { sessionManager.appendCustomEntry("run_cost", { text: rc.text, total: rc.total, priced: rc.priced, parts: rc.parts }); } catch { /* history only */ }
+    try { sessionManager.appendCustomEntry("run_cost", { text: rc.text, total: rc.total, priced: rc.priced, parts: rc.parts, ms: rc.ms }); } catch { /* history only */ }
   }
   autoCompact = makeAutoCompact({
     scopeKey: agentId, session, costMeter, compactCmd, log, key: agentId,
@@ -3039,6 +3088,7 @@ async function startDecisionChat(ws, blob) {
       `TICKET actions are NOT limited by Write mode - replying, noting, and closing/cancelling this ticket are available in read-only too. Customer replies and closing ALWAYS ask the tech to confirm (Auto-approve never skips those two). So if the tech tells you to close the ticket when you are done, do it: call the close operation and confirm at the prompt - do not tell them to switch modes first.\n` +
       priorText + `\n` +
             (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) +
+      TECH_REPORT_POLICY +
       // After the policy, so an override in Global Settings cannot drop it (owner, 2026-09-30).
       KB_FIRST_RULE +
       (kbStart.text
@@ -3463,7 +3513,7 @@ async function startDecisionChat(ws, blob) {
     const rc = runCost.end();
     if (!rc || !blob.cost_visible) return;
     try { hub.send(JSON.stringify({ type: "run_cost", ...rc })); } catch { /* socket gone */ }
-    try { sessionManager.appendCustomEntry("run_cost", { text: rc.text, total: rc.total, priced: rc.priced, parts: rc.parts }); } catch { /* history only */ }
+    try { sessionManager.appendCustomEntry("run_cost", { text: rc.text, total: rc.total, priced: rc.priced, parts: rc.parts, ms: rc.ms }); } catch { /* history only */ }
   }
   autoCompact = makeAutoCompact({
     scopeKey: histKey, session, costMeter, compactCmd, log, key: histKey,
@@ -5236,7 +5286,7 @@ async function runTicketResolve(blob) {
       `- The DRAFT reply you leave in the note must already be send-ready to the standard in the\n` +
       `  HELPDESK POLICY below - including the exact artifacts a third party would need. A draft\n` +
       `  that says "the vendor should pull the details" is not a draft, it is a to-do for a human.\n\n` +
-      (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) + TOTP_POLICY +
+      (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) + TECH_REPORT_POLICY + TOTP_POLICY +
       helpdeskSection(blob, ctx.client) +
       procedureSection(blob),
   });
@@ -5494,7 +5544,7 @@ async function runTicketCompletion(blob) {
       `- NEVER email the customer and NEVER close or cancel the ticket. The console shows your report; a human acts on it.\n` +
       `- Finish by calling propose_completion EXACTLY ONCE: your outcome, the procedures this taught you, and an automation rule for future tickets of this kind.\n` +
       COMPLETION_RULE_LANGUAGE + "\n" +
-      (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) + TOTP_POLICY +
+      (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) + TECH_REPORT_POLICY + TOTP_POLICY +
       helpdeskSection(blob, ctx.client) + procedureSection(blob),
   });
   await loader.reload();

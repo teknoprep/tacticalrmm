@@ -25,6 +25,10 @@ const money = (n) => (n >= 0.01 || n === 0 ? `$${n.toFixed(2)}` : `$${n.toFixed(
 
 export function makeRunCost({ meter, groupState }) {
   let base = null;
+  // Wall-clock the turn actually took, from begin() (prompt accepted) to end() (the cost
+  // footer). Persisted on the run_cost custom entry so the chat's cost box can show the
+  // AI's total working time for the conversation after a refresh or on another device.
+  let startedAt = 0;
   const snap = () => {
     const s = meter.snapshot();
     const d = s.desktop || { calls: 0, turns: 0, cost: 0 };
@@ -41,13 +45,15 @@ export function makeRunCost({ meter, groupState }) {
     };
   };
   return {
-    begin() { base = snap(); },
+    begin() { base = snap(); startedAt = Date.now(); },
     /** @returns {null | {total, priced, parts:[{model,role,label,cost,turns}], text}} */
     end() {
       if (!base) return null;
       const now = snap();
       const b = base;
       base = null;
+      const ms = startedAt ? Math.max(0, Date.now() - startedAt) : 0;
+      startedAt = 0;
       const labels = roleLabels(groupState?.current);
       const parts = Object.keys(now.cost_by)
         .map((k) => {
@@ -76,7 +82,7 @@ export function makeRunCost({ meter, groupState }) {
         : "";
       const text = `\u{1F4B2} This run: ${money(total)}${breakdown}${desktopNote}` +
         (now.priced ? "" : " (some usage is unpriced, so the real figure is higher)");
-      return { total: Number(total.toFixed(6)), priced: now.priced, parts, text,
+      return { total: Number(total.toFixed(6)), priced: now.priced, parts, text, ms,
                desktop: { calls: dCalls, cost: Number(dCost.toFixed(6)), session: Number(now.desktop_cost.toFixed(6)) } };
     },
   };
