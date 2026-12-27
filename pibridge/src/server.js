@@ -63,6 +63,7 @@ import { presenceFrame, mayAnswerApproval } from "./live-presence.js";
 import { makeAttachmentIntake, composePrompt, ATTACH_LIMITS } from "./attachments.js";
 import { KB_FIRST_RULE, kbRecall, kbRecallBlock } from "./kb-recall.js";
 import { createKbGuard, fileBudget } from "./kb-guard.js";
+import { makeLocalBrowser, makeLocalBrowserTools, makeBrowserPanel, localBrowserPromptSection } from "./local-browser.js";
 
 // The pi version THIS process actually loaded, read ONCE at startup. That is the whole point:
 // it must NOT move when `npm install` swaps the package on disk. A runtime update is only real
@@ -129,6 +130,11 @@ void uninstallLiveness;
 function log(...a) {
   console.log(new Date().toISOString(), ...a);
 }
+
+// Shared live browser: one headless Chromium behind the bridge, one isolated context per
+// chat, streamed to the Browser panel and usable by the AI tools. Empty PI_BROWSER_URL
+// leaves the feature off without breaking anything.
+const localBrowser = makeLocalBrowser({ baseUrl: process.env.PI_BROWSER_URL || "", log });
 
 // KB write budget (docs/KB-WRITE-GUARD.md G): hourly stamps survive a restart.
 const kbBudget = fileBudget(nodePath.join(CONFIG.sessionsRoot, "kb-write-budget.json"));
@@ -1404,6 +1410,13 @@ async function startChat(ws, blob) {
       windowMemory.rememberSwitch(agentId, name, value, actor?.user || blob.username || ""),
   });
   tools.push(queue.tool);
+  // Shared live browser tools (local-browser.js). createAgentSession is called below; the
+  // closures read `hub` after it exists, exactly like the queue tool's send closure.
+  tools.push(...makeLocalBrowserTools({
+    browser: localBrowser,
+    key: () => hub.key,
+    onOpen: () => { try { hub.send(JSON.stringify({ type: "browser_show" })); } catch { /* gone */ } },
+  }));
 
   // Resource loader for system prompt override
   const loader = new DefaultResourceLoader(attachGroupToLoader({
@@ -1416,6 +1429,7 @@ async function startChat(ws, blob) {
       // Read every turn, so switching desktop control on/off changes the prompt at once.
       desktopPolicySection({ operator: desktop.policy }) +
       operatorPromptSection(desktop.policy) +
+      localBrowserPromptSection() +
       queuePromptSection(),
   }, groupState));
   await loader.reload();
@@ -1532,6 +1546,15 @@ async function startChat(ws, blob) {
     },
   });
   hub.presenceFrameFor = (forWs) => presenceFrame(hub.presence, forWs);
+  // Browser panel for THIS conversation. Frames are sent on the normal hub socket; the
+  // page lives in local-browser.js keyed by hub.key, so AI tool calls and the technician
+  // see the same cookies and page.
+  const browserPanel = makeBrowserPanel({
+    browser: localBrowser,
+    key: () => hub.key,
+    emit: (frame) => { try { hub.send(JSON.stringify(frame)); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, hub.key),
+  });
   // ADMIN CAPABILITY GRANTS, APPLIED LIVE (owner, 2026-09-27). An admin can hand this window a
   // capability for ONE device (core/session_caps.py) without the technician reopening it: the RMM
   // pushes the resolved permissions to /pi/grants, which calls this. Only the "may" flags move -
@@ -1978,6 +2001,7 @@ async function startChat(ws, blob) {
       // images at all. The caps come from the bridge so the UI can never offer something
       // the server will then refuse; the UI re-checks images on every model_changed.
       attachments: attachReady(model),
+      browser_panel: localBrowser.enabled(),
       operator_enabled: !!(desktop.policy && desktop.policy.enabled),
       operator_machines: (desktop.policy && desktop.policy.machines) || [],
       // AI desktop control: this chat's own computers and whether each is on; desktop_allowed =
@@ -2289,6 +2313,7 @@ async function startChat(ws, blob) {
     try {
       if (await remote?.handleBrowser(msg)) return;
       if (await queue.handle(msg, who)) return;
+      if (await browserPanel.handle(msg)) return;
       switch (msg.type) {
         case "compact_cancel":
           // The window's Cancel button on the Summarizing overlay (owner, 2026-09-30).
@@ -3098,6 +3123,7 @@ async function startDecisionChat(ws, blob) {
       procedureSection(blob) +
       desktopPolicySection(blob) +
       (lazyOn("desktop") ? "" : operatorPromptSection(blob.operator)) +
+      localBrowserPromptSection() +
       queuePromptSection()),
   }, groupState));
   await loader.reload();
@@ -3130,6 +3156,13 @@ async function startDecisionChat(ws, blob) {
       windowMemory.rememberSwitch(histKey, name, value, actor?.user || blob.username || ""),
   });
   tools.push(queue.tool);
+  // Shared live browser tools (local-browser.js). createAgentSession is called below; the
+  // closures read `hub` after it exists, exactly like the queue tool's send closure.
+  tools.push(...makeLocalBrowserTools({
+    browser: localBrowser,
+    key: () => hub.key,
+    onOpen: () => { try { hub.send(JSON.stringify({ type: "browser_show" })); } catch { /* gone */ } },
+  }));
 
   // Persist per ticket: resume the latest session for this ticket if one exists.
   let sessionManager;
@@ -3187,6 +3220,15 @@ async function startDecisionChat(ws, blob) {
     },
   });
   hub.presenceFrameFor = (forWs) => presenceFrame(hub.presence, forWs);
+  // Browser panel for THIS conversation. Frames are sent on the normal hub socket; the
+  // page lives in local-browser.js keyed by hub.key, so AI tool calls and the technician
+  // see the same cookies and page.
+  const browserPanel = makeBrowserPanel({
+    browser: localBrowser,
+    key: () => hub.key,
+    emit: (frame) => { try { hub.send(JSON.stringify(frame)); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, hub.key),
+  });
   // ADMIN CAPABILITY GRANTS, APPLIED LIVE (owner, 2026-09-27). An admin can hand this window a
   // capability for ONE ticket (core/session_caps.py) without the technician reopening it: the RMM
   // pushes the resolved permissions to /pi/grants, which calls this. Only the "may" flags move -
@@ -3655,6 +3697,7 @@ async function startDecisionChat(ws, blob) {
     context_window: Number(model?.contextWindow || 0),
     // Same composer as the device chat, so the same caps and the same vision check.
     attachments: attachReady(model),
+    browser_panel: localBrowser.enabled(),
     operator_enabled: !!(blob.operator && blob.operator.enabled),
     operator_machines: (blob.operator && blob.operator.machines) || [],
     // A cleared transcript suppresses the ticket's prior thread too - the whole point
@@ -3841,6 +3884,7 @@ async function startDecisionChat(ws, blob) {
     try {
       if (await remote?.handleBrowser(msg)) return;
       if (await queue.handle(msg, who)) return;
+      if (await browserPanel.handle(msg)) return;
       switch (msg.type) {
         case "compact_cancel":
           // The window's Cancel button on the Summarizing overlay (owner, 2026-09-30).
@@ -7053,8 +7097,41 @@ const server = http.createServer(async (req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 let activeSessions = 0;
 
+// Separate pop-out browser window: the token was minted by browser_popout for one page and
+// carries no chat authority - it only replays frames and forwards input to that same page.
+async function attachBrowserPopout(ws, key) {
+  let unsub = null;
+  const send = (frame) => { try { ws.send(JSON.stringify(frame)); } catch { /* gone */ } };
+  // Register the listener BEFORE awaiting the page: the pop-out window sends its initial
+  // resize as soon as the socket opens, and that frame must not be missed.
+  ws.on("message", async (raw) => {
+    let msg; try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!String(msg?.type || "").startsWith("browser_")) return;
+    if (msg.type === "browser_close") { try { ws.close(); } catch {} return; }
+    try { await localBrowser.applyAction(key, msg); }
+    catch (e) { send({ type: "browser_state", error: String(e?.message || e) }); }
+  });
+  ws.on("close", () => { if (unsub) { try { unsub(); } catch {} } });
+  ws.on("error", () => {});
+  try { unsub = await localBrowser.subscribe(key, send); }
+  catch (e) { send({ type: "browser_state", error: String(e?.message || e) }); }
+}
+
 server.on("upgrade", async (req, socket, head) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
+  const popout = url.pathname.match(/^\/pi\/browser\/([^/]+)\/?$/);
+  if (popout) {
+    const entry = localBrowser.lookupPopout(popout[1]);
+    if (!entry) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      attachBrowserPopout(ws, entry.key).catch(() => {});
+    });
+    return;
+  }
   const m = url.pathname.match(/^\/pi\/ws\/([^/]+)\/?$/);
   const token = m ? m[1] : url.searchParams.get("token");
   if (!token) {
