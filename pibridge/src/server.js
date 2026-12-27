@@ -2320,27 +2320,19 @@ async function startChat(ws, blob) {
           // the operator already has the rejection notice and nothing is left to ask.
           if (!text && !att.images.length) break;
           // TYPED WHILE IT IS WORKING = A STEER; TYPED WHILE IDLE = A NEW PROMPT (owner,
-          // 2026-09-30). The window sends "steer" itself while it knows a turn is running;
-          // this covers a prompt that crossed with the start of one. `running()` is the
-          // bridge's own notion: it also covers the gap BETWEEN runs (post-turn recovery,
-          // stall-continue, the queue chaining the next item) where the SDK cannot take a
-          // steer and a plain prompt() threw "Agent is already processing a prompt" and lost
-          // the words. In that gap the message goes on the queue as "next" instead.
+          // 2026-09-30). `running()` covers the whole turn, including the gaps between
+          // model runs (recovery, auto-continue, stall-continue). The SDK's steer queue
+          // accepts a message there too and drains it at the start of the next model run,
+          // so a message typed while the window is working ALWAYS rides the running turn
+          // instead of becoming a pending queue item.
           if (running()) {
-            if (session.isStreaming) {
-              techSaid.push({ at: new Date().toISOString(), text: String(msg.message || "") });
-              // Typed into the running turn while the assistant has a question open = the answer
-              // (same rule as a prompt typed while idle); clears the card instead of leaving it.
-              queue.noteOperatorReply(msg.message, who);
-              queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-              await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
-              break;
-            }
-            if (queue.addTyped(text, who, att.images)) {
-              announce("Queued - the assistant is finishing a step; this runs as soon as it does.");
-              hub.send(JSON.stringify({ type: "queued_instead", text }));
-              break;
-            }
+            techSaid.push({ at: new Date().toISOString(), text: String(msg.message || "") });
+            // Typed into the running turn while the assistant has a question open = the answer
+            // (same rule as a prompt typed while idle); clears the card instead of leaving it.
+            queue.noteOperatorReply(msg.message, who);
+            queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
+            await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
+            break;
           }
           await runPrompt(text, att.images, "browser", who);
           // The turn has settled (prompt() resolves only then). If Auto-Next is on and
@@ -2352,16 +2344,10 @@ async function startChat(ws, blob) {
           const att = await takeAttachments(msg);
           const text = composePrompt(msg.message, att.text);
           if (!text && !att.images.length) break;
-          // Only a STREAMING session can take a steer. Between runs it is queued as "next";
-          // with nothing running at all it is simply a new prompt (see case "prompt").
-          if (!session.isStreaming) {
-            if (running()) {
-              if (queue.addTyped(text, who, att.images)) {
-                announce("Queued - the assistant is finishing a step; this runs as soon as it does.");
-                hub.send(JSON.stringify({ type: "queued_instead", text }));
-              }
-              break;
-            }
+          // A steer is accepted for the whole busy turn, including the gap between model
+          // runs (the SDK drains its steering queue when the next run starts). Only with
+          // nothing running is it a fresh prompt (see case "prompt").
+          if (!running()) {
             await runPrompt(text, att.images, "browser", who);
             await queue.advance("turn settled");
             break;
@@ -3882,25 +3868,18 @@ async function startDecisionChat(ws, blob) {
           // Every attachment refused and nothing typed: the operator already has the
           // rejection notice, so do not send an empty turn to the model.
           if (!text && !att.images.length) break;
-          // Same rule as the device chat: working + streaming = steer; working but between
-          // runs = queued as "next" (a plain prompt() would throw and lose the words);
-          // idle = a new prompt.
+          // Same rule as the device chat: a message typed while the turn is busy is a
+          // STEER for the whole turn, including the gap between model runs; only an idle
+          // window gets a new prompt.
           if (running()) {
-            if (session.isStreaming) {
-              techSaid.push({ at: new Date().toISOString(), text: String(msg.message || "") });
-              work.humanTurn();
-              // Typed into the running turn while the assistant has a question open = the answer
-              // (same rule as a prompt typed while idle); clears the card instead of leaving it.
-              queue.noteOperatorReply(msg.message, who);
-              queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-              await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
-              break;
-            }
-            if (queue.addTyped(text, who, att.images)) {
-              announce("Queued - the assistant is finishing a step; this runs as soon as it does.");
-              hub.send(JSON.stringify({ type: "queued_instead", text }));
-              break;
-            }
+            techSaid.push({ at: new Date().toISOString(), text: String(msg.message || "") });
+            work.humanTurn();
+            // Typed into the running turn while the assistant has a question open = the answer
+            // (same rule as a prompt typed while idle); clears the card instead of leaving it.
+            queue.noteOperatorReply(msg.message, who);
+            queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
+            await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
+            break;
           }
           await runPrompt(text, att.images, "browser", who);
           await queue.advance("turn settled");
@@ -3910,14 +3889,7 @@ async function startDecisionChat(ws, blob) {
           const att = await takeAttachments(msg);
           const text = composePrompt(msg.message, att.text);
           if (!text && !att.images.length) break;
-          if (!session.isStreaming) {
-            if (running()) {
-              if (queue.addTyped(text, who, att.images)) {
-                announce("Queued - the assistant is finishing a step; this runs as soon as it does.");
-                hub.send(JSON.stringify({ type: "queued_instead", text }));
-              }
-              break;
-            }
+          if (!running()) {
             await runPrompt(text, att.images, "browser", who);
             await queue.advance("turn settled");
             break;
