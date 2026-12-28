@@ -48,6 +48,37 @@ test("an admin who takes over gets THEIR OWN permissions; handing back restores 
   hub.dispose("test");
 });
 
+test("the write-mode ceiling follows the driver when the seat moves", () => {
+  const tierTech = { username: "zohaib", user_display: "Zohaib", mutate_allowed: true, write_tier_max: "config", caps_granted: [] };
+  const tierAdmin = { username: "chris", user_display: "Chris", is_superuser: true, mutate_allowed: true, write_tier_max: "full", caps_granted: [] };
+  const { hub, calls } = hubWithSpy("decision:TICKET/65891::s3");
+  hub.permsDriver = "zohaib";
+  const a = sock("zohaib"), b = sock("chris");
+  hub.attach(a, tierTech);
+  hub.attach(b, tierAdmin);
+
+  hub.takeover(b);
+  assert.equal(calls[0].who, "chris");
+  assert.equal(calls[0].perms.write_tier_max, "full", "admin ceiling not clamped to opener's config");
+
+  hub.grantDrive(b, "zohaib");
+  assert.equal(calls[1].who, "zohaib");
+  assert.equal(calls[1].perms.write_tier_max, "config");
+  hub.dispose("test");
+});
+
+test("a held /pi/grants push keeps write_tier_max until the technician drives", () => {
+  const { hub, calls } = hubWithSpy("decision:TICKET/65892::s4");
+  hub.permsDriver = "chris";
+  const a = sock("chris"), b = sock("sean");
+  hub.attach(a, admin);
+  hub.attach(b, tech);
+  hub.notePerms("sean", { mutate_allowed: true, write_tier_max: "config" }, ["write"], { write: true });
+  hub.grantDrive(a, "sean");
+  assert.equal(calls[0].perms.write_tier_max, "config");
+  hub.dispose("test");
+});
+
 test("a grant for a tech who is not driving is held and applied (with its switch) when they drive", () => {
   const { hub, calls } = hubWithSpy("decision:TICKET/2::s2");
   hub.permsDriver = "chris";

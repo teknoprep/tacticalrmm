@@ -48,14 +48,16 @@ async function setup({ verifyImpl, groups = GROUPS } = {}) {
     }
     return { ok: false, status: 401, reason: "bad" };
   });
-  const relay = makeRelay({ log: () => {}, piRuntime, verify, ledger: (row) => ledgerRows.push(row) });
+  const workSeen = [];
+  const relay = makeRelay({ log: () => {}, piRuntime, verify, ledger: (row) => ledgerRows.push(row),
+    work: { observe: (o) => workSeen.push(o) } });
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     if (!(await relay.handle(req, res, url))) { res.writeHead(404); res.end(); }
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${server.address().port}/pi/relay/v1`;
-  return { core, seen, ledgerRows, verifyCalls, relay, server, base, close: () => new Promise((r) => server.close(r)) };
+  return { core, seen, ledgerRows, workSeen, verifyCalls, relay, server, base, close: () => new Promise((r) => server.close(r)) };
 }
 
 const auth = (u = USER, k = KEY) => ({ Authorization: "Basic " + Buffer.from(`${u}:${k}`).toString("base64") });
@@ -248,5 +250,27 @@ test("document endpoint: auth required, and an unconfigured bridge refuses hones
 
     const bad = await fetch(`${s.base}/document`, { method: "POST", headers: auth(), body: "{not json" });
     assert.equal(bad.status, 400);
+  } finally { await s.close(); }
+});
+
+test("stream: every request that reached a model is handed to the work ledger (PI addon time)", async () => {
+  const s = await setup();
+  s.core.setResponses([fauxAssistantMessage([fauxText("ok")])]);
+  try {
+    const r = await post(s.base, { protocol: 2, group: "coding", role: "orchestrator", context: ctx, options: { sessionId: "pi-sess-1" } });
+    await ndjson(r);
+    assert.equal(s.workSeen.length, 1);
+    const w = s.workSeen[0];
+    assert.equal(w.auth.user.username, "sean");
+    assert.equal(w.group, "coding");
+    assert.equal(w.role, "orchestrator");
+    assert.equal(w.piSessionId, "pi-sess-1");
+    assert.equal(w.model, "fauxrelay/m1");
+    assert.equal(w.messages.length, 1);
+    assert.ok(Number.isFinite(w.cost));
+    // A refused request (unknown role) never reached a model: no time, no cost.
+    const bad = await post(s.base, { protocol: 2, group: "coding", role: "nope", context: ctx });
+    assert.equal(bad.status, 404);
+    assert.equal(s.workSeen.length, 1);
   } finally { await s.close(); }
 });

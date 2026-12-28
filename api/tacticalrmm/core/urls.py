@@ -49,6 +49,10 @@ urlpatterns = [
     # Pi.dev AI providers & models
     path("ai/providers/", views.GetAddAIProvider.as_view()),
     path("ai/providers/<int:pk>/", views.UpdateDeleteAIProvider.as_view()),
+    # Claude API key rotation: the key pool, and "Sync now" (see core/ai_key_rotation.py)
+    path("ai/providers/<int:pk>/keys/", views.GetAddAIProviderKeys.as_view()),
+    path("ai/provider-keys/<int:pk>/", views.UpdateDeleteAIProviderKey.as_view()),
+    path("ai/key-rotation/run/", views.RunAIKeyRotation.as_view()),
     path("ai/available-models/", views.AIAvailableModels.as_view()),
     path("ai/native-providers/", views.AINativeProviders.as_view()),
     # pi relay (2026-09-27) - see core/relay.py

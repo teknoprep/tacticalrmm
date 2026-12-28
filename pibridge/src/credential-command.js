@@ -43,10 +43,22 @@ async function scriptId(shell) {
 const hex = (s) => Buffer.from(String(s ?? ""), "utf8").toString("hex");
 
 // Printing the secret on purpose. The scrubber would catch it anyway; refusing says why.
+// 2026-12-10 (TICKET/65219). Two false positives refused a config pull six times:
+//   - "PI_PASS, then a > anywhere later on the line": `plink -pw $env:PI_PASS host cmd 2>$null`
+//     was read as saving the password. A redirect now counts only when it is applied to the
+//     password itself ("$PI_PASS" > file).
+//   - an SSH_ASKPASS helper written with Set-Content whose body is the LITERAL text
+//     '$env:PI_PASS' (single-quoted: PowerShell does not expand it) reads the variable at run
+//     time; the password never reaches the disk. A cmdlet writing the EXPANDED value
+//     (Set-Content -Value $env:PI_PASS / "$env:PI_PASS") is still refused.
+// A Super Admin can lift this check with /unguard (guard-bypass.js); the output scrubber below
+// is never lifted.
 const PRINTS_SECRET = new RegExp(
   "\\b(echo|printf|print|write-host|write-output|out-host|cat|tee)\\b[^|;&\\n]*\\$\\{?(env:)?PI_PASS" +
+  "|\\b(set-content|add-content|out-file|tee-object|writealltext|appendalltext|writealllines)\\b[^|;&\\n']*\\$\\{?(env:)?PI_PASS" +
   "|\\bprintenv\\b|(^|[;&|]\\s*)env\\s*($|[;&|])|(^|[;&|]\\s*)set\\s*($|[;&|])|\\bexport\\s+-p\\b|\\bdeclare\\s+-x\\b" +
-  "|\\b(get-childitem|gci|dir|ls)\\s+env:|\\$env:PI_PASS\\s*($|[;|>])|\\bPI_PASS\\b[^\\n]*>\\s*[^&\\s]", "i");
+  "|\\b(get-childitem|gci|dir|ls)\\s+env:|\\$env:PI_PASS[\"']?\\s*($|[;|>])" +
+  "|\\$\\{?PI_PASS\\}?[\"']?\\s*\\d?>>?\\s*(?!&|\\$null\\b|/dev/null\\b|nul\\b)\\S", "i");
 const CRED_STORE = /partner[._]secure[._]note|shared[._]totp|secure_note|res_users_apikeys/i;
 // An API call that writes. mutatingMatch knows shell commands, not HTTP verbs.
 const HTTP_WRITE = /(-X|--request)\s*['"]?(POST|PUT|PATCH|DELETE)\b|--data(-raw|-binary|-urlencode)?\b|\s-d\s|-Method\s+['"]?(Post|Put|Patch|Delete)\b|--json\b/i;
@@ -71,7 +83,10 @@ function scrub(raw, login) {
  * @param authorizerRef () => authorizer | null
  * @param mutatingMatch (command, isWindows) => string|null
  */
-export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRef, mutatingMatch, ticketRef = "" }) {
+/**
+ * @param guardBypass { active(): grant|null, used(summary) } | null - "/unguard" (guard-bypass.js)
+ */
+export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRef, mutatingMatch, ticketRef = "", guardBypass = null }) {
   const t = (s) => ({ content: [{ type: "text", text: s }], details: {} });
   return {
     name: "run_device_command_with_credential",
@@ -94,7 +109,14 @@ export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRe
       const shell = String(p.shell || "bash").toLowerCase() === "powershell" ? "powershell" : "bash";
       const cmd = String(p.command || "");
       if (!/PI_(PASS|USER|URL)/.test(cmd)) return t("This command does not use $PI_USER/$PI_PASS/$PI_URL - run it with run_device_command instead.");
-      if (PRINTS_SECRET.test(cmd)) return t("BLOCKED - the command would print or save the password. Pass $PI_PASS straight to the program that needs it (login flag, curl body) and never echo, log or write it.");
+      let bypassed = false;
+      if (PRINTS_SECRET.test(cmd)) {
+        if (!guardBypass?.active?.()) {
+          return t("BLOCKED - the command would print or save the password. Pass $PI_PASS straight to the program that needs it (login flag, curl body) and never echo, log or write it." +
+            (guardBypass ? " If the technician wants it this way anyway, a Super Admin holding this window can type /unguard to lift this one check for 30 minutes (the output stays scrubbed). Tell them that; do not retry until they say it is lifted." : ""));
+        }
+        bypassed = true;
+      }
       if (CRED_STORE.test(cmd)) return t("BLOCKED - that touches the credential store directly. Name the row in company/label instead.");
       if (!hd) return t("The IT Notebook is not available in this window.");
 
@@ -127,6 +149,7 @@ export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRe
       // 3. Run it.
       const sid = await scriptId(shell).catch(() => null);
       if (!sid) return t(`The runner script "${SCRIPT_NAMES[shell]}" is missing in TRMM - tell the technician.`);
+      if (bypassed) { try { guardBypass.used(`${p.agent_id} "${login.label}" (${login.company}): ${cmd}`); } catch { /* a note must not cost the run */ } }
       const timeout = p.timeout && p.timeout > 0 ? Math.min(Number(p.timeout), 600) : 60;
       try {
         const out = await trmm.runScript(p.agent_id, {
@@ -135,7 +158,7 @@ export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRe
         }, { signal });
         const raw = typeof out === "string" ? out : JSON.stringify(out);
         const clean = scrub(raw, login);
-        return t(`[ran with the stored login "${login.label}" (${login.company}); password never shown]\n` +
+        return t(`[ran with the stored login "${login.label}" (${login.company}); password never shown${bypassed ? "; credential guard lifted by a Super Admin (/unguard)" : ""}]\n` +
           (clean.length > 20000 ? clean.slice(0, 20000) + `\n...[${clean.length - 20000} more chars]` : clean));
       } catch (e) {
         return t("run_device_command_with_credential failed: " + scrub(String(e?.message || e), login));

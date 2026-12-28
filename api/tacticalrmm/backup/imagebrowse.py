@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import posixpath
 import re
@@ -32,8 +33,10 @@ from datetime import timedelta
 
 from django.utils import timezone
 
-from . import logic
+from . import logic, winimgmounter
 from .models import BrowseRequest, ImageSession, RestoreJob, StorageBackend, ValidationHost
+
+logger = logging.getLogger(__name__)
 
 EXTRACT_TAG = "rmm-extract"
 EXTRACT_HOST = "rmm-extract"          # restic --host of every extract snapshot (never an agent's host name)
@@ -161,10 +164,26 @@ def finish_session(s: ImageSession, status: str, message: str = "") -> None:
     if message:
         s.error = message[:4000]
     s.save(update_fields=["status", "error"])
+    if status in ("expired", "error", "cancelled"):
+        unmount_winimg(s)
     for br in BrowseRequest.objects.filter(image_session=s, status__in=["pending", "dispatched"]):
         logic.finish_browse(br, "error", f"the image session ended ({status}): {message or status}"[:500])
     for job in RestoreJob.objects.filter(image_session=s, status="extracting"):
         logic.finish_restore(job, "error", f"the image session ended before the files were copied out ({status}): {message}"[:2000])
+
+
+def unmount_winimg(s: ImageSession) -> None:
+    """End the mounter session of a winimg image session (idempotent; a mounter that is down is not fatal: it
+    reaps its own idle sessions)."""
+    if s.engine != "winimg" or not s.mounter_session_id:
+        return
+    try:
+        winimgmounter.unmount(s.mounter_session_id)
+    except winimgmounter.MounterError as e:
+        if not e.unknown_session:
+            logger.warning("winimg unmount of image session %s failed: %s", s.id, e)
+    s.mounter_session_id = ""
+    s.save(update_fields=["mounter_session_id"])
 
 
 def cancel_session(s: ImageSession) -> bool:
@@ -221,10 +240,10 @@ def pick_host(host_id=None) -> ValidationHost | None:
     return None
 
 
-def new_session(*, backend, source_agent_id, snapshot_id, image_path, host, user) -> ImageSession:
+def new_session(*, backend, source_agent_id, snapshot_id, image_path, host, user, engine="proxmox") -> ImageSession:
     s = ImageSession.objects.create(
         backend=backend, source_agent_id=source_agent_id, snapshot_id=snapshot_id, image_path=image_path,
-        exec_host=host, requested_by=user,
+        exec_host=host, requested_by=user, engine=engine,
     )
     s.expires_at = s.created_time + timedelta(hours=ImageSession.HARD_CAP_HOURS)
     s.token = secrets.token_hex(32)
@@ -335,13 +354,20 @@ def validate_imagefiles_restore(*, session: ImageSession, backend, image_path, p
         raise logic.RestoreValidationError("the image session belongs to another location")
     if image_path != session.image_path:
         raise logic.RestoreValidationError("image_path does not belong to this session's snapshot")
-    if overwrite is True:
-        raise logic.RestoreValidationError("files from an image are restored to a new folder, never over the originals")
+    if overwrite not in (True, False, None):
+        raise logic.RestoreValidationError("overwrite must be true or false")
+    for p in paths if isinstance(paths, list) else []:
+        # same guard as browsing: the path must stay inside the image
+        if not isinstance(p, str) or resolve_under("/img", p) is None:
+            raise logic.RestoreValidationError(f"path is not a valid path inside the image: {str(p)[:200]!r}")
+    if overwrite is True and not (isinstance(target_path, str) and target_path.strip()):
+        raise logic.RestoreValidationError("overwrite needs a destination folder; files are never put over the originals")
     clean = logic.validate_restore(
-        snapshot_id=session.snapshot_id, kind="files", paths=paths, target_path=target_path, overwrite=False,
+        snapshot_id="0" * 64 if session.engine == "winimg" else session.snapshot_id, kind="files", paths=paths, target_path=target_path, overwrite=False,
         confirm=None, hostname=hostname, os_=os_, listed_paths=listed_paths,
     )
     clean["kind"] = "imagefiles"
+    clean["overwrite"] = overwrite is True   # only inside the chosen destination folder; the agent keeps existing files when false
     return clean
 
 
@@ -396,6 +422,8 @@ def dispatch_session(s: ImageSession, agent=None) -> bool:
     from agents.models import Agent
     from tacticalrmm.constants import AGENT_STATUS_ONLINE
 
+    if s.engine == "winimg":
+        return _dispatch_winimg(s)
     host = s.exec_host
     if host is None or not host.enabled:
         finish_session(s, "error", "the Proxmox host was deleted or disabled")
@@ -424,6 +452,44 @@ def dispatch_session(s: ImageSession, agent=None) -> bool:
         env_vars=[f"RMM_BACKUP_API={logic.api_base_url()}", f"RMM_BACKUP_TOKEN={s.token}"],
     )
     return True
+
+
+def _dispatch_winimg(s: ImageSession) -> bool:
+    """Mount the image through the winimg mounter service: no agent, no SSH, no keys here. image_path is the
+    manifest ('latest' or a manifest key). Ready at once, or an error the operator sees (409 = mounter busy)."""
+    try:
+        out = winimgmounter.mount(s.image_path or "latest")
+    except winimgmounter.MounterError as e:
+        finish_session(s, "error", "the image mounter is busy with another session; try again shortly" if e.busy else str(e))
+        return False
+    s.mounter_session_id = out["session_id"][:64]
+    size = out.get("size")
+    s.scratch_bytes = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0
+    s.status = "ready"
+    s.last_used_at = timezone.now()
+    s.save(update_fields=["mounter_session_id", "scratch_bytes", "status", "last_used_at"])
+    touch(s)
+    return True
+
+
+def winimg_repo_url(backend: StorageBackend, key) -> str | None:
+    """restic repository of `key` on `backend` as the mounter needs it (S3 only; None = not supported)."""
+    if backend.provider != "s3":
+        return None
+    join = lambda *ps: "/".join(p.strip("/") for p in ps if p and p.strip("/"))  # noqa: E731
+    ep = (backend.endpoint or "").strip() or f"https://s3.{backend.region or 'us-east-1'}.amazonaws.com"
+    return f"s3:{ep.rstrip('/')}/{join(backend.share, backend.path, key.repo_path)}"
+
+
+def winimg_extract(job: RestoreJob, target_key) -> str:
+    """Copy the chosen paths out of the winimg image into the TARGET agent's repository (one extract snapshot).
+    Returns the snapshot id; raises winimgmounter.MounterError (text scrubbed of token and repository password)."""
+    s = job.image_session
+    repo = winimg_repo_url(job.backend, target_key)
+    if repo is None:
+        raise winimgmounter.MounterError("restoring from a winimg image needs an S3 backup location")
+    paths = [p.lstrip("/") for p in (job.paths or [])]
+    return winimgmounter.extract(s.mounter_session_id, paths, repo, target_key.password)
 
 
 DIRECT_WORKERS = False        # True only in the scheduler process (same rule as validation.DIRECT_WORKERS)

@@ -122,9 +122,23 @@ app.conf.beat_schedule = {
         "task": "core.tasks.reconcile_ai_spend",
         "schedule": crontab(minute=40, hour=3),
     },
+    # Claude API key pool: sync expiries from the Anthropic Admin API, keep the provider on
+    # the longest-lived usable key, warn when coverage runs low. No-op unless enabled in
+    # Global Settings > AI. See core/ai_key_rotation.py.
+    "ai-key-rotation": {
+        "task": "core.tasks.rotate_ai_provider_keys",
+        "schedule": crontab(minute=10, hour=4),
+    },
     "refresh-ai-model-catalog": {
         "task": "core.tasks.refresh_ai_model_catalog",
         "schedule": crontab(minute=17, hour="*/6"),
+    },
+    # Pricing a model is not tied to the (provider-probing) catalog watch: a rate card
+    # can arrive between two checks, and until it is applied those turns sit at $0.
+    # Reads the bridge's runtime catalogue only (no provider API calls).
+    "reprice-ai-spend": {
+        "task": "core.tasks.reprice_ai_spend",
+        "schedule": crontab(minute="*/15"),
     },
     # ("ai-open-ticket-review" retired 2026-07-26: reports are operator-defined
     #  schedules now - see AIReportSchedule and dispatch_ai_report_schedules.)

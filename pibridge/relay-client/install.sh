@@ -1,16 +1,49 @@
 #!/usr/bin/env bash
-# Install / UPDATE the rmm-relay pi extension (Linux / macOS).
+# Install / UPDATE the rmm-relay extension for pi and/or OMP (`omp`) (Linux / macOS).
 #   curl -fsSL https://api.blueuc.com/pi/relay/v1/client/install.sh | bash
+# Targets are auto-detected. To choose: `| bash -s -- --pi|--omp|--all`, or set
+# PI_RMM_CLIENT_TARGETS=pi,omp.
 # Safe to re-run at any time: it replaces the extension in place, keeps your sign-in
-# (~/.pi/agent/rmm-relay.json is NOT touched) and backs up whatever it replaces.
-# After it finishes: restart pi (your sign-in is kept), then check with /rmm-status.
+# (rmm-relay.json is NOT touched) and backs up whatever it replaces.
+# After it finishes: restart pi / omp (your sign-in is kept), then check with /rmm-status.
 set -euo pipefail
 BASE="${PI_RMM_RELAY_URL:-https://api.blueuc.com/pi/relay/v1}"
 BASE="${BASE%/}"
-AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
-DIR="$AGENT_DIR/extensions/rmm-relay"
-TARGET="$DIR/index.ts"
-mkdir -p "$DIR"
+
+# --- which harnesses --------------------------------------------------------
+WANT_PI=0
+WANT_OMP=0
+for arg in "$@"; do
+  case "$arg" in
+    --pi) WANT_PI=1 ;;
+    --omp) WANT_OMP=1 ;;
+    --all) WANT_PI=1; WANT_OMP=1 ;;
+    *) echo "rmm-relay: unknown option '$arg' (use --pi, --omp or --all)" >&2; exit 2 ;;
+  esac
+done
+if [ "$WANT_PI$WANT_OMP" = "00" ] && [ -n "${PI_RMM_CLIENT_TARGETS:-}" ]; then
+  for t in $(printf '%s' "$PI_RMM_CLIENT_TARGETS" | tr ',A-Z' ' a-z'); do
+    case "$t" in
+      pi) WANT_PI=1 ;;
+      omp) WANT_OMP=1 ;;
+      *) echo "rmm-relay: unknown target '$t' in PI_RMM_CLIENT_TARGETS (use pi, omp)" >&2; exit 2 ;;
+    esac
+  done
+fi
+if [ "$WANT_PI$WANT_OMP" = "00" ]; then
+  if command -v pi >/dev/null 2>&1 || [ -d "$HOME/.pi/agent" ]; then WANT_PI=1; fi
+  if command -v omp >/dev/null 2>&1 || [ -d "$HOME/.omp/agent" ]; then WANT_OMP=1; fi
+  if [ "$WANT_PI$WANT_OMP" = "00" ]; then WANT_PI=1; fi
+fi
+
+AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"   # pi
+if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+  OMP_DIR="$PI_CODING_AGENT_DIR"
+else
+  OMP_DIR="$HOME/${PI_CONFIG_DIR:-.omp}"
+  PROFILE="${OMP_PROFILE:-${PI_PROFILE:-}}"
+  if [ -n "$PROFILE" ]; then OMP_DIR="$OMP_DIR/profiles/$PROFILE/agent"; else OMP_DIR="$OMP_DIR/agent"; fi
+fi
 
 # --- repair a known-bad third-party manifest --------------------------------
 # The npm package `remote-pi` declares pi's HOST-PROVIDED modules
@@ -77,7 +110,7 @@ if moved:
     print("rmm-relay: (they are re-created by any later `pi install`; re-run this script if the warning returns)")
 PY
 }
-repair_remote_pi
+if [ "$WANT_PI" = "1" ]; then repair_remote_pi; fi
 
 # --- the extension itself ---------------------------------------------------
 TMP="$(mktemp)"
@@ -92,27 +125,51 @@ VERSION="$(sed -n 's/^const CLIENT_VERSION = "\([^"]*\)".*/\1/p' "$TMP" | head -
 PROTOCOL="$(sed -n 's/^const PROTOCOL = \([0-9]*\).*/\1/p' "$TMP" | head -1)"
 if [ -z "$VERSION" ]; then echo "rmm-relay: could not read the version from the download" >&2; exit 1; fi
 
-if [ -f "$TARGET" ]; then
-  OLD="$(sed -n 's/^const CLIENT_VERSION = "\([^"]*\)".*/\1/p' "$TARGET" | head -1)"
-  if [ "$OLD" = "$VERSION" ] && [ "${PI_RMM_RELAY_FORCE:-0}" != "1" ]; then
-    echo "rmm-relay already up to date (v$VERSION, protocol $PROTOCOL) -> $TARGET"
-    echo "(set PI_RMM_RELAY_FORCE=1 to reinstall anyway)"
-    echo "Next: restart pi if it is running. Check with /rmm-status."
-    exit 0
+# Runs inside `||`, where set -e is off: every step that can fail returns 1 itself.
+install_target() {
+  local label="$1" dir="$2/extensions/rmm-relay" target old
+  target="$dir/index.ts"
+  mkdir -p "$dir" || return 1
+  if [ -f "$target" ]; then
+    old="$(sed -n 's/^const CLIENT_VERSION = "\([^"]*\)".*/\1/p' "$target" | head -1)"
+    if [ "$old" = "$VERSION" ] && [ "${PI_RMM_RELAY_FORCE:-0}" != "1" ]; then
+      echo "rmm-relay already up to date (v$VERSION, protocol $PROTOCOL) -> $target"
+      echo "(set PI_RMM_RELAY_FORCE=1 to reinstall anyway)"
+      return 0
+    fi
+    cp -a "$target" "$target.bak-$(date +%Y%m%dT%H%M%SZ)" || return 1
+    if [ -n "$old" ]; then echo "rmm-relay: updating v$old -> v$VERSION"; fi
   fi
-  cp -a "$TARGET" "$TARGET.bak-$(date +%Y%m%dT%H%M%SZ)"
-  [ -n "$OLD" ] && echo "rmm-relay: updating v$OLD -> v$VERSION"
-fi
+  cp "$TMP" "$target.tmp" || return 1
+  mv "$target.tmp" "$target" || return 1
+  echo "Installed rmm-relay v$VERSION (protocol $PROTOCOL) [$label] -> $target"
+}
 
-mv "$TMP" "$TARGET"
-trap - EXIT
-echo "Installed rmm-relay v$VERSION (protocol $PROTOCOL) -> $TARGET"
-if ! command -v pi >/dev/null 2>&1; then
+DONE=""
+FAILED=""
+if [ "$WANT_PI" = "1" ]; then
+  if install_target pi "$AGENT_DIR"; then DONE="pi"; else FAILED="pi"; fi
+fi
+if [ "$WANT_OMP" = "1" ]; then
+  if install_target omp "$OMP_DIR"; then DONE="${DONE:+$DONE and }omp"; else FAILED="${FAILED:+$FAILED and }omp"; fi
+fi
+if [ -n "$FAILED" ]; then echo "rmm-relay: install FAILED for: $FAILED" >&2; fi
+if [ -z "$DONE" ]; then exit 1; fi
+
+if [ "$WANT_PI" = "1" ] && ! command -v pi >/dev/null 2>&1; then
   echo
   echo "NOTE: the 'pi' command was not found on your PATH."
   echo "      Install Node.js 22.19+ (https://nodejs.org) then:"
   echo "        npm install -g --ignore-scripts @earendil-works/pi-coding-agent"
 fi
-echo "Next: restart pi. Your sign-in is kept (config: ~/.pi/agent/rmm-relay.json)."
-echo "      If asked to sign in:  /rmm-login   then  /group <it|coding>"
+if [ "$WANT_OMP" = "1" ] && ! command -v omp >/dev/null 2>&1; then
+  echo
+  echo "NOTE: the 'omp' command was not found on your PATH. Install OMP with:"
+  echo "        curl -fsSL https://omp.sh/install | sh          (macOS / Linux)"
+  echo "        irm https://omp.sh/install.ps1 | iex            (Windows PowerShell)"
+fi
+echo "Next: restart $DONE if running, then start it. Your sign-in is kept."
+echo "      Run  /rmm-login   then  /group <it|coding|coder-auto>"
 echo "      Check what you are running with:  /rmm-status"
+echo "      On a computer with both pi and omp, sign in inside pi first - omp reuses the pi sign-in file."
+echo "      (Sign in inside omp instead only if you do not use pi.)"

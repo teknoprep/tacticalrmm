@@ -488,6 +488,9 @@ def public_group(g) -> dict:
         ),
         "roles": [
             {
+                # The member row's id: a relay key's role-level grant names these (owner,
+                # 2026-11-12). Harmless to a browser - it is the roster row, not a secret.
+                "id": m.id,
                 "role": m.role,
                 "provider": m.provider,
                 "model_id": m.model_id,
@@ -547,16 +550,22 @@ def resolve_member(member) -> Optional[SimpleNamespace]:
 
 
 def pick_group(request) -> tuple[Optional[Any], list]:
-    """Decide which group (if any) this new session should use.
+    """Decide which group (if any) this new session should use, WITHIN THE ROLE'S SCOPE.
 
+    - Only groups the caller's role may use are offered (core/ai_access.py): an empty
+      allowlist means every enabled group, NONE means none. A group id that is not in that
+      set is treated as "not requested" rather than applied - the window opens on a plain
+      model instead, and the picker simply does not contain it.
     - group_id in the body (including null) is an explicit choice.
     - A resume without an explicit group_id does not apply the default
       (the existing session already has a model).
     - Otherwise the default group wins over the starred Models default.
     """
+    from core.ai_access import filter_groups
     from core.models import AIAgentGroup
 
     groups = list(AIAgentGroup.objects.filter(enabled=True).prefetch_related("members"))
+    groups = filter_groups(getattr(request, "user", None), groups)
     public = [public_group(g) for g in groups]
     by_id = {g.id: g for g in groups}
 

@@ -1,14 +1,12 @@
 import json
 from contextlib import suppress
-from pathlib import Path
 
 import psutil
 import requests
 import validators
-from cryptography import x509
 from django.conf import settings
 from django.core.cache import cache
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as djangotime
@@ -44,7 +42,7 @@ from tacticalrmm.constants import (
     AuditActionType,
     PAStatus,
 )
-from tacticalrmm.helpers import get_certs, notify_error
+from tacticalrmm.helpers import days_until_cert_expires, notify_error
 from tacticalrmm.logger import logger
 from tacticalrmm.permissions import (
     _has_perm_on_agent,
@@ -70,6 +68,7 @@ from .models import (
     AIAgentGroup,
     AIModel,
     AIProvider,
+    AIProviderKey,
     AITask,
     AITaskRun,
     BulkAICommand,
@@ -96,6 +95,7 @@ from .permissions import (
 from .serializers import (
     AIAgentGroupSerializer,
     AIModelSerializer,
+    AIProviderKeySerializer,
     AIProviderSerializer,
     AITaskSerializer,
     AITaskRunSerializer,
@@ -126,6 +126,16 @@ class GetEditCoreSettings(APIView):
             data["sync_mesh_with_trmm"] = True
             data["enable_server_scripts"] = False
             data["enable_server_webterminal"] = False
+
+        # a blank admin key keeps the stored one (same rule as the provider api_key); only an
+        # explicit clear flag blanks it
+        clear_admin_key = data.get("clear_ai_anthropic_admin_key") in (True, "true", "True")
+        if clear_admin_key:
+            if data.get("ai_anthropic_admin_key"):
+                return notify_error("Either set a new admin key or clear it, not both.")
+            data["ai_anthropic_admin_key"] = ""
+        elif not data.get("ai_anthropic_admin_key"):
+            data.pop("ai_anthropic_admin_key", None)
 
         coresettings = CoreSettings.objects.first()
         serializer = CoreSettingsSerializer(
@@ -677,11 +687,7 @@ def status_v2(request):
     disk_usage: int = round(psutil.disk_usage("/").percent)
     mem_usage: int = round(psutil.virtual_memory().percent)
 
-    cert_file, _ = get_certs()
-    cert_bytes = Path(cert_file).read_bytes()
-
-    cert = x509.load_pem_x509_certificate(cert_bytes)
-    delta = cert.not_valid_after_utc - djangotime.now()
+    cert_days = days_until_cert_expires()
 
     redis_url = f"redis://{settings.REDIS_HOST}"
     redis_ping = False
@@ -719,8 +725,8 @@ def status_v2(request):
         "site_count": Site.objects.count(),
         "disk_usage_percent": disk_usage,
         "mem_usage_percent": mem_usage,
-        "days_until_cert_expires": delta.days,
-        "cert_expired": delta.days < 0,
+        "days_until_cert_expires": cert_days,
+        "cert_expired": cert_days is not None and cert_days < 0,
         "redis_ping": redis_ping,
         "celery_queue_len": queue_len,
         "celery_queue_health": celery_queue_health,
@@ -753,11 +759,7 @@ def status(request):
     disk_usage: int = round(psutil.disk_usage("/").percent)
     mem_usage: int = round(psutil.virtual_memory().percent)
 
-    cert_file, _ = get_certs()
-    cert_bytes = Path(cert_file).read_bytes()
-
-    cert = x509.load_pem_x509_certificate(cert_bytes)
-    delta = cert.not_valid_after_utc - djangotime.now()
+    cert_days = days_until_cert_expires()
 
     redis_url = f"redis://{settings.REDIS_HOST}"
     redis_ping = False
@@ -774,8 +776,8 @@ def status(request):
         "site_count": Site.objects.count(),
         "disk_usage_percent": disk_usage,
         "mem_usage_percent": mem_usage,
-        "days_until_cert_expires": delta.days,
-        "cert_expired": delta.days < 0,
+        "days_until_cert_expires": cert_days,
+        "cert_expired": cert_days is not None and cert_days < 0,
         "redis_ping": redis_ping,
     }
 
@@ -881,6 +883,101 @@ class UpdateDeleteAIProvider(APIView):
     def delete(self, request, pk):
         get_object_or_404(AIProvider, pk=pk).delete()
         return Response("ok")
+
+
+def _save_pool_key(serializer, key_changed: bool, **extra):
+    """Save a pool key, keep the display hint in step with the key, report a duplicate id."""
+    from core.ai_key_rotation import local_hint
+
+    try:
+        # atomic: a failed insert must not poison an outer transaction (ATOMIC_REQUESTS, tests)
+        with transaction.atomic():
+            obj = serializer.save(**extra)
+    except IntegrityError:
+        return None
+    if key_changed and obj.api_key:
+        obj.key_hint = local_hint(obj.api_key)
+        AIProviderKey.objects.filter(pk=obj.pk).update(key_hint=obj.key_hint)
+    return obj
+
+
+class GetAddAIProviderKeys(APIView):
+    """The rotation pool of one provider (Anthropic only). The key itself is never returned."""
+
+    permission_classes = [IsAuthenticated, CoreSettingsPerms]
+
+    def get(self, request, pk):
+        provider = get_object_or_404(AIProvider, pk=pk)
+        keys = AIProviderKey.objects.filter(provider=provider).select_related("provider")
+        return Response(AIProviderKeySerializer(keys, many=True).data)
+
+    def post(self, request, pk):
+        provider = get_object_or_404(AIProvider, pk=pk)
+        if provider.name != "anthropic":
+            return notify_error("Key rotation pools are only supported for the anthropic provider.")
+        serializer = AIProviderKeySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        obj = _save_pool_key(serializer, True, provider=provider)
+        if obj is None:
+            return notify_error("That Anthropic key id is already in the pool.")
+        return Response(AIProviderKeySerializer(obj).data)
+
+
+class UpdateDeleteAIProviderKey(APIView):
+    permission_classes = [IsAuthenticated, CoreSettingsPerms]
+
+    def put(self, request, pk):
+        key = get_object_or_404(AIProviderKey.objects.select_related("provider"), pk=pk)
+        if key.provider.name != "anthropic":
+            return notify_error("Key rotation pools are only supported for the anthropic provider.")
+        data = request.data.copy()
+        # a blank key keeps the stored one
+        if not data.get("api_key"):
+            data.pop("api_key", None)
+        key_changed = "api_key" in data and data["api_key"].strip() != key.api_key
+        serializer = AIProviderKeySerializer(instance=key, data=data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        extra = {}
+        if key_changed:
+            # a different key: what we learned about the old one no longer applies
+            extra = {"anthropic_key_id": "", "status": "unknown", "last_error": ""}
+        obj = _save_pool_key(serializer, key_changed, **extra)
+        if obj is None:
+            return notify_error("That Anthropic key id is already in the pool.")
+        return Response(AIProviderKeySerializer(obj).data)
+
+    def delete(self, request, pk):
+        get_object_or_404(AIProviderKey, pk=pk).delete()
+        return Response("ok")
+
+
+class RunAIKeyRotation(APIView):
+    """'Sync now': queues the daily job (it makes several calls to Anthropic, so it does not run
+    inside the request) and returns 202 with the status as it is now; the UI polls the settings
+    GET for the new one. A short cache lock stops repeated clicks from queueing it again."""
+
+    permission_classes = [IsAuthenticated, CoreSettingsPerms]
+    LOCK_KEY = "ai_key_rotation_run"
+    LOCK_SECONDS = 300
+
+    def post(self, request):
+        from core.tasks import rotate_ai_provider_keys
+
+        queued = cache.add(self.LOCK_KEY, 1, self.LOCK_SECONDS)
+        if queued:
+            try:
+                rotate_ai_provider_keys.delay()
+            except Exception:
+                cache.delete(self.LOCK_KEY)
+                raise
+        core = CoreSettings.objects.first()
+        return Response(
+            {
+                "queued": queued,
+                "ai_key_rotation_status": (core.ai_key_rotation_status if core else {}) or {},
+            },
+            status=drf_status.HTTP_202_ACCEPTED,
+        )
 
 
 class AINativeProviders(APIView):
@@ -2272,26 +2369,37 @@ class AITicketConsole(APIView):
             AITicketState.objects.annotate(worked=Coalesce("last_triaged", "updated"))
             .order_by("-worked")[:500]
         )
-        # Batch-fetch the current Odoo stage for these tickets (one bridge call).
+        # Batch-fetch the current Odoo stage for these tickets (one bridge call, cached 10 s
+        # so reopening or refreshing the console does not pay the Odoo round trip again).
+        import hashlib
+
+        from django.core.cache import cache
+
         stages = {}
         try:
             import requests as _requests
 
-            core = get_core_settings()
-            bridge = getattr(dj_settings, "PI_BRIDGE_URL", "http://127.0.0.1:8787")
-            resp = _requests.post(
-                f"{bridge}/pi/ticket-stages",
-                json={
-                    "refs": [s.ticket_ref for s in states],
-                    "helpdesk_api": {
-                        "base_url": core.ai_helpdesk_api_base_url or "",
-                        "api_key": core.ai_helpdesk_api_key or "",
+            refs_sig = hashlib.md5(",".join(str(s.ticket_ref) for s in states).encode()).hexdigest()[:16]
+            ck = f"ai_ticket_console_stages:{refs_sig}"
+            stages = cache.get(ck)
+            if stages is None:
+                core = get_core_settings()
+                bridge = getattr(dj_settings, "PI_BRIDGE_URL", "http://127.0.0.1:8787")
+                resp = _requests.post(
+                    f"{bridge}/pi/ticket-stages",
+                    json={
+                        "refs": [s.ticket_ref for s in states],
+                        "helpdesk_api": {
+                            "base_url": core.ai_helpdesk_api_base_url or "",
+                            "api_key": core.ai_helpdesk_api_key or "",
+                        },
+                        "helpdesk_code": core.ai_helpdesk_code or "",
                     },
-                    "helpdesk_code": core.ai_helpdesk_code or "",
-                },
-                timeout=(5, 30),
-            )
-            stages = (resp.json() or {}).get("stages") or {}
+                    timeout=(5, 30),
+                )
+                stages = (resp.json() or {}).get("stages") or {}
+                if stages:
+                    cache.set(ck, stages, 10)
         except Exception:
             stages = {}
 
@@ -3416,9 +3524,23 @@ class AIMobileInbox(APIView):
         # me"; the helpdesk can, for every open ticket including those a technician owns.
         assignee_by_ref = {}
         open_rows = []
+        core_s = get_core_settings()
         try:
-            core_s = get_core_settings()
-            open_rows = hd_op(core_s, "list_open_tickets", {"all_assignees": True}) or []
+            # Read-only and slow-changing: 10 s of cache makes a reload of the inbox instant
+            # without ever showing a stale ticket list.
+            # A cache outage must never fail the page, so both cache calls are guarded.
+            open_rows = None
+            try:
+                open_rows = cache.get("ai_mobile_open_tickets")
+            except Exception:
+                open_rows = None
+            if open_rows is None:
+                open_rows = hd_op(core_s, "list_open_tickets", {"all_assignees": True}) or []
+                if open_rows:
+                    try:
+                        cache.set("ai_mobile_open_tickets", open_rows, 10)
+                    except Exception:
+                        pass
             for row in open_rows:
                 if row.get("ref"):
                     assignee_by_ref[row["ref"]] = {"id": row.get("assignee_id") or 0, "name": row.get("assignee") or ""}
@@ -3455,37 +3577,75 @@ class AIMobileInbox(APIView):
         # call. A closed ticket you last worked is still yours - it is shown, with its stage,
         # not hidden; and this covers assignment on closed tickets that list_open_tickets
         # cannot see.
-        stages = {}
-        try:
-            stages = hd_op(get_core_settings(), "get_ticket_stages",
-                           {"refs": [r for r in refs if not r.startswith("LEAD/")]}) or {}
-        except Exception:
-            stages = {}
-        # CRM discovery threads live in a different table, so their stage comes from the
-        # opportunity. There are only ever a handful, so one call each is fine.
-        for d in dec_rows:
-            if d.subject_kind != "crm":
-                continue
-            try:
-                o = hd_op(get_core_settings(), "get_opportunity",
-                          {"lead": d.subject_key, "messages": 0}) or {}
-                if not o.get("error"):
-                    stages[d.ticket_ref] = {"stage": o.get("stage") or "", "stage_id": o.get("stage_id") or 0,
-                                            # An opportunity is "closed" when it is won or lost; neither
-                                            # should be hidden from the engineer who scoped it.
-                                            "closed": False, "assignee": o.get("salesperson") or ""}
-            except Exception:
-                pass
-        try:
+        # These three helpdesk/bridge reads are independent: run them together and cache
+        # each for 10 s. A cold load pays one round trip instead of three; a reload is instant.
+        import hashlib
+        from concurrent.futures import ThreadPoolExecutor
+
+        refs_sig = hashlib.md5(",".join(sorted(refs)).encode()).hexdigest()[:16]
+        crm_rows = [d for d in dec_rows if d.subject_kind == "crm"]
+        crm_sig = hashlib.md5(",".join(str(d.subject_key or "") for d in crm_rows).encode()).hexdigest()[:16]
+
+        def _stages_call():
+            return hd_op(core_s, "get_ticket_stages",
+                         {"refs": [r for r in refs if not r.startswith("LEAD/")]}) or {}
+
+        def _crm_call():
+            # CRM discovery threads live in a different table, so their stage comes from the
+            # opportunity. There are only ever a handful, so one call each is fine.
+            out = {}
+            for d in crm_rows:
+                try:
+                    o = hd_op(core_s, "get_opportunity",
+                              {"lead": d.subject_key, "messages": 0}) or {}
+                    if not o.get("error"):
+                        out[d.ticket_ref] = {"stage": o.get("stage") or "", "stage_id": o.get("stage_id") or 0,
+                                             # An opportunity is "closed" when it is won or lost; neither
+                                             # should be hidden from the engineer who scoped it.
+                                             "closed": False, "assignee": o.get("salesperson") or ""}
+                except Exception:
+                    pass
+            return out
+
+        def _hist_dec_call():
             r = _requests.post(f"{bridge}/pi/history_bulk",
                                json={"agent_ids": [f"decision:{ref}" for ref in refs]}, timeout=20)
-            for srow in r.json().get("sessions", []):
-                ref = str(srow.get("agent_id") or "").replace("decision:", "", 1)
-                prev = last_worked.get(ref)
-                if not prev or str(srow.get("last_activity") or "") > str(prev.get("last_activity") or ""):
-                    last_worked[ref] = srow
-        except Exception:
-            last_worked = {}
+            return r.json().get("sessions", [])
+
+        def _cached(key, fn, default):
+            try:
+                v = cache.get(key)
+                if v is not None:
+                    return v
+            except Exception:
+                pass
+            try:
+                v = fn()
+            except Exception:
+                return default
+            try:
+                if v:
+                    cache.set(key, v, 10)
+            except Exception:
+                pass
+            return v
+
+        stages = {}
+        hist_sessions = []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_stages = pool.submit(_cached, f"ai_mobile_stages:{refs_sig}", _stages_call, {})
+            f_crm = pool.submit(_cached, f"ai_mobile_crm:{crm_sig}", _crm_call, {})
+            f_hist = pool.submit(_cached, f"ai_mobile_hist_dec:{refs_sig}", _hist_dec_call, [])
+            stages = dict(f_stages.result() or {})
+            crm_stages = f_crm.result() or {}
+            hist_sessions = f_hist.result() or []
+        stages.update(crm_stages)
+        last_worked = {}
+        for srow in hist_sessions:
+            ref = str(srow.get("agent_id") or "").replace("decision:", "", 1)
+            prev = last_worked.get(ref)
+            if not prev or str(srow.get("last_activity") or "") > str(prev.get("last_activity") or ""):
+                last_worked[ref] = srow
 
         # Ticket chats: newest first, open ones first.
         states = {t.ticket_ref: t for t in AITicketState.objects.order_by("-created")[:900]}
@@ -3528,18 +3688,31 @@ class AIMobileInbox(APIView):
             })
 
         # Device chats on permitted agents.
-        permitted = Agent.objects.filter_by_role(request.user).select_related("site__client")  # type: ignore
+        # Only the columns the list renders: the Agent row carries big blobs (wmi_detail,
+        # disks, services, ai_notes) and decoding 1,200 of them took ~1.1 s for a list that
+        # shows hostname + client + online/offline.
+        permitted = (Agent.objects.filter_by_role(request.user)  # type: ignore
+                     .select_related("site__client")
+                     .only("agent_id", "hostname", "last_seen", "offline_time", "overdue_time",
+                           "site__name", "site__client__name")
+                     .order_by("hostname", "agent_id"))
         amap = {a.agent_id: a for a in permitted}
         chats = []
         if amap:
-            try:
+            def _hist_agents():
                 r = _requests.post(f"{bridge}/pi/history_bulk",
                                    json={"agent_ids": list(amap.keys())}, timeout=30)
-                sessions = r.json().get("sessions", [])
-            except Exception:
-                sessions = []
+                return r.json().get("sessions", [])
+
+            # Keyed by the agent set: a limited role sees a subset of agents and must never
+            # read another user's cached sessions for agents outside its role.
+            agents_sig = hashlib.md5(",".join(sorted(amap.keys())).encode()).hexdigest()[:16]
+            sessions = _cached(f"ai_mobile_hist_agents:{agents_sig}", _hist_agents, [])
             for s in sessions:
                 a = amap.get(s.get("agent_id"))
+                if a is None:
+                    # not an agent this user's role may see (e.g. from a shared cache)
+                    continue
                 lv = live.get((s.get("agent_id"), s.get("session_id")))
                 chats.append({
                     "mine": bool(is_me(s.get("user")) or (lv and is_me(lv.get("driver")))),
@@ -3626,16 +3799,19 @@ class AIDecisionSession(APIView):
         from django.conf import settings as dj_settings
 
         from agents.pi_session import create_pi_session
-        from core.models import AIDecisionRequest, AIModel
+        from core.models import AIDecisionRequest
         from core.tasks import _resolve_ai_model
 
         d = get_object_or_404(AIDecisionRequest, token=token)
         core = get_core_settings()
         user = request.user
         is_super = user.is_superuser or (user.role and user.role.is_superuser)
-        # Write mode uses the SAME permission as the device chat (can_use_ai_mutate);
+        # Write mode uses the SAME permission as the device chat (role.ai_write_tier);
         # auto-approve uses can_use_ai_autoapprove. Superusers get both.
-        mut = bool(is_super or (user.role and user.role.can_use_ai_mutate))
+        from accounts.models import ai_write_tier_for
+
+        write_tier = ai_write_tier_for(user)
+        mut = write_tier != "none"
         aa = bool(is_super or (user.role and user.role.can_use_ai_autoapprove))
         # Auto-credential is its OWN grant, not a side effect of Auto-approve: approving a
         # device change and handing over a live password are different decisions.
@@ -3644,23 +3820,16 @@ class AIDecisionSession(APIView):
         # tool is not shipped to the bridge at all (blank sales_code below), so it cannot
         # be called, listed or hinted at - a permission, not a prompt.
         sales_ok = bool(is_super or (user.role and user.role.can_use_ai_sales))
-        enabled = AIModel.objects.filter(enabled=True, provider__enabled=True).select_related("provider")
-        if is_super:
-            allowed = list(enabled)
-        else:
-            role = user.role
-            allowed = list(
-                role.ai_allowed_models.filter(enabled=True, provider__enabled=True).select_related("provider")
-                if role else AIModel.objects.none()
-            ) or [m for m in enabled if m.is_default]
-        if not allowed:
-            return notify_error("No AI models are available. Ask an admin to configure providers/models.")
+        from core.ai_access import allowed_models, denied_message
+        # WHAT THIS ROLE MAY RUN (core/ai_access.py). `allowed` may be EMPTY on purpose: a
+        # role with models NONE but an agent group allowed runs on that group's orchestrator.
+        allowed = allowed_models(user)
         from agents.views import _pi_operator_policy
         operator_policy = _pi_operator_policy(core, user)
         # AI Decision is ticket work first — use the global default model. The Desktop
         # Access model is available in the picker for when the tech wants it; do not
         # force it on every ticket chat.
-        chosen = next((m for m in allowed if m.is_default), allowed[0])
+        chosen = next((m for m in allowed if m.is_default), allowed[0] if allowed else None)
         req_id = request.data.get("model_id")
         if req_id:
             match = next((m for m in allowed if m.model_id == req_id), None)
@@ -3671,6 +3840,14 @@ class AIDecisionSession(APIView):
         from core.agent_groups import apply_group, group_provider_keys
         group_meta = {}
         chosen = apply_group(group_meta, request, chosen)
+        if chosen is None:
+            # Neither an individual model nor a group the role may use produced one.
+            return notify_error(
+                denied_message(user)
+                or "No AI models are available. Ask an admin to configure providers/models "
+                "and grant the role access (or set the models to NONE and grant an agent "
+                "group instead)."
+            )
 
         def mdict(m, full=False):
             base = {"provider": m.provider.name, "model_id": m.model_id,
@@ -3735,14 +3912,15 @@ class AIDecisionSession(APIView):
             "discovery_prompt": (getattr(core, "ai_discovery_prompt", "") or "") if _is_crm else "",
             "decision_url": f"{base_url}/ai-decision/{token}" if base_url else "",
             # Controls shown in the window (mirror the device chat).
-            # Write mode on a discovery session follows the SAME role permission as
-            # everywhere else (can_use_ai_mutate). It starts OFF, as it does on a ticket,
-            # because surveying an estate to price work rarely needs to change it - but a
-            # technician who is allowed to make changes is allowed to make them here too:
-            # discovery routinely turns into "while I'm in here, fix it". What stays
-            # refused regardless is customer contact (the rep owns that) and pricing.
+            # Write mode on a discovery session follows the SAME role tier as everywhere
+            # else (ai_write_tier). It starts OFF, as it does on a ticket, because surveying
+            # an estate to price work rarely needs to change it - but a technician who is
+            # allowed to make changes is allowed to make them here too: discovery routinely
+            # turns into "while I'm in here, fix it". What stays refused regardless is
+            # customer contact (the rep owns that) and pricing.
+            "write_tier_max": write_tier,
             "mutate_allowed": mut,
-            "allow_mutating": False,  # Write mode OFF by default - tech must enable it (needs can_use_ai_mutate)
+            "allow_mutating": False,  # Write mode OFF by default - tech must enable it (needs write rights)
             "autoapprove_allowed": aa,
             # May this window read stored IT Notebook credentials without asking each time?
             # PRIVILEGED rows are excluded from this and still prompt every time (enforced
@@ -3844,6 +4022,7 @@ class AIDecisionSession(APIView):
             "agent_groups": group_meta.get("agent_groups") or [],
             "agent_group": group_meta.get("agent_group"),
             "require_approval": True,
+            "write_tier_max": blob.get("write_tier_max") or "none",
             "mutate_allowed": bool(blob.get("mutate_allowed")),
             "autoapprove_allowed": bool(blob.get("autoapprove_allowed")),
             "auto_approve": bool(blob.get("autoapprove_allowed") and getattr(request.user, "ai_autoapprove_default", False)),

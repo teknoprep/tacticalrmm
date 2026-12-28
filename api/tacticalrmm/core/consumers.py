@@ -91,6 +91,15 @@ class DashInfo(AsyncJsonWebsocketConsumer):
             )
             .count()
         )
+        if getattr(settings, "DEMO", False):
+            cert_days = 100
+        else:
+            cert_days = days_until_cert_expires()
+            if cert_days is None:
+                # No cert in the container (TLS is terminated at the edge proxy).
+                # Send the SPA's own default so it shows no expiry warning.
+                cert_days = 180
+
         return {
             "action": "dashboard.agentcount",
             "data": {
@@ -98,11 +107,7 @@ class DashInfo(AsyncJsonWebsocketConsumer):
                 "total_workstation_offline_count": offline_workstation_agents_count,
                 "total_server_count": total_server_agents_count,
                 "total_workstation_count": total_workstation_agents_count,
-                "days_until_cert_expires": (
-                    days_until_cert_expires()
-                    if not getattr(settings, "DEMO", False)
-                    else 100
-                ),
+                "days_until_cert_expires": cert_days,
             },
         }
 

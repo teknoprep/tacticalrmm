@@ -14,7 +14,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CONFIG } from "./config.js";
-import { brandEmailPolicy, BRAND } from "./brand.js";
+import { brandEmailPolicy, BRAND, verifyLogo } from "./brand.js";
 import { mutatingMatch as toolsMutatingMatch, buildTools, buildReportTools, buildTicketTriageTools, buildDecisionTools, buildProcedureMiningTools, operatorPromptSection } from "./tools.js";
 import { classOf, classSource, allowedOps, SURFACE_CLASSES, CLASSES, CAPS_MODE } from "./capabilities.js";
 import { rulePlan, autoworkDecision } from "./autowork-rule.js";
@@ -34,6 +34,8 @@ import { makeCompactCommand } from "./compaction.js";
 import { compactAsk } from "./approval-text.js";
 import { makeAutoCompact } from "./auto-compact.js";
 import { makeJudge, judgeDenialText, judgeLine } from "./judge.js";
+import { makeJudgeControl } from "./judge-control.js";
+import { makeGuardBypass } from "./guard-bypass.js";
 import { makeRunCost } from "./run-cost.js";
 import {
   makeGroupState,
@@ -368,6 +370,10 @@ function desktopPolicySection(blob) {
   return PREFER_CLI_POLICY + MFA_HANDSHAKE_POLICY + TOOL_TRUTH_POLICY;
 }
 
+// ONE CHECK AT STARTUP: a logo URL that answers 200 with a placeholder must never reach a
+// template again (see verifyLogo). Fire-and-forget: a slow picture must not delay the bridge.
+verifyLogo().catch(() => {});
+
 const TOTP_POLICY =
   `\nTOTP: helpdesk_call list_totp lists codes the signed-in user can open (no digits). get_totp_code returns the current 6-digit code for one of those, and only if THAT user is in the code's Required Group. You cannot pass someone else's email. Never put a code in a ticket, email, KB, device note, or customer reply - use it to log in, then stop. add_totp (ticket window only) creates a code when the technician told you to. BULK JOBS: list_rmm_clients gives every RMM client with site/device counts in one call (never page get_device_hardware for that); helpdesk_call o365_totp_coverage (pass rmm_clients = those names, missing_only true) says which companies have an Office 365 admin row in the IT Notebook and no TOTP code yet - labels only, no credentials. Work that list one company at a time. view_group is one of us_only, admin, helpdesk, international, public. A user who is not a TOTP administrator cannot add one.\n` +
   `ENROLLING A NEW AUTHENTICATOR on a customer's Office 365 admin (the TOTP job) - do the whole thing yourself, the technician only answers the phone: ` +
@@ -383,7 +389,10 @@ const DEFAULT_DECISION_POLICY =
   `FOLLOWERS: to keep someone in the loop on THIS ticket (CC) - even if they aren't the requester, e.g. a customer's IT contact or a vendor - use helpdesk_call add_follower with their email (and name). Prefer this over emailing them separately, so the whole conversation stays on the ticket.\n` +
   `PRIVILEGED ACTIONS (identity/access) - EXTRA AUTHORIZATION GATE: creating/adding a user, disabling/removing/offboarding a user, changing permissions/roles/group membership, granting or revoking access or licenses, adding mailbox delegates / shared mailboxes, or resetting another person's password/MFA - anything that GRANTS or REMOVES ACCESS - is PRIVILEGED and goes BEYOND fixing something already installed. Before doing ANY privileged action automatically, call helpdesk_call check_support_authorization; proceed ONLY if authorized==true (the requester is the company's Primary or a Secondary Support Contact). If false, DO NOT make the change - explain that identity/access changes must be requested/approved by an authorized support contact, and leave it for a human. This gate applies EVEN in Write mode / Auto-approve. Ordinary break/fix on already-installed systems is NOT privileged.\n` +
   `RESEARCH: use web_search/web_fetch for how-to steps or vendor docs, then draft clear steps.\n` +
-  `SCREENSHOTS AND FILES: a ticket usually carries evidence as a FILE - a customer's screenshot, a photo of a handwritten note, a log. get_ticket gives you the TEXT only. Run helpdesk_call list_ticket_attachments to see what is there, then ticket_attachment with an id to LOOK at it: an image is returned to you as a picture and you must read it rather than infer it from the surrounding words. Never say you cannot see an attachment, and never describe what a screenshot shows without opening it.\n` +
+  `SCREENSHOTS AND FILES: a ticket usually carries evidence as a FILE - a customer's screenshot, a photo of a handwritten note, a log. get_ticket gives you the TEXT only, so run helpdesk_call list_ticket_attachments ONCE early: that inventory is text, it costs nothing, and it is how you avoid asking the customer for a picture we already have. ` +
+  `THEN OPEN ONLY WHAT YOU NEED - an attachment that is NEW to this conversation and relevant to the decision you are about to make (an error dialog, a UI state, a log). Do not open every file a ticket carries: a signature in a footer or a photo of a monitor adds nothing and costs a full re-read on every later turn. An image comes back as a PICTURE: read it, do not infer it from the words around it, and never claim you cannot see an attachment you were given. ` +
+  `ONCE LOOKED AT, DONE: an image you opened stays in this conversation, so never open the same attachment again - the tool will refuse it and point you back to what you already have. Look at one twice ONLY when the technician asks ("look again", "zoom on the dialog", "the second screenshot"), and then pass again: true. ` +
+  `When you do read a picture, put ONE line of what it showed into your next reply or the ticket note ("screenshot shows WinBox: printer HP1020 offline, error 0x00000002") - that line survives compaction, the picture does not.\n` +
   `DEVICE FIXING: run_device_command diagnoses/fixes. Non-disruptive fixes run freely; reboots / service-stops / data-loss are REFUSED unless device changes are approved this turn. Diagnose read-only first, explain what you'll change, then do it. Never delete data.\n` +
     `MEMORY - TWO SEPARATE STORES, do not mix them:\n` +
   `  - save_device_note = DEVICE-SPECIFIC facts about ONE machine (its role, disk/volume/pool layout, service/container names, hardware quirks, a fix that worked on it, how to verify its health). Anything tied to a specific host goes here, NOT the KB.\n` +
@@ -391,7 +400,7 @@ const DEFAULT_DECISION_POLICY =
   `  - create_global_kb_article = a NEW GLOBAL/shared article not tied to any client. Use it ONLY when the technician explicitly asks to create/write/publish a GLOBAL KB article. Never choose this proactively, and never substitute the company AI article for a requested global article.\n` +
   `CAPTURE KNOWLEDGE (the KB is SHARED by every client, so write rarely and only what is PROVEN - entries are appended, and are only ever DELETED on the technician's own instruction, see CLEANING UP THE KB below): when the technician tells you something you did NOT already know, or a fix actually worked, route it: a fact about ONE machine -> save_device_note (that device's agent_id); general client/process knowledge -> upsert_ai_kb_article. NEVER store secrets/passwords in a device note or the KB - note WHERE they live, not the value (the IT Notebook is the one place a credential belongs; see CREDENTIALS below). Recording knowledge is not a device change, so it needs no Write mode - but the bridge enforces these rules on every upsert_ai_kb_article and prints a "KB write:" line for each attempt; repeat that line to the tech in one line. ` +
   `(1) VERIFY FIRST: send args {entry, topic, evidence:{kind: "readback"|"result_json"|"log"|"cdr", quote: "<a verbatim fragment, 20+ characters, of a tool result you saw in THIS chat that proves it>"}}. A plan, hypothesis, instruction or "should work" is not evidence. A change you applied but could not verify may only be saved with state:"unverified" (it is stored as "applied, UNVERIFIED"), never as a conclusion. Do not write a date - the server stamps it. ` +
-  `(2) ONE ENTRY PER OUTCOME: save the result once, as a few sentences - not each step, not a restatement, not a reversal. The bridge allows 1 write per turn and 3 per hour per ticket and ignores duplicates. To change an entry you already wrote, use kind:"amend" with target_ref (the [ref xxxxxxxx] in the KB). ` +
+  `(2) ONE ENTRY PER OUTCOME: save the result once, as a few sentences - not each step, not a restatement, not a reversal. On your own initiative the bridge allows 1 write per turn and 3 per hour per ticket and ignores duplicates; when the technician\'s current message asks for KB work those limits lift (15/hour), so do what they asked - never answer a KB request with an explanation of a budget. A REFUSAL IS NOT AN OUTCOME: if a write is refused, read the reason and call it again IN THE SAME TURN with the cause fixed (a longer verbatim quote, one entry per finding) - never end a turn saying you will record it later, because nothing carries that intention to the next turn. To change an entry you already wrote, use kind:"amend" with target_ref (the [ref xxxxxxxx] in the KB). ` +
   `(3) CORRECTIONS BY REF: if something recorded turns out wrong, do not add a contradicting entry and never write "supersedes everything above" - use kind:"correction" with target_ref and the one line of what was wrong, or kb_retract {ticket, ref, reason} to withdraw it. ` +
   `(4) NEVER A STANDING RULE FROM ONE CLIENT: record what was seen at THIS client only. If it might apply to everyone, add scope:"candidate" (stored as "candidate for a global rule - NOT yet a standard"). A rule for all clients needs the technician's explicit instruction, quoted in the entry.\n` +
   `CLEANING UP THE KB (helpdesk_call edit_ai_kb_article) - ONLY when the technician asks you to tidy an article: delete entries a newer entry superseded, remove a statement that is now wrong, or fix a typo in place instead of appending a correction. Quote the text VERBATIM from the article you just read with get_kb_article: args {entries:[quote]} deletes the whole entry that contains the quote, {remove:[quote]} deletes just that statement, {replace:[{find,with}]} rewrites it. A quote must match EXACTLY ONCE (25+ characters for a delete; no-match and ambiguity are refusals, never guesses), one call takes a backup attachment of the entire previous article and may remove at most half of it - so a big tidy-up is several calls - and the result is read back and verified, or rolled back. Repeat the "KB edit:" line to the technician. Never delete because YOU think text looks stale: the technician must have asked, and before deleting a fact, confirm a newer entry actually supersedes it.\n` +
@@ -1233,7 +1242,11 @@ async function startChat(ws, blob) {
   async function requestApproval(summary) {
     const verdict = judge ? await judge.review(summary, "device") : null;
     if (verdict?.verdict === "deny") {
-      judgeDenial = judgeDenialText(verdict);
+      // The technician outranks the judge when they are at the window (judge-control.js): the
+      // refusal becomes a card they can overrule. Unattended or strict mode: it stands.
+      const o = await judgeCtl.overrule(verdict, summary, "device", judgeDenialText);
+      if (o.ok) return true;
+      judgeDenial = o.reason;
       return false;
     }
     if (!blob.require_approval) return true;
@@ -1245,7 +1258,9 @@ async function startChat(ws, blob) {
     // long command in one band is unreadable (see approval-text.js). The full text stays in
     // the transcript's tool call, and the judge's own line is appended after the cut so it
     // is never the part that gets trimmed.
-    const ask = compactAsk(summary) + judgeLine(verdict);
+    return askHuman(compactAsk(summary) + judgeLine(verdict), id);
+  }
+  function askHuman(ask, id = randomUUID()) {
     return new Promise((resolve) => {
       pendingApprovals.set(id, resolve);
       pendingApprovals.asks.set(id, ask);
@@ -1267,6 +1282,36 @@ async function startChat(ws, blob) {
   let readonly = switches.readonly;
   if (!mutateAllowed) readonly = true; // can never write
   const techSaid = [];
+  // JUDGE MODE, GO MODE, OVERRULED REFUSALS (judge-control.js). Per live window, never
+  // persisted: an admin's "/judge off" must not outlive the session for the next technician.
+  const judgeCtl = makeJudgeControl({
+    techSaid,
+    present: () => !!hub?.presence?.ownerSocket || !!remote?.active,
+    prompt: (summary, tail) => askHuman(compactAsk(summary) + tail),
+    note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text })); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, agentId, sessionId),
+    who: () => hub?.presence?.owner?.display || hub?.presence?.owner?.username || blob.user_display || blob.username || "",
+  });
+  // The judge-mode switch is an ADMIN's, and it follows whoever holds the seat (an admin
+  // who takes over a technician's window may flip it; the technician may not).
+  const driverIsAdmin = () => (hub?.presence?.owner ? !!hub.presence.owner.isAdmin : !!(blob.is_admin || blob.is_superuser));
+  // /unguard (guard-bypass.js): a Super Admin holding the seat lifts the credential-command
+  // "would print or save the password" check for N minutes. Never persisted; follows the seat.
+  const guardBypass = makeGuardBypass({
+    isAdmin: () => (!!hub?.presence?.ownerSocket || !!remote?.active) && driverIsAdmin(),
+    who: () => hub?.presence?.owner?.display || hub?.presence?.owner?.username || blob.user_display || blob.username || "",
+    note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text })); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, agentId, sessionId),
+  });
+  function judgeModeCommand(arg) {
+    const a = String(arg || "").trim().toLowerCase();
+    if (!a) return judgeCtl.describe();
+    if (!judgeCtl.setMode(a)) return `Unknown judge mode "${a}". Use advisory, strict or off.`;
+    try { hub.send(JSON.stringify({ type: "judge_mode_state", value: judgeCtl.mode })); } catch { /* no viewer */ }
+    return judgeCtl.describe();
+  }
+  // A grant typed in chat is announced the moment it is said, not at the next review.
+  techSaid.push = (...turns) => { const n = Array.prototype.push.apply(techSaid, turns); try { judgeCtl.observe(); } catch { /* a note must never cost the turn */ } return n; };
 
   // AUTO-CREDENTIAL on the device chat. Same role permission, same policy object and the
   // same audit line as the ticket chat - see makeCredentialGate(). A technician fixing a
@@ -1324,7 +1369,7 @@ async function startChat(ws, blob) {
   // end-of-turn consult - the AI was calling it when nothing was blocked (25s each), and the
   // judge already reviews every action. consultOnBlocked() below is the one trigger.
   tools.push(credentialCommandTool({
-    hd: toolsHd, authorizerRef, mutatingMatch: toolsMutatingMatch, secretGate: credentialGate,
+    hd: toolsHd, authorizerRef, mutatingMatch: toolsMutatingMatch, secretGate: credentialGate, guardBypass,
     deviceGate: async (summary) => {
       if (readonly) return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
       const ok = await requestApproval(summary);
@@ -1587,6 +1632,7 @@ async function startChat(ws, blob) {
       autoapprove_allowed: !!blob.autoapprove_allowed,
       autocredential_allowed: autocredentialAllowed,
       desktop_allowed: desktopAllowed,
+      judge_mode_allowed: driverIsAdmin(), judge_mode: judgeCtl.mode,
       caps_granted: granted,
       reason,
     }));
@@ -1936,9 +1982,29 @@ async function startChat(ws, blob) {
         off: "Pi must ask you before reading any stored credential.",
       },
     },
+    actions: {
+      go: {
+        allowed: true,
+        run: (arg, who) => judgeCtl.command(arg, who || blob.username || ""),
+        state: () => (judgeCtl.grants().length ? "on" : "off"),
+      },
+      judge: {
+        get allowed() { return driverIsAdmin(); },
+        denied: "Only an administrator can change how the judge works.",
+        run: (arg) => judgeModeCommand(arg),
+        state: () => judgeCtl.mode,
+      },
+      unguard: {
+        get allowed() { return driverIsAdmin(); },
+        denied: "Only a Super Admin holding this window can lift the credential guard.",
+        run: (arg, who) => guardBypass.command(arg, hub?.presence?.owner?.display || who || blob.username || ""),
+        state: () => (guardBypass.active() ? "lifted" : "on"),
+      },
+    },
     label: { get: () => sessionLabel, set: (v) => applyLabel(v) },
     info: () => ({
       Model: session?.model?.name || model?.name || blob.model_id,
+      Judge: judgeCtl.describe(),
       Device: multi ? toolMachines.map((m) => m.label).join(" + ") : facts.hostname,
     }),
   });
@@ -1953,6 +2019,8 @@ async function startChat(ws, blob) {
       // Autocomplete is fed by the server so the list can never offer a switch this
       // role does not carry as if it would work.
       commands: chatCmds.spec(),
+      judge_mode: judgeCtl.mode,
+      judge_mode_allowed: driverIsAdmin(),
       multi,
       machines: toolMachines.map((m) => ({
         agent_id: m.agentId,
@@ -2126,6 +2194,8 @@ async function startChat(ws, blob) {
     log, key: agentId, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
     grants: () => authorizer?.grants() || [],
+    standing: () => judgeCtl.brief(),
+    mode: () => judgeCtl.mode,
   });
   authorizer = makeAuthorizer({
     groupState, techSaid, session: () => session, hd: toolsHd, ticketRef: "",
@@ -2404,6 +2474,11 @@ async function startChat(ws, blob) {
           applyAutoCredential(msg.value);
           announce(chatCmds.describe("credentials"));
           break;
+        case "set_judge_mode":
+          // Admin-only, re-checked here: the toolbar hiding it is not the control.
+          if (!driverIsAdmin()) { hub.sendTo?.(sock, { type: "error", message: "Only an administrator can change the judge mode." }); break; }
+          announce(judgeModeCommand(msg.value));
+          break;
         case "set_auto_summarize":
           autoCompact?.setEnabled(msg.value, who?.user || blob.username || "");
           break;
@@ -2663,7 +2738,9 @@ async function startDecisionChat(ws, blob) {
     // Compacted HERE, at the frame, for the same reason as the device chat: a long command
     // in a single approval band is unreadable. The judge (in gate(), above this) has already
     // seen the whole `summary`, and the full text is still in the transcript's tool call.
-    const ask = compactAsk(summary);
+    return askHuman(compactAsk(summary), id);
+  }
+  function askHuman(ask, id = randomUUID()) {
     return new Promise((resolve) => {
       pendingApprovals.set(id, resolve);
       pendingApprovals.asks.set(id, ask);
@@ -2689,6 +2766,32 @@ async function startDecisionChat(ws, blob) {
   // report "the user asked me to" - that would hand the decision back to the model, which is
   // the whole thing being prevented.
   const techSaid = [];
+  // JUDGE MODE, GO MODE, OVERRULED REFUSALS (judge-control.js) - see the device chat.
+  const judgeCtl = makeJudgeControl({
+    techSaid,
+    present: () => !!hub?.presence?.ownerSocket || !!remote?.active,
+    prompt: (summary, tail) => askHuman(compactAsk(summary) + tail),
+    note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text })); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, histKey, sessionId),
+    who: () => hub?.presence?.owner?.display || hub?.presence?.owner?.username || blob.user_display || blob.username || "",
+  });
+  techSaid.push = (...turns) => { const n = Array.prototype.push.apply(techSaid, turns); try { judgeCtl.observe(); } catch { /* a note must never cost the turn */ } return n; };
+  const driverIsAdmin = () => (hub?.presence?.owner ? !!hub.presence.owner.isAdmin : !!(blob.is_admin || blob.is_superuser));
+  // /unguard (guard-bypass.js): a Super Admin holding the seat lifts the credential-command
+  // "would print or save the password" check for N minutes. Never persisted; follows the seat.
+  const guardBypass = makeGuardBypass({
+    isAdmin: () => (!!hub?.presence?.ownerSocket || !!remote?.active) && driverIsAdmin(),
+    who: () => hub?.presence?.owner?.display || hub?.presence?.owner?.username || blob.user_display || blob.username || "",
+    note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text })); } catch { /* socket gone */ } },
+    log: (...a) => log(...a, histKey, sessionId),
+  });
+  function judgeModeCommand(arg) {
+    const a = String(arg || "").trim().toLowerCase();
+    if (!a) return judgeCtl.describe();
+    if (!judgeCtl.setMode(a)) return `Unknown judge mode "${a}". Use advisory, strict or off.`;
+    try { hub.send(JSON.stringify({ type: "judge_mode_state", value: judgeCtl.mode })); } catch { /* no viewer */ }
+    return judgeCtl.describe();
+  }
   const CLOSE_INTENT = /\b(close|closing|closed|resolve|resolved|cancel|cancelled|canceled)\b/i;
   const CLOSE_TARGET = /\b(ticket|it|this|them|out|up)\b/i;
   const NEGATED = /\b(do ?n'?t|dont|do not|never|no need|hold off|not yet|don'?t yet|before you|wait)\b[^.!?]{0,60}\b(clos|resolv|cancel)/i;
@@ -2747,7 +2850,11 @@ async function startDecisionChat(ws, blob) {
     if (kind === "device") {
       if (readonly) return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
       const v = await judged(kind, summary);
-      if (v?.verdict === "deny") return { ok: false, reason: judgeDenialText(v) };
+      // The technician outranks the judge when they are at the window (judge-control.js).
+      if (v?.verdict === "deny") {
+        const o = await judgeCtl.overrule(v, summary, kind, judgeDenialText);
+        return o.ok ? { ok: true } : { ok: false, reason: o.reason };
+      }
       if (autoApprove && (!judge?.active() || v?.verdict === "approve")) return { ok: true };
       return { ok: await requestApproval(summary + judgeLine(v)) };
     }
@@ -2869,7 +2976,11 @@ async function startDecisionChat(ws, blob) {
         return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to change the quotation." };
       }
       const v = await judged(kind, summary);
-      if (v?.verdict === "deny") return { ok: false, reason: judgeDenialText(v) };
+      if (v?.verdict === "deny") {
+        const o = await judgeCtl.overrule(v, summary, kind, judgeDenialText);
+        if (!o.ok) return { ok: false, reason: o.reason };
+        return { ok: true };
+      }
       if (autoApprove && (!judge?.active() || v?.verdict === "approve")) {
         log("sales action auto-approved", histKey, sessionId, String(summary).slice(0, 160));
         return { ok: true };
@@ -2961,7 +3072,7 @@ async function startDecisionChat(ws, blob) {
   // end-of-turn consult - the AI was calling it when nothing was blocked (25s each), and the
   // judge already reviews every action. consultOnBlocked() below is the one trigger.
   tools.push(credentialCommandTool({
-    hd, authorizerRef, mutatingMatch: toolsMutatingMatch, ticketRef: ticketRef || leadRef || "",
+    hd, authorizerRef, mutatingMatch: toolsMutatingMatch, ticketRef: ticketRef || leadRef || "", guardBypass,
     deviceGate: (summary) => gate("device", summary),
     secretGate: (summary, opts) => gate("secret", summary, opts),
   }));
@@ -3259,6 +3370,7 @@ async function startDecisionChat(ws, blob) {
       autoapprove_allowed: autoapproveAllowed,
       autocredential_allowed: autocredentialAllowed,
       autototp_allowed: autototpAllowed,
+      judge_mode_allowed: driverIsAdmin(), judge_mode: judgeCtl.mode,
       caps_granted: granted,
       reason,
     }));
@@ -3557,6 +3669,8 @@ async function startDecisionChat(ws, blob) {
     log, key: histKey, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
     grants: () => authorizer?.grants() || [],
+    standing: () => judgeCtl.brief(),
+    mode: () => judgeCtl.mode,
   });
   authorizer = makeAuthorizer({
     groupState, techSaid, session: () => session, hd, ticketRef: ticketRef || "",
@@ -3654,10 +3768,30 @@ async function startDecisionChat(ws, blob) {
         off: "Pi will not email the customer; it will draft for you instead.",
       },
     },
+    actions: {
+      go: {
+        allowed: true,
+        run: (arg, who) => judgeCtl.command(arg, who || blob.username || ""),
+        state: () => (judgeCtl.grants().length ? "on" : "off"),
+      },
+      judge: {
+        get allowed() { return driverIsAdmin(); },
+        denied: "Only an administrator can change how the judge works.",
+        run: (arg) => judgeModeCommand(arg),
+        state: () => judgeCtl.mode,
+      },
+      unguard: {
+        get allowed() { return driverIsAdmin(); },
+        denied: "Only a Super Admin holding this window can lift the credential guard.",
+        run: (arg, who) => guardBypass.command(arg, hub?.presence?.owner?.display || who || blob.username || ""),
+        state: () => (guardBypass.active() ? "lifted" : "on"),
+      },
+    },
     label: { get: () => sessionLabel, set: (v) => applyLabel(v) },
     info: () => ({
       Model: session?.model?.name || model?.name || blob.model_id,
       Ticket: ticketRef,
+      Judge: judgeCtl.describe(),
     }),
   });
 
@@ -3672,6 +3806,8 @@ async function startDecisionChat(ws, blob) {
     multi: false, machines: [],
     // Server-fed autocomplete: never offers a switch this role does not carry.
     commands: chatCmds.spec(),
+    judge_mode: judgeCtl.mode,
+    judge_mode_allowed: driverIsAdmin(),
     model: { provider: effectiveModel.provider, model_id: effectiveModel.model_id, display: model.name },
     model_source: effectiveModel.source,
     model_remembered_denied: effectiveModel.remembered || "",
@@ -4001,6 +4137,10 @@ async function startDecisionChat(ws, blob) {
         case "set_autototp":
           applyAutoTotp(msg.value);
           announce(chatCmds.describe("totp"));
+          break;
+        case "set_judge_mode":
+          if (!driverIsAdmin()) { hub.sendTo?.(sock, { type: "error", message: "Only an administrator can change the judge mode." }); break; }
+          announce(judgeModeCommand(msg.value));
           break;
         case "set_auto_summarize":
           autoCompact?.setEnabled(msg.value, who?.user || blob.username || "");

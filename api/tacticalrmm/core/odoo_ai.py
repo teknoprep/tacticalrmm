@@ -138,35 +138,23 @@ def _resolve_user(email: str):
 
 
 def _allowed_models(user):
-    """Which models this user may use.
+    """Which models this user may use - the ONE rule, from core/ai_access.py.
 
-    This mirrors the existing resolver in core.views.AIDecisionSession so there
-    is one rule in force, including its fallback: a role with no explicitly
-    allowed models gets the models flagged `is_default`. That fallback is what
-    makes "no permissions configured" mean "default model only".
+    A role that names models gets exactly those; a role that names none gets the starred
+    default; a role switched to NONE (ai_no_models) gets nothing, and the panel says so
+    rather than opening on a model the role was denied.
     """
-    from core.models import AIModel
-
-    enabled = AIModel.objects.filter(
-        enabled=True, provider__enabled=True
-    ).select_related("provider")
+    from core.ai_access import allowed_models
 
     if user is None:
-        return [m for m in enabled if m.is_default]
+        from core.models import AIModel
 
-    is_super = user.is_superuser or (user.role and user.role.is_superuser)
-    if is_super:
-        return list(enabled)
-
-    role = user.role
-    allowed = list(
-        role.ai_allowed_models.filter(
-            enabled=True, provider__enabled=True
-        ).select_related("provider")
-        if role
-        else AIModel.objects.none()
-    ) or [m for m in enabled if m.is_default]
-    return allowed
+        return list(
+            AIModel.objects.filter(enabled=True, provider__enabled=True)
+            .select_related("provider")
+            .filter(is_default=True)
+        )
+    return allowed_models(user)
 
 
 def _mdict(model, with_key=False):
@@ -235,7 +223,7 @@ def identity(request):
             and (
                 user.is_superuser
                 or (user.role and user.role.is_superuser)
-                or (user.role and user.role.can_use_ai_mutate)
+                or (user.role and getattr(user.role, "ai_write_tier", "none") != "none")
             )
         ),
     })
@@ -275,8 +263,13 @@ def session(request):
     user, reason = _resolve_user(email)
     models = _allowed_models(user)
     if not models:
+        # A role set to NONE is a decision, not a broken install: say which, with 403.
+        from core.ai_access import denied_message
+
+        why = denied_message(user)
         return JsonResponse(
-            {"error": "No AI models are enabled on the RMM server."}, status=503
+            {"error": why or "No AI models are enabled on the RMM server."},
+            status=403 if why else 503,
         )
 
     requested = (payload.get("ai_model") or "").strip()
@@ -300,7 +293,11 @@ def session(request):
     # group. A model the user explicitly picked in the panel still wins, and any failure falls
     # back to the old behaviour rather than breaking the chat.
     group_fields = {}
-    if not requested:
+    # A role set to NONE for agent groups may not ride a group's roster here either - the
+    # ERP panel then runs on the individual model resolved above.
+    from core.ai_access import groups_denied as _groups_denied
+
+    if not requested and not _groups_denied(user):
         try:
             from core.agent_groups import headless_orchestrator_fields
 
@@ -349,6 +346,7 @@ def session(request):
         "api_key": chosen.provider.api_key,
         "allowed_models": [_mdict(m, with_key=True) for m in models],
         # --- flags: this surface never acts on RMM or Odoo directly ---
+        "write_tier_max": "none",
         "mutate_allowed": False,
         "allow_mutating": False,
         "autoapprove_allowed": False,

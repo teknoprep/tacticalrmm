@@ -66,6 +66,48 @@ function loadBrand() {
 
 export const BRAND = loadBrand();
 
+/** IS THE CONFIGURED LOGO ACTUALLY A PICTURE? Asked once at startup.
+ *
+ *  An image URL can answer 200 and still be a placeholder. Odoo does exactly that: a /web/image/
+ *  URL for a missing attachment id returns its bundled placeholder.png (256x256, grey) WITH
+ *  status 200 and content-type image/png, so nothing logs an error and every AI-branded email
+ *  goes out with a grey box in the header. That is how `…/web/image/1330-24f164ad/…` survived in
+ *  this deployment and in the send_email prompt (owner, 2026-11-23: "why is the logo never there?").
+ *
+ *  On any doubt the logo is DROPPED from BRAND, which is the degradation the templates already
+ *  know: the company name is used as text instead. A wrong logo is worse than no logo, and this
+ *  way a dead URL can never be pasted into an email template again. */
+export async function verifyLogo({ fetchImpl = globalThis.fetch, timeoutMs = 8000, minBytes = 500 } = {}) {
+  const url = String(BRAND.logoUrl || "").trim();
+  if (!url) return { ok: false, reason: "no logoUrl configured" };
+  if (typeof fetchImpl !== "function") return { ok: false, reason: "no fetch available to check the logo" };
+  const drop = (reason) => {
+    BRAND.logoUrl = "";
+    console.log(`${new Date().toISOString()} brand_logo_invalid ${url} - ${reason}. ` +
+      `Emails and quotation notes will use the company name as text instead of a logo.`);
+    return { ok: false, reason };
+  };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, { signal: ctrl.signal, redirect: "follow" });
+    const h = res?.headers;
+    const type = String(h?.get?.("content-type") || "");
+    const len = Number(h?.get?.("content-length") || 0);
+    const disp = String(h?.get?.("content-disposition") || "");
+    if (!res?.ok) return drop(`HTTP ${res?.status}`);
+    if (!type.toLowerCase().startsWith("image/")) return drop(`content-type "${type || "(none)"}" is not an image`);
+    if (/placeholder/i.test(disp) || /placeholder\.png/i.test(url))
+      return drop("the server answered with its placeholder image - the URL points at a picture that does not exist");
+    if (len && len < minBytes) return drop(`only ${len} bytes - too small to be a logo`);
+    return { ok: true, url, bytes: len || null, type };
+  } catch (e) {
+    return drop(String(e?.message || e).slice(0, 200));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** One-block policy text injected into AI system prompts. */
 export function brandEmailPolicy() {
   const b = BRAND;

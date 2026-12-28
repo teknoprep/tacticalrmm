@@ -11,6 +11,7 @@ from .models import (
     AIAgentGroupMember,
     AIModel,
     AIProvider,
+    AIProviderKey,
     AITask,
     AITicketAutomationSubject,
     AITicketCompletion,
@@ -43,9 +44,26 @@ class HostedCoreMixin:
 
 class CoreSettingsSerializer(HostedCoreMixin, serializers.ModelSerializer):
     all_timezones = serializers.SerializerMethodField("all_time_zones")
+    ai_anthropic_admin_key_set = serializers.SerializerMethodField()
 
     def all_time_zones(self, obj):
         return ALL_TIMEZONES
+
+    def get_ai_anthropic_admin_key_set(self, obj) -> bool:
+        return bool(obj.ai_anthropic_admin_key)
+
+    def validate_ai_key_rotation_lead_days(self, value):
+        if value < 1 or value > 30:
+            raise serializers.ValidationError("Must be between 1 and 30 days.")
+        return value
+
+    def validate_ai_anthropic_admin_key(self, value):
+        v = (value or "").strip()
+        if v and not v.startswith("sk-ant-admin"):
+            raise serializers.ValidationError(
+                "That is not an Anthropic admin key (it must start with sk-ant-admin)."
+            )
+        return v
 
     def validate(self, attrs):
         instance = getattr(self, "instance", None)
@@ -202,13 +220,16 @@ class CoreSettingsSerializer(HostedCoreMixin, serializers.ModelSerializer):
     class Meta:
         model = CoreSettings
         fields = "__all__"
+        extra_kwargs = {"ai_anthropic_admin_key": {"write_only": True, "required": False}}
+        read_only_fields = ("ai_key_rotation_status",)
 
 
 # for audting
 class CoreSerializer(HostedCoreMixin, serializers.ModelSerializer):
     class Meta:
         model = CoreSettings
-        fields = "__all__"
+        # the Anthropic admin key is a secret and must never enter the audit log
+        exclude = ("ai_anthropic_admin_key",)
 
 
 class CustomFieldSerializer(serializers.ModelSerializer):
@@ -834,3 +855,64 @@ class AITicketAutomationSubjectSerializer(serializers.ModelSerializer):
             out.append(a)
         return out
 
+
+class AIProviderKeySerializer(serializers.ModelSerializer):
+    """A pool key. `api_key` is write-only: only `api_key_set` and the hint ever go out."""
+
+    api_key_set = serializers.SerializerMethodField()
+    in_use = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AIProviderKey
+        fields = (
+            "id",
+            "provider",
+            "label",
+            "api_key",
+            "api_key_set",
+            "anthropic_key_id",
+            "key_hint",
+            "status",
+            "expires_at",
+            "workspace_id",
+            "promoted_at",
+            "retired_at",
+            "last_synced",
+            "last_error",
+            "in_use",
+        )
+        read_only_fields = (
+            "provider",
+            "anthropic_key_id",  # set only by the rotation job, never trusted from a client
+            "key_hint",
+            "status",
+            "workspace_id",
+            "promoted_at",
+            "retired_at",
+            "last_synced",
+            "last_error",
+        )
+        extra_kwargs = {"api_key": {"write_only": True, "required": False}}
+
+    def get_api_key_set(self, obj) -> bool:
+        return bool(obj.api_key)
+
+    def get_in_use(self, obj) -> bool:
+        return bool(obj.api_key) and obj.api_key == obj.provider.api_key
+
+    def validate_label(self, value):
+        v = (value or "").strip()
+        if not v:
+            raise serializers.ValidationError("Give the key a label.")
+        return v
+
+    def validate_api_key(self, value):
+        v = (value or "").strip()
+        if not v:
+            raise serializers.ValidationError("A key is required.")
+        return v
+
+    def validate(self, attrs):
+        if self.instance is None and not attrs.get("api_key"):
+            raise serializers.ValidationError({"api_key": "A key is required."})
+        return attrs

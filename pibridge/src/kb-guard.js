@@ -7,7 +7,7 @@ import path from "node:path";
 import {
   normaliseEntry, slugTopic, entryHash, checkClock, checkScope, classifyBasis, parseBlocks,
   resolveBlocks, dedupe, planChange, budgetVerdict, renderMarker, chatLine, WINDOW_MS, HOUR_MS,
-  checkCleanupInstruction, editChatLine, CLEANUPS_PER_HOUR, MAX_TARGETS,
+  checkCleanupInstruction, checkKbInstruction, editChatLine, CLEANUPS_PER_HOUR, MAX_TARGETS,
 } from "./kb-write.js";
 
 // ---- what the model has actually SEEN ----------------------------------------------------
@@ -64,7 +64,12 @@ export function fileBudget(file) {
 function makeBudget(load, save, turns) {
   return {
     stamps: (ticket) => (load().tickets?.[ticket] || []),
-    turnUsed: (ticket, turn) => turn != null && turns.get(ticket) === turn,
+    // A COUNT of writes in this turn, not a boolean: the per-turn cap is 3 now (kb-write.js
+    // PER_TURN), so "was this turn used?" stopped being the right question.
+    turnUsed: (ticket, turn) => {
+      const e = turns.get(ticket);
+      return turn != null && e && e.turn === turn ? e.n : 0;
+    },
     recentAt: (key) => (load().recent?.[key] || 0),
     record({ ticket, turn, now, recentKey }) {
       const t = new Date(now).getTime();
@@ -74,7 +79,10 @@ function makeBudget(load, save, turns) {
       if (recentKey) st.recent[recentKey] = t;
       for (const [k, v] of Object.entries(st.recent)) if (t - v > WINDOW_MS) delete st.recent[k];
       save(st);
-      if (turn != null) turns.set(ticket, turn);
+      if (turn != null) {
+        const e = turns.get(ticket);
+        turns.set(ticket, e && e.turn === turn ? { turn, n: e.n + 1 } : { turn, n: 1 });
+      }
     },
   };
 }
@@ -197,6 +205,18 @@ export function createKbGuard({
       if (!ov.partnerId) return fail("partner_id is required", "none");
       if (!body0) return fail("the entry is empty", "none");
       if (body0.length > maxLen) return fail(`entry is ${body0.length} characters (limit ${maxLen}): one outcome per entry, as a few sentences`, "none");
+      // "… supersedes everything above" is how a reversal hides: the older claims stay in the
+      // article, recall still sees them, and the newest block argues with them by hand. The
+      // repair is a pointer (correction + retract of the ref that was wrong), so this is
+      // refused rather than written. Until 2026-11-18 this was caught only by the 1-per-turn
+      // budget - an accident, not a rule - and raising that cap exposed it (test replay,
+      // TICKET/63975: "FINAL: … supersedes everything above").
+      if (/\bsupersed(e|es|ing)\s+(everything|all)\b/i.test(body0))
+        return fail(
+          "do not write \"supersedes everything above\" - use kind:\"correction\" with target_ref " +
+          "for the entry that was wrong (plus kb_retract if it must leave recall), one line each",
+          evidence?.kind || "none",
+        );
 
       const clock = checkClock({ leadingDate, date }, now());
       if (!clock.ok) return fail(clock.reason, "none");
@@ -228,6 +248,7 @@ export function createKbGuard({
         // repair impossible in the turn the error is found. The hourly cap still applies.
         exempt = "turn";
       }
+      if (checkKbInstruction({ techTurns: techSaid }).ok) exempt = "asked";
       const ref = entryHash({ ticket: ticketRef, topic: tTopic, state: basis.state, text: body });
       const recentKey = `${ov.partnerId}|${tTopic}|${basis.state}`;
       const dup = dedupe({ blocks, hash: ref, topic: tTopic, state: basis.state, kind: k, now: now(), recentAt: budget.recentAt(recentKey) });
@@ -236,9 +257,11 @@ export function createKbGuard({
       const tk = ticketKey(ov), turn = turnId(techSaid);
       const bv = budgetVerdict({ stamps: budget.stamps(tk), turnUsed: budget.turnUsed(tk, turn), now: now(), exempt });
       if (!bv.ok) return fail(bv.reason, basis.basis, sc.scope);
+      // Recorded BEFORE the await: parallel calls in one turn used to all pass the check and
+      // then all record (TICKET/60427 got 4 writes under a cap of 3, 2 in one turn).
+      budget.record({ ticket: tk, turn, now: now(), recentKey: k === "entry" ? recentKey : "" });
 
       const out = await append(ov, { date: clock.server, state: basis.state, ref, topic: tTopic, kind: tKind, target: tTarget, body, extra });
-      budget.record({ ticket: tk, turn, now: now(), recentKey: k === "entry" ? recentKey : "" });
       const verb = k === "correction" ? `corrected ${tTarget}` : k === "amend" ? `amended ${tTarget}` : "written";
       return result(label, { scope: sc.scope, action: `${verb} (${basis.state}, ref ${ref})`, basis: basis.basis, ref, extra: { result: out, state: basis.state } });
     },
@@ -274,12 +297,13 @@ export function createKbGuard({
       const clock = checkClock({ leadingDate: lead }, now());
       if (!clock.ok) return fail(clock.reason);
       const tk = ticketKey(ov), turn = turnId(techSaid);
-      const bv = budgetVerdict({ stamps: budget.stamps(tk), turnUsed: budget.turnUsed(tk, turn), now: now() });
+      // A global article only exists because the technician asked (globalAuth above).
+      const bv = budgetVerdict({ stamps: budget.stamps(tk), turnUsed: budget.turnUsed(tk, turn), now: now(), exempt: "asked" });
       if (!bv.ok) return fail(bv.reason);
+      budget.record({ ticket: tk, turn, now: now() });
       const quote = squashText(auth.text).slice(0, 200);
       const next = field ? { ...args, [field]: `${args[field]}\n\n[Requested by the technician${ticketRef ? ` on ${ticketRef}` : ""}: "${quote}"]` } : args;
       const out = await ops.create_global_kb_article(next);
-      budget.record({ ticket: tk, turn, now: now() });
       return result({ ...ov, label: String(args.title || "global article") }, { scope: "global", action: "written (technician instruction)", basis: "instruction", extra: { result: out } });
     },
 
@@ -388,6 +412,7 @@ export async function runKbOp(guard, op, args = {}) {
   // A cleanup is refused as a set of targets; a capture as one entry.
   const noun = op === "edit_ai_kb_article" ? "targets" : "entry";
   return `${r.chatLine}\n` + (r.refused
-    ? `NOTHING WAS WRITTEN. Fix the cause named above; do not resend the same ${noun} unchanged. Show the technician the line above.`
+    ? `NOTHING WAS WRITTEN. Fix the cause named above and call again IN THIS TURN; do not resend the same ${noun} ` +
+      `unchanged, and never tell the technician you will do it in a later turn. Show them the line above.`
     : `Show the technician the line above.${r.ref ? ` Ref: ${r.ref}.` : ""}${outcome}`);
 }

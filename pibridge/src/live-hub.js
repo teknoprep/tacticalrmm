@@ -82,6 +82,9 @@ const PERM_KEYS = ["mutate_allowed", "autoapprove_allowed", "autocredential_allo
 function pickPerms(src = {}) {
   const out = {};
   for (const k of PERM_KEYS) if (typeof src?.[k] === "boolean") out[k] = src[k];
+  // Write mode carries a ceiling TIER, not a boolean (role.ai_write_tier). Dropping it
+  // left the session clamped to the opener's ceiling when a higher-tier admin took over.
+  if (typeof src?.write_tier_max === "string") out.write_tier_max = src.write_tier_max;
   return out;
 }
 
@@ -423,7 +426,7 @@ export function makeHub({ key, graceMs, log, onDispose, onOwnerChange = () => {}
 export const DRIVING_FRAMES = new Set([
   "prompt", "steer", "abort", "approve", "deny", "compact", "compact_cancel",
   "set_autoapprove", "set_readonly", "set_model", "set_group", "set_label",
-  "set_autocredential", "set_allow_email",
+  "set_autocredential", "set_allow_email", "set_autototp", "set_judge_mode",
   "queue_add", "queue_edit", "queue_remove", "queue_run_next", "queue_set_auto",
   "queue_set_auto_clear", "queue_pause", "queue_resume", "queue_clear_done", "queue_clear",
   "queue_answer", "queue_dismiss", "queue_clear_history", "queue_set_status",

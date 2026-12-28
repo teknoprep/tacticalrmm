@@ -25,8 +25,10 @@ CAPABILITIES = [
         "id": "write",
         "label": "Write mode (change devices)",
         "blob": "mutate_allowed",
-        "role_perm": "can_use_ai_mutate",
-        "hint": "Lets the chat run commands that MODIFY a device. Approvals and the judge still apply.",
+        # Not a boolean role permission: the role carries a ceiling tier (ai_write_tier).
+        # A grant adds write up to Config when the role has none or less.
+        "role_perm": None,
+        "hint": "Lets the chat run commands that MODIFY a device, up to its write tier. Approvals and the judge still apply.",
     },
     {
         "id": "autoapprove",
@@ -121,8 +123,22 @@ def active_caps(user, scope_kind: str, scope_ref: str) -> set:
     return out & set(CAP_IDS)
 
 
+def _role_write_tier(user) -> str:
+    from accounts.models import ai_write_tier_for
+
+    return ai_write_tier_for(user)
+
+
+def _higher_tier(a: str, b: str) -> str:
+    from accounts.models import AI_WRITE_TIER_ORDER
+
+    return a if AI_WRITE_TIER_ORDER.get(a, 0) >= AI_WRITE_TIER_ORDER.get(b, 0) else b
+
+
 def role_allows(user, cap_id: str) -> bool:
     """Does the user's ROLE already allow this? (Superusers allow everything.)"""
+    if cap_id == "write":
+        return _role_write_tier(user) != "none"
     if user.is_superuser or (getattr(user, "role", None) and user.role.is_superuser):
         return True
     perm = _by_id.get(cap_id, {}).get("role_perm")
@@ -139,19 +155,37 @@ def resolve_perms(user, scope_kind: str, scope_ref: str) -> dict:
     perms = {}
     granted = []
     for cap_id, spec in _by_id.items():
+        if cap_id == "write":
+            continue
         role_ok = role_allows(user, cap_id)
         has = role_ok or cap_id in caps
         perms[spec["blob"]] = bool(has)
         if has and not role_ok:
             granted.append(cap_id)
-    return {"perms": perms, "granted": sorted(granted), "caps": sorted(caps)}
+    # Write mode carries a TIER ceiling, not a boolean. The role sets it; an admin grant
+    # of `write` raises a lower/absent role to Config (never past the role if the role has
+    # more), and a grant only counts when the role itself could not write.
+    role_tier = _role_write_tier(user)
+    effective_tier = role_tier
+    if "write" in caps:
+        effective_tier = _higher_tier(effective_tier, "config")
+        if role_tier == "none":
+            granted.append("write")
+    perms["write_tier_max"] = effective_tier
+    perms["mutate_allowed"] = effective_tier != "none"
+    return {"perms": perms, "granted": sorted(set(granted)), "caps": sorted(caps)}
 
 
 def apply_caps(blob: dict, user, scope_kind: str, scope_ref: str) -> dict:
     """OR the grants into a chat blob. Returns {cap: True} for the ones a GRANT provided, so the
     window can say "granted for this ticket" rather than pretending the role allows it."""
     r = resolve_perms(user, scope_kind, scope_ref)
+    tier = r["perms"].get("write_tier_max", "none")
+    blob["write_tier_max"] = _higher_tier(blob.get("write_tier_max") or "none", tier)
+    blob["mutate_allowed"] = blob["write_tier_max"] != "none"
     for field, val in r["perms"].items():
+        if field in ("write_tier_max", "mutate_allowed"):
+            continue
         if val:
             blob[field] = True          # a grant can only ever ADD to what the role allows
     blob["caps"] = r["caps"]

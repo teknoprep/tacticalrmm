@@ -14,6 +14,35 @@
 // every turn. This is display, and no one scrolls back through seven hundred messages.
 const TRANSCRIPT_MAX_BYTES = Number(process.env.PI_TRANSCRIPT_MAX_BYTES || 700000);
 
+// What a set of display messages contributes to the chat's work-time box. The window
+// computes AI working time from run_cost rows (ms) and its human comparison from
+// user/assistant/toolCall counts - both over the messages it RECEIVES. So when the byte
+// bound drops the start of a transcript it has to report what was dropped, or the box
+// silently compares a partial step count against recent runs and can show a human
+// estimate below the AI's own elapsed time (ticket 65788, 2026-12-24).
+function workOf(messages) {
+  const work = { ai_ms: 0, tool_steps: 0, prompts: 0, answers: 0 };
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === "system" && Number(m.ms) > 0) {
+      work.ai_ms += Number(m.ms);
+    } else if (m.role === "user") {
+      work.prompts += 1;
+    } else if (m.role === "assistant") {
+      const content = Array.isArray(m.content)
+        ? m.content
+        : (m.content == null ? [] : [{ type: "text", text: String(m.content) }]);
+      let text = false;
+      for (const c of content) {
+        if (c?.type === "toolCall") work.tool_steps += 1;
+        if (c?.type === "text" && typeof c.text === "string" && c.text.trim()) text = true;
+      }
+      if (text) work.answers += 1;
+    }
+  }
+  return work;
+}
+
 export function boundTranscript(messages, maxBytes = TRANSCRIPT_MAX_BYTES) {
   const all = Array.isArray(messages) ? messages : [];
   if (maxBytes <= 0) return all;
@@ -38,6 +67,9 @@ export function boundTranscript(messages, maxBytes = TRANSCRIPT_MAX_BYTES) {
   }
   const trimmed = kept.filter((m) => m?.role !== "toolResult" || callIds.has(m.toolCallId));
   const dropped = all.length - trimmed.length;
+  // Everything before the kept tail was cut by the byte bound. Carry its work totals on
+  // the notice so time/cost figures still describe the whole conversation.
+  const droppedWork = workOf(all.slice(0, all.length - kept.length));
   return [
     {
       role: "system",
@@ -47,6 +79,7 @@ export function boundTranscript(messages, maxBytes = TRANSCRIPT_MAX_BYTES) {
           `--- ${dropped} earlier message${dropped === 1 ? "" : "s"} are not shown in this window. ` +
           `The assistant still has them in context, and the full record is in AI History. ---`,
       }],
+      work: droppedWork,
     },
     ...trimmed,
   ];

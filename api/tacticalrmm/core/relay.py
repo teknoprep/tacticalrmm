@@ -9,7 +9,14 @@ in the bridge with the RMM's keys and are written to the spend ledger as surface
 Key management endpoints (the Settings UI and `manage.py relay_keys` both use this logic):
   GET    /core/ai/relay/keys/        list (admins: all, others: their own)
   POST   /core/ai/relay/keys/        issue a key - the full key is returned ONCE
+  PATCH  /core/ai/relay/keys/<pk>/   edit scope/label/budget WITHOUT re-issuing the key
   DELETE /core/ai/relay/keys/<pk>/   revoke
+
+SCOPE = GROUPS AND ROLES (owner, 2026-11-12). A key reaches the groups on it, and optionally
+only the listed ROLES (members) of those groups - "agents" as well as teams. Empty member list
+= every role, which is what every key issued before this change has, so nothing moved under
+them. Changing scope is a PATCH: the secret and key_id never change, so access can be widened
+or narrowed without handing out a new key.
 """
 
 from __future__ import annotations
@@ -19,12 +26,14 @@ import hmac
 from decimal import Decimal
 
 from django.conf import settings
-from django.db.models import Sum
+from django.db.models import F, Sum
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.ai_access import allowed_group_ids, forbidden_groups
+from core.relay_scope import filter_group_roles, opening_group, resolve_default_group
 from tacticalrmm.permissions import _has_perm
 
 
@@ -71,6 +80,14 @@ def key_public(row, *, spend: bool = True) -> dict:
         "username": row.user.username,
         "email": row.user.email or "",
         "groups": [{"id": g.id, "name": g.name, "slug": g.slug} for g in row.groups.all()],
+        # ROLE-LEVEL SCOPE (owner, 2026-11-12). Empty = every role of the groups above, which is
+        # what a key issued before this existed has.
+        "roles": [
+            {"id": m.id, "group": m.group.slug, "group_id": m.group_id, "role": m.role}
+            for m in row.members.all()
+        ],
+        "role_scope": "custom" if row.members.exists() else "all",
+        "default_group": row.default_group.slug if row.default_group else None,
         "created": row.created.isoformat() if row.created else None,
         "created_by": row.created_by,
         "expires_at": row.expires_at.isoformat() if row.expires_at else None,
@@ -80,6 +97,7 @@ def key_public(row, *, spend: bool = True) -> dict:
         "last_used_ip": row.last_used_ip,
         "daily_budget_usd": float(row.daily_budget_usd) if row.daily_budget_usd is not None else None,
         "monthly_budget_usd": float(row.monthly_budget_usd) if row.monthly_budget_usd is not None else None,
+        "max_concurrent": row.max_concurrent,
         "allowed_ips": row.allowed_ips,
         "unlimited": row.daily_budget_usd is None and row.monthly_budget_usd is None,
         "install_sent_at": row.install_sent_at.isoformat() if row.install_sent_at else None,
@@ -129,6 +147,79 @@ def record_use(row, ip: str = "", client: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------- verify
+
+# ---- key scope: groups, and optionally individual roles (owner, 2026-11-12) ----------
+#
+# WHY: a relay key could only ever reach WHOLE groups, so "let this laptop run the IT group's
+# scout and coder, nothing else" was impossible - the answer was a new group, or handing over
+# the provider API key, which leaves the spend ledger. Granting a role is the same idea one
+# level down, and it needs no new client: the bridge already presents rmm/<group>/<role>.
+
+def granted_member_ids(row) -> set:
+    """The roles this key is limited to. EMPTY = every role of its groups (compatibility)."""
+    return {m.id for m in row.members.all()}
+
+
+def resolve_key_groups(row):
+    """-> (groups, how). `how` is "assigned", "default" or "none".
+
+    The PUBLIC default is used only when the key has no enabled group of its own: a group an
+    admin deliberately removed from a key must never come back on its own, and a key with
+    nothing assigned still fails closed unless a group is explicitly marked public.
+    """
+    group_objs = list(row.groups.filter(enabled=True).prefetch_related("members"))
+    if group_objs:
+        return group_objs, "assigned"
+    from core.models import AIAgentGroup
+
+    fallback = AIAgentGroup.public_default()
+    if fallback:
+        return [fallback], "default"
+    return [], "none"
+
+
+def resolve_members(d, groups) -> list:
+    """Roles from a payload: `member_ids` (row ids) or `roles` (["it:scout", ...]).
+
+    Every named role must belong to one of the key's groups. A role from a group the key does
+    not reach would be granted without its group - the one way this scope check could quietly
+    stop meaning anything - so that is an error, not a silent drop.
+    """
+    from core.models import AIAgentGroupMember
+
+    raw = d.get("member_ids")
+    if raw is None:
+        raw = d.get("roles")
+    if raw in (None, "", [], ()):
+        return []
+    if isinstance(raw, (str, int)):
+        raw = [x.strip() for x in str(raw).split(",")]
+    elif not isinstance(raw, (list, tuple, set)):
+        raw = [raw]
+    allowed = {g.id for g in groups}
+    out = []
+    for v in raw:
+        s = str(v).strip()
+        if not s:
+            continue
+        m = None
+        if s.isdigit():
+            m = AIAgentGroupMember.objects.filter(pk=int(s)).first()
+        elif ":" in s:
+            slug, role = s.split(":", 1)
+            m = AIAgentGroupMember.objects.filter(group__slug=slug.strip(), role=role.strip()).first()
+        if not m:
+            raise BadInput(f"no such role '{s}'")
+        if m.group_id not in allowed:
+            raise BadInput(
+                f"role '{m.role}' belongs to group '{m.group.slug}', which is not on this key - "
+                f"add the group first, then the role"
+            )
+        if m not in out:
+            out.append(m)
+    return out
+
+
 def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict:
     """The one decision. Returns {"ok": True, ...} or {"ok": False, "reason": ..., "status": ...}.
 
@@ -144,8 +235,8 @@ def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict
     key_id = AIRelayKey.parse(full_key)
     if not key_id:
         return no("malformed key")
-    row = (AIRelayKey.objects.select_related("user", "user__role")
-           .prefetch_related("groups").filter(key_id=key_id).first())
+    row = (AIRelayKey.objects.select_related("user", "user__role", "default_group")
+           .prefetch_related("groups", "members").filter(key_id=key_id).first())
     if not row or not row.matches(full_key):
         return no(f"unknown key or bad secret ({key_id})")
     u = row.user
@@ -161,10 +252,37 @@ def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict
     core = CoreSettings.objects.first()
     if not core or not core.ai_module_enabled:
         return no("AI module disabled", 503, "The AI module is disabled on this RMM.")
-    group_objs = list(row.groups.filter(enabled=True).prefetch_related("members"))
+    group_objs, how = resolve_key_groups(row)
     if not group_objs:
-        names = ", ".join(row.groups.values_list("name", flat=True)) or "(none)"
-        return no(f"key {key_id} has no enabled group", 403, f"The agent group(s) on this key are disabled: {names}.")
+        names = ", ".join(row.groups.values_list("name", flat=True))
+        if names:
+            return no(f"key {key_id} has no enabled group", 403,
+                      f"The agent group(s) on this key are disabled: {names}.")
+        return no(f"key {key_id} has no group", 403,
+                  "This key reaches no agent group. Ask an admin to add one, or to mark a default group "
+                  "for keys that have none.")
+    # ROLE SCOPE (owner, 2026-11-21). A relay key must not be a way AROUND Settings > Roles >
+    # "Allowed agent groups": if the owner's role may not use a group, the key cannot reach it
+    # either. Checked on every verify (not only at issue), so narrowing a role takes effect on
+    # the next turn, exactly like every other key check.
+    role_ids = allowed_group_ids(u)
+    dropped_groups = []
+    if role_ids is not None:
+        kept = [g for g in group_objs if g.id in role_ids]
+        dropped_groups = [g.name for g in group_objs if g.id not in role_ids]
+        if not kept:
+            names = ", ".join(dropped_groups)
+            return no(f"key {key_id} reaches only groups the user's role may not use ({names})", 403,
+                      "The agent group(s) on this key are not allowed for your role. Ask an admin "
+                      "to change the role's Pi.dev AI group access, or re-scope this key.")
+        group_objs = kept
+
+    granted = granted_member_ids(row)
+    groups = [g for g in (filter_group_roles(public_group(grp), granted) for grp in group_objs) if g.get("roles")]
+    if not groups:
+        return no(f"key {key_id} reaches no enabled role", 403,
+                  "None of the roles this key is limited to are available any more. Ask an admin to re-grant them.")
+
     if ip and not row.ip_allowed(ip):
         return no(f"ip {ip} not in allowlist for {key_id}", 403, "This key may not be used from this address.")
 
@@ -176,7 +294,6 @@ def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict
         return no(f"monthly budget spent ({key_id})", 429,
                   f"Monthly budget of ${row.monthly_budget_usd} for this key is used up.")
 
-    groups = [public_group(g) for g in group_objs]
     providers_needed = {r["provider"] for grp in groups for r in grp.get("roles", [])}
     provider_keys = {
         p.name: p.api_key
@@ -193,6 +310,10 @@ def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict
     except Exception:  # bookkeeping must never refuse a valid key
         pass
 
+    # The key's own hint wins, but only while the key can still reach that group - a stale
+    # hint must never point the client at (and so offer) something the key has lost.
+    default_slug = opening_group(groups, row.default_group_id)
+
     return {
         "ok": True,
         "user": {
@@ -206,10 +327,19 @@ def verify(username: str, full_key: str, ip: str = "", client: str = "") -> dict
             "expires_at": row.expires_at.isoformat() if row.expires_at else None,
             "daily_budget_usd": float(row.daily_budget_usd) if row.daily_budget_usd is not None else None,
             "monthly_budget_usd": float(row.monthly_budget_usd) if row.monthly_budget_usd is not None else None,
+            "max_concurrent": row.max_concurrent,
             "ledger_prefix": row.ledger_prefix,
             "spend": spend,
         },
         "groups": groups,
+        # Which group the client should open on: the key's own hint, else its only group. It is
+        # only ever a group the key can already reach (see resolve_default_group).
+        "default_group": default_slug,
+        # What this key actually reaches, so the bridge can log it and the client can say so.
+        "scope": {"groups": [g["slug"] for g in groups], "roles": len(granted) or "all", "via": how,
+                  # Named only when the owner's role blocked them, so the bridge log explains
+                  # why a group on the key is missing from what it was handed.
+                  "role_blocked_groups": dropped_groups},
         "provider_keys": provider_keys,
     }
 
@@ -268,6 +398,22 @@ def parse_ips(v) -> str:
     return ", ".join(items)
 
 
+MAX_CONCURRENT_LIMIT = 200
+
+
+def parse_max_concurrent(v):
+    """None / "" / "default" -> None (bridge default). Otherwise a whole number 1..200."""
+    if v is None or str(v).strip().lower() in ("", "none", "null", "default"):
+        return None
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        raise BadInput(f"'{v}' is not a whole number")
+    if n < 1 or n > MAX_CONCURRENT_LIMIT:
+        raise BadInput(f"max concurrent must be between 1 and {MAX_CONCURRENT_LIMIT}")
+    return n
+
+
 def resolve_budgets(d, *, is_admin: bool):
     """-> (daily, monthly) from a create/edit payload. Unlimited = both None, admins only;
     otherwise at least one cap is required (a key with no cap must be a deliberate choice)."""
@@ -282,7 +428,8 @@ def resolve_budgets(d, *, is_admin: bool):
 
 
 def issue_key(*, user, groups, label="", created_by="", expires_days=None,
-              daily_budget_usd=None, monthly_budget_usd=None, allowed_ips="", purpose=""):
+              daily_budget_usd=None, monthly_budget_usd=None, allowed_ips="", purpose="",
+              max_concurrent=None):
     from core.models import AIRelayKey
 
     expires_at = timezone.now() + dt.timedelta(days=int(expires_days)) if expires_days else None
@@ -291,6 +438,7 @@ def issue_key(*, user, groups, label="", created_by="", expires_days=None,
         daily_budget_usd=Decimal(str(daily_budget_usd)) if daily_budget_usd not in (None, "") else None,
         monthly_budget_usd=Decimal(str(monthly_budget_usd)) if monthly_budget_usd not in (None, "") else None,
         allowed_ips=allowed_ips or "",
+        max_concurrent=max_concurrent,
     )
     if purpose:
         type(row).objects.filter(pk=row.pk).update(purpose=str(purpose)[:2000])
@@ -328,7 +476,8 @@ class AIRelayKeys(APIView):
     def get(self, request):
         from core.models import AIRelayKey
 
-        qs = AIRelayKey.objects.select_related("user").prefetch_related("groups")
+        qs = (AIRelayKey.objects.select_related("user", "default_group")
+              .prefetch_related("groups", "members__group"))
         if not _is_admin(request):
             qs = qs.filter(user=request.user)
         return Response({"keys": [key_public(k) for k in qs],
@@ -352,14 +501,36 @@ class AIRelayKeys(APIView):
             return Response(f"{target.username} is inactive or does not have the 'Use AI' permission.", status=400)
         groups = resolve_groups(d)
         if not groups:
-            return Response("Pick at least one agent group.", status=400)
+            # NO GROUP NAMED: use the public default rather than refuse (owner, 2026-11-12).
+            # Only a group explicitly marked public_to_all_keys can arrive this way, so a
+            # caller cannot pick a group it was never granted.
+            groups = [g for g in [AIAgentGroup.public_default()] if g]
+            if not groups:
+                return Response(
+                    "Pick at least one agent group (no group is marked as the default for new keys).",
+                    status=400)
         try:
             daily, monthly = resolve_budgets(d, is_admin=_is_admin(request))
             ips = parse_ips(d.get("allowed_ips"))
+            members = resolve_members(d, groups)
+            default_group = resolve_default_group(d, groups)
+            mc = parse_max_concurrent(d.get("max_concurrent"))
+            if mc is not None and not _is_admin(request):
+                raise PermissionError("Only an admin can set a key's concurrency limit.")
         except PermissionError as e:
             return Response(str(e), status=403)
-        except BadInput as e:
+        except ValueError as e:
+            # BadInput, ScopeError (a default group the key does not reach) and a malformed
+            # role id are all the caller's mistake: a 400 with the reason, never a 500.
             return Response(str(e), status=400)
+        # A key must not hand out a group the OWNER'S role may not use (owner, 2026-11-21).
+        # Admin or not, the grant would otherwise be a way around Settings > Roles.
+        blocked = forbidden_groups(target, groups)
+        if blocked:
+            return Response(
+                f"{target.username}'s role may not use the agent group(s) "
+                f"{', '.join(g.name for g in blocked)}. Change the role's allowed agent groups "
+                f"first.", status=400)
         purpose = str(d.get("purpose") or "").strip()
         if not purpose:
             # Every key must be explainable later: which computer, which person, why.
@@ -368,7 +539,17 @@ class AIRelayKeys(APIView):
             user=target, groups=groups, label=str(d.get("label") or "")[:100],
             created_by=request.user.username, expires_days=d.get("expires_days") or None,
             daily_budget_usd=daily, monthly_budget_usd=monthly, allowed_ips=ips, purpose=purpose,
+            max_concurrent=mc,
         )
+        # Scope added after the key exists: role grants and the opening-group hint are both
+        # plain scope, never key material - the secret is created once and never re-derived.
+        if members:
+            row.members.set(members)
+        if default_group:
+            row.default_group = default_group
+            row.save(update_fields=["default_group"])
+        else:
+            row.refresh_from_db()
         email = None
         if d.get("send_email") in (True, "true", "1", 1):
             email = send_install_email(row, full_key, request.user.username)
@@ -385,9 +566,14 @@ class AIRelayKeyDetail(APIView):
     permission_classes = [IsAuthenticated]
 
     def patch(self, request, pk):
-        """Edit a key. Owner or admin: label, allowed_ips. Admin only: budgets / unlimited,
-        expiry, and which groups the key reaches (a user must not be able to lift their own cap
-        or widen their own access). Takes effect within 30s."""
+        """Edit a key WITHOUT re-issuing it (owner, 2026-11-12). The key_id and secret never
+        change here, so scope can be widened or narrowed while the user keeps working.
+
+        Owner or admin: label, purpose, allowed_ips. Admin only: budgets / unlimited, expiry,
+        which groups the key reaches, WHICH ROLES of those groups, and the opening-group hint
+        (a user must not be able to lift their own cap or widen their own access). The client
+        picks the change up within a minute - it re-reads its roster before every turn.
+        """
         from core.models import AIRelayKey
 
         row = AIRelayKey.objects.filter(pk=pk).first()
@@ -401,6 +587,9 @@ class AIRelayKeyDetail(APIView):
         d = request.data or {}
         fields = []
         new_groups = None
+        new_members = None
+        new_default = None
+        wants_default = False
         try:
             if "label" in d:
                 row.label = str(d.get("label") or "")[:100]
@@ -414,18 +603,39 @@ class AIRelayKeyDetail(APIView):
             wants_budget = any(k in d for k in ("unlimited", "daily_budget_usd", "monthly_budget_usd"))
             wants_expiry = any(k in d for k in ("expires_days", "never_expires"))
             wants_groups = any(k in d for k in ("group_ids", "group_id", "group"))
+            wants_members = any(k in d for k in ("member_ids", "roles"))
+            wants_default = any(k in d for k in ("default_group_id", "default_group"))
+            wants_concurrency = "max_concurrent" in d
             if (wants_budget or wants_expiry) and not admin:
                 return Response("Only an admin can change a key's budget or expiry.", status=403)
+            if wants_concurrency and not admin:
+                return Response("Only an admin can change a key's concurrency limit.", status=403)
+            if (wants_groups or wants_members or wants_default) and not admin:
+                return Response("Only an admin can change what a key reaches.", status=403)
             if wants_groups:
-                if not admin:
-                    return Response("Only an admin can change which groups a key reaches.", status=403)
                 groups = resolve_groups(d)
                 if not groups:
                     raise BadInput("Pick at least one agent group.")
                 new_groups = groups
+            # ROLES AND THE OPENING GROUP ARE CHECKED AGAINST THE GROUPS THE KEY WILL HAVE, so
+            # "narrow the groups and re-grant the roles" can be done in ONE patch.
+            target_groups = new_groups if new_groups is not None else list(row.groups.all())
+            blocked = forbidden_groups(row.user, target_groups)
+            if blocked:
+                raise BadInput(
+                    f"{row.user.username}'s role may not use the agent group(s) "
+                    f"{', '.join(g.name for g in blocked)}. Change the role's allowed agent "
+                    f"groups first.")
+            if wants_members:
+                new_members = resolve_members(d, target_groups)
+            if wants_default:
+                new_default = resolve_default_group(d, target_groups)
             if wants_budget:
                 row.daily_budget_usd, row.monthly_budget_usd = resolve_budgets(d, is_admin=admin)
                 fields += ["daily_budget_usd", "monthly_budget_usd"]
+            if wants_concurrency:
+                row.max_concurrent = parse_max_concurrent(d.get("max_concurrent"))
+                fields.append("max_concurrent")
             if wants_expiry:
                 if d.get("never_expires") in (True, "true", "1", 1) or d.get("expires_days") in (None, "", 0, "0"):
                     row.expires_at = None
@@ -443,7 +653,32 @@ class AIRelayKeyDetail(APIView):
             row.save(update_fields=fields)
         if new_groups is not None:
             row.groups.set(new_groups)
-        return Response(key_public(row))
+        notes = []
+        if new_members is not None:
+            row.members.set(new_members)
+        elif new_groups is not None:
+            # A role whose group just left the key would grant that group back through the
+            # side door. Drop those grants and SAY SO, rather than silently changing scope.
+            keep = [m for m in row.members.all() if m.group_id in {g.id for g in new_groups}]
+            dropped = [m for m in row.members.all() if m.group_id not in {g.id for g in new_groups}]
+            if dropped:
+                row.members.set(keep)
+                notes.append("removed role grants whose group is no longer on this key: " +
+                             ", ".join(f"{m.group.slug}:{m.role}" for m in dropped))
+        if wants_default:
+            row.default_group = new_default
+            row.save(update_fields=["default_group"])
+        elif (new_groups is not None and row.default_group_id
+              and row.default_group_id not in {g.id for g in new_groups}):
+            # The opening hint pointed at a group the key just lost: clear it rather than
+            # leaving a hint that verify() would ignore anyway.
+            row.default_group = None
+            row.save(update_fields=["default_group"])
+            notes.append("cleared the opening-group hint (that group is no longer on this key)")
+        out = key_public(row)
+        if notes:
+            out["note"] = "; ".join(notes)
+        return Response(out)
 
     def delete(self, request, pk):
         """DELETE = revoke (stops working within 30s, row kept as the record of who had access).
@@ -512,7 +747,7 @@ def build_install_email(row, full_key: str, sent_by: str) -> tuple[str, str, str
                   f"${row.daily_budget_usd} per day" if row.daily_budget_usd is not None else "",
                   f"${row.monthly_budget_usd} per month" if row.monthly_budget_usd is not None else "") if x))
     expires = row.expires_at.strftime("%Y-%m-%d") if row.expires_at else "never"
-    subject = f"Pi RMM access for {name} - {group_names} (delete this email after setup)"
+    subject = f"RMM AI access (pi / OMP) for {name} - {group_names} (delete this email after setup)"
 
     group_lines = "\n".join(
         f"  - {g['name']} ({g['slug']})" + (f" - {g['description']}" if g["description"] else "") for g in ginfo)
@@ -523,8 +758,8 @@ def build_install_email(row, full_key: str, sent_by: str) -> tuple[str, str, str
 
     text = f"""Hi {name},
 
-You have been given access to the RMM's AI agent group(s) from pi on your own computer. Every AI
-call goes through the RMM (company API keys, company spend tracking) - you do not need your own
+You have been given access to the RMM's AI agent group(s) from pi or OMP (omp) on your own computer.
+Every AI call goes through the RMM (company API keys, company spend tracking) - you do not need your own
 OpenAI / Anthropic / DeepSeek keys.
 
 YOUR SIGN-IN (treat the key like a password)
@@ -535,26 +770,39 @@ YOUR SIGN-IN (treat the key like a password)
   Spend limit:  {budget}  (for all groups together)
   Expires:      {expires}
 
-STEP 1 - INSTALL PI (skip if you already have it)
-  All systems: install Node.js 22.19 or newer from https://nodejs.org (LTS), then run:
-      npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-  Mac / Linux alternative:
-      curl -fsSL https://pi.dev/install.sh | sh
-  Windows: also install Git for Windows (https://git-scm.com/download/win) - pi uses Git Bash
-  to run commands. Run the npm command in PowerShell or Windows Terminal.
+STEP 1 - INSTALL PI AND/OR OMP (skip any you already have)
 
-STEP 2 - INSTALL THE RMM EXTENSION
+  PI
+    Mac / Linux:
+      curl -fsSL https://pi.dev/install.sh | sh
+    Any system with Node.js 22.19 or newer (https://nodejs.org, LTS):
+      npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+    Windows: also install Git for Windows (https://git-scm.com/download/win) - pi uses Git Bash
+    to run commands. Run the npm command in PowerShell or Windows Terminal.
+
+  OMP (oh-my-pi)
+    Mac / Linux:
+      curl -fsSL https://omp.sh/install | sh
+    Mac / Linux with Homebrew:
+      brew install can1357/tap/omp
+    Windows (PowerShell):
+      irm https://omp.sh/install.ps1 | iex
+
+STEP 2 - INSTALL THE RMM EXTENSION (same command for pi and OMP)
+  The installer detects pi and/or omp and installs the extension into whichever it finds.
   Mac / Linux (Terminal):
       curl -fsSL {RELAY_PUBLIC_URL}/client/install.sh | bash
   Windows (PowerShell):
       irm {RELAY_PUBLIC_URL}/client/install.ps1 | iex
 
-STEP 3 - SIGN IN (once)
-  Start pi (type: pi), then type:
+STEP 3 - SIGN IN (once per tool)
+  Start pi (type: pi) OR OMP (type: omp), then type:
       /rmm-login
   Enter your RMM username ({login}) and the relay key above. It signs you in to every group at once.
+  If this computer has both, sign in on pi first - omp reuses the pi sign-in if it has none of
+  its own. (Sign in inside omp instead only if you do not use pi.)
 
-STEP 4 - USE IT
+STEP 4 - USE IT (type in pi or omp)
 {use_lines}
       /rmm-status        your groups, models and spend today / this month
 {spec_block}
@@ -575,6 +823,7 @@ Sent by {sent_by} from the RMM.
 
     code = "font-family:Consolas,Menlo,monospace;background:#f4f4f4;border:1px solid #d0d7de;border-radius:4px;padding:8px 10px;display:block;white-space:pre-wrap;word-break:break-all;color:#24292f"
     h2 = "color:#1a3c6e;font-size:16px;margin:22px 0 6px"
+    h3 = "color:#1a3c6e;font-size:14px;margin:14px 0 4px"
     th = "background-color:#1a3c6e;color:#ffffff;text-align:left;padding:6px 10px"
     td = "padding:6px 10px;border-bottom:1px solid #e1e4e8;color:#24292f"
     group_rows = "".join(
@@ -586,7 +835,7 @@ Sent by {sent_by} from the RMM.
         for g in ginfo)
     html = f"""<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#24292f;background:#ffffff;max-width:760px">
 <p>Hi {e(name)},</p>
-<p>You have been given access to the RMM's <b>{e(group_names)}</b> AI agent group(s) from <b>pi</b> on your own computer.
+<p>You have been given access to the RMM's <b>{e(group_names)}</b> AI agent group(s) from <b>pi</b> or <b>OMP</b> (<code>omp</code>) on your own computer.
 Every AI call goes through the RMM (company API keys, company spend tracking) - you do <b>not</b> need your own OpenAI / Anthropic / DeepSeek keys.</p>
 
 <h2 style="{h2}">Your sign-in (treat the key like a password)</h2>
@@ -598,26 +847,36 @@ Every AI call goes through the RMM (company API keys, company spend tracking) - 
 <tr><td style="{td}"><b>Expires</b></td><td style="{td}">{e(expires)}</td></tr>
 </table>
 
-<h2 style="{h2}">Step 1 - Install pi (skip if you already have it)</h2>
-<p><b>All systems:</b> install <a href="https://nodejs.org">Node.js</a> 22.19 or newer (LTS), then run:</p>
-<code style="{code}">npm install -g --ignore-scripts @earendil-works/pi-coding-agent</code>
-<p><b>Mac / Linux alternative:</b></p>
+<h2 style="{h2}">Step 1 - Install pi and/or OMP (skip any you already have)</h2>
+<h3 style="{h3}">pi</h3>
+<p><b>Mac / Linux:</b></p>
 <code style="{code}">curl -fsSL https://pi.dev/install.sh | sh</code>
+<p><b>Any system</b> with <a href="https://nodejs.org">Node.js</a> 22.19 or newer (LTS):</p>
+<code style="{code}">npm install -g --ignore-scripts @earendil-works/pi-coding-agent</code>
 <p><b>Windows:</b> also install <a href="https://git-scm.com/download/win">Git for Windows</a> - pi uses Git Bash to run commands. Run the npm command in PowerShell or Windows Terminal.</p>
+<h3 style="{h3}">OMP (oh-my-pi)</h3>
+<p><b>Mac / Linux:</b></p>
+<code style="{code}">curl -fsSL https://omp.sh/install | sh</code>
+<p><b>Mac / Linux with Homebrew:</b></p>
+<code style="{code}">brew install can1357/tap/omp</code>
+<p><b>Windows</b> (PowerShell):</p>
+<code style="{code}">irm https://omp.sh/install.ps1 | iex</code>
 
-<h2 style="{h2}">Step 2 - Install the RMM extension</h2>
+<h2 style="{h2}">Step 2 - Install the RMM extension (same command for pi and OMP)</h2>
+<p>The installer detects pi and/or omp and installs the extension into whichever it finds.</p>
 <p><b>Mac / Linux</b> (Terminal):</p>
 <code style="{code}">curl -fsSL {e(RELAY_PUBLIC_URL)}/client/install.sh | bash</code>
 <p><b>Windows</b> (PowerShell):</p>
 <code style="{code}">irm {e(RELAY_PUBLIC_URL)}/client/install.ps1 | iex</code>
 
-<h2 style="{h2}">Step 3 - Sign in (once)</h2>
-<p>Start pi (type <code>pi</code>), then type <code>/rmm-login</code> and enter your RMM username (<b>{e(login)}</b>) and the relay key above.
-That signs you in to every group at once.</p>
+<h2 style="{h2}">Step 3 - Sign in (once per tool)</h2>
+<p>Start pi (type <code>pi</code>) <b>or</b> OMP (type <code>omp</code>), then type <code>/rmm-login</code> and enter your RMM username (<b>{e(login)}</b>) and the relay key above.
+That signs you in to every group at once.
+If this computer has both, sign in on pi first - omp reuses the pi sign-in if it has none of its own. (Sign in inside omp instead only if you do not use pi.)</p>
 
 <h2 style="{h2}">Step 4 - Use it</h2>
 <table style="border-collapse:collapse;width:100%">
-<tr><th style="{th}">Type in pi</th><th style="{th}">What it does</th></tr>
+<tr><th style="{th}">Type in pi or omp</th><th style="{th}">What it does</th></tr>
 {use_rows}
 <tr><td style="{td}"><code>/rmm-status</code></td><td style="{td}">Your groups, models and spend today / this month</td></tr>
 </table>
@@ -687,14 +946,14 @@ def build_client_upgrade_email(row, sent_by: str) -> tuple[str, str, str]:
     login = install_recipient(u) or u.username
     version = served_client_version()
     shown = f" (now v{version})" if version else ""
-    subject = "Action needed: update the Pi + RMM extension on your computer (2 minutes)"
+    subject = "Action needed: update the RMM extension for pi / OMP on your computer (2 minutes)"
 
     text = f"""Hi {name},
 
-A quick update about your RMM AI access from pi.
+A quick update about your RMM AI access from pi or OMP (omp).
 
 NOTHING ABOUT YOUR ACCESS HAS CHANGED. The relay key you already have keeps working, and you
-do NOT need a new one. This is only about the small extension pi loads on your computer.
+do NOT need a new one. This is only about the small extension pi or OMP loads on your computer.
 
 WHAT AND WHY
   The extension that gives you /rmm-login, /group and /rmm-status has been updated{shown}.
@@ -709,6 +968,7 @@ WHAT AND WHY
   If you see nothing wrong, you can still update - it takes a minute and changes nothing else.
 
 HOW TO UPDATE - one line
+  The same command updates the extension for pi and for OMP (wherever installed).
 
   Mac / Linux (Terminal):
       curl -fsSL {RELAY_PUBLIC_URL}/client/install.sh | bash
@@ -716,7 +976,7 @@ HOW TO UPDATE - one line
   Windows (PowerShell):
       irm {RELAY_PUBLIC_URL}/client/install.ps1 | iex
 
-  Then restart pi. Your sign-in is kept, so you should not need to do anything else.
+  Then restart pi (and omp if you use it). Your sign-in is kept, so you should not need to do anything else.
   If you do get asked, sign in with your RMM username ({login}) and the SAME relay key you
   already have:
       /rmm-login
@@ -735,10 +995,10 @@ Sent by {sent_by}.
     td = "padding:6px 10px;border-bottom:1px solid #e1e4e8;color:#24292f"
     html = f"""<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#24292f;background:#ffffff;max-width:760px">
 <p>Hi {e(name)},</p>
-<p>A quick update about your RMM AI access from <b>pi</b>.</p>
+<p>A quick update about your RMM AI access from <b>pi</b> or <b>OMP</b> (<code>omp</code>).</p>
 <p style="background:#eef6ff;border-left:3px solid #1a3c6e;padding:10px 12px">
 <b>Nothing about your access has changed.</b> The relay key you already have keeps working, and you
-<b>do not need a new one</b>. This is only about the small extension pi loads on your computer.</p>
+<b>do not need a new one</b>. This is only about the small extension pi or OMP loads on your computer.</p>
 
 <h2 style="{h2}">What and why</h2>
 <p>The extension that gives you <code>/rmm-login</code>, <code>/group</code> and <code>/rmm-status</code> has been updated{(' to <b>v' + e(version) + '</b>') if version else ''}.
@@ -751,11 +1011,12 @@ RMM relay error (401): Invalid, expired or revoked relay credentials.</code>
 <p>If nothing looks wrong you can still update - it takes a minute and changes nothing else.</p>
 
 <h2 style="{h2}">How to update - one line</h2>
+<p>The same command updates the extension for pi and for OMP (wherever installed).</p>
 <p><b>Mac / Linux</b> (Terminal):</p>
 <code style="{code}">curl -fsSL {e(RELAY_PUBLIC_URL)}/client/install.sh | bash</code>
 <p><b>Windows</b> (PowerShell):</p>
 <code style="{code}">irm {e(RELAY_PUBLIC_URL)}/client/install.ps1 | iex</code>
-<p>Then <b>restart pi</b>. Your sign-in is kept, so you should not need to do anything else — if you do get asked,
+<p>Then <b>restart pi</b> (and omp if you use it). Your sign-in is kept, so you should not need to do anything else — if you do get asked,
 sign in with your RMM username (<b>{e(login)}</b>) and the <b>same relay key you already have</b>:</p>
 <code style="{code}">/rmm-login</code>
 <p>Check what you are running at any time with <code>/rmm-status</code>.</p>

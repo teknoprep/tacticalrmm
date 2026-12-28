@@ -113,6 +113,34 @@ class User(AbstractUser, BaseAuditModel):
             return self.role
 
 
+# AI write mode ceiling for Pi.dev AI. The window offers Off plus the tiers up to this
+# one: tmp (scripts + staging under temp locations), config (configuration changes and
+# installing new software, data untouched), full (anything a human can undo; deletes
+# remain forbidden everywhere). Superusers always get full.
+AI_WRITE_TIER_CHOICES = [
+    ("none", "None (read-only)"),
+    ("tmp", "Temp + staging only"),
+    ("config", "Config + software installs"),
+    ("full", "Full"),
+]
+AI_WRITE_TIER_ORDER = {"none": 0, "tmp": 1, "config": 2, "full": 3}
+
+
+def ai_write_tier_for(user) -> str:
+    """The highest write tier this user may switch on. One place so every view agrees."""
+    if not user:
+        return "none"
+    if getattr(user, "is_superuser", False):
+        return "full"
+    role = getattr(user, "role", None)
+    if role is None:
+        return "none"
+    if getattr(role, "is_superuser", False):
+        return "full"
+    tier = getattr(role, "ai_write_tier", "none") or "none"
+    return tier if tier in AI_WRITE_TIER_ORDER else "none"
+
+
 class Role(BaseAuditModel):
     name = models.CharField(max_length=255, unique=True)
     is_superuser = models.BooleanField(default=False)
@@ -138,10 +166,12 @@ class Role(BaseAuditModel):
     # Pi.dev AI assistant
     can_use_ai = models.BooleanField(default=False)
     can_use_ai_autoapprove = models.BooleanField(default=False)
-    # when False the AI session is read-only: write-only tools (run script, kill
-    # process, reboot) are removed and run_command_on_device refuses commands
-    # that look destructive. Superusers always have mutate rights.
-    can_use_ai_mutate = models.BooleanField(default=False)
+    # Highest write tier the AI window may switch on (see AI_WRITE_TIER_CHOICES).
+    # "none" = read-only: write-only tools are removed and device commands that
+    # modify anything are refused. Superusers always have "full".
+    ai_write_tier = models.CharField(
+        max_length=10, choices=AI_WRITE_TIER_CHOICES, default="none"
+    )
     # Manage/delete AI tasks & bulk AI commands created by OTHER users, and on
     # agents outside this role's normal scope. Superusers always have this.
     can_manage_all_ai_tasks = models.BooleanField(default=False)
@@ -215,6 +245,22 @@ class Role(BaseAuditModel):
     ai_allowed_models = models.ManyToManyField(
         "core.AIModel", related_name="role_ai_models", blank=True
     )
+    # WHICH AGENT GROUPS THIS ROLE MAY USE (owner, 2026-11-21). A group is the TEAM of models
+    # a chat runs on (Settings > Pi.dev AI > Agent groups); the individual models above are
+    # the single-model side. Until this existed any role with can_use_ai could switch to ANY
+    # enabled group, and a group's roster may use models the model allowlist never granted.
+    #
+    # EMPTY = every enabled group, which is exactly how the app behaved before this field -
+    # so an upgrade changes nothing until an admin picks something. That is the opposite of
+    # ai_allowed_models, whose empty value already means "the starred default only".
+    ai_allowed_groups = models.ManyToManyField(
+        "core.AIAgentGroup", related_name="role_ai_groups", blank=True
+    )
+    # THE EXPLICIT NONE for each list - because "nothing picked" already means something
+    # else in both cases. Set here, the group selection / model selection above is IGNORED.
+    # Both NONE = the role cannot open an AI window at all. See core/ai_access.py.
+    ai_no_groups = models.BooleanField(default=False)
+    ai_no_models = models.BooleanField(default=False)
     can_use_file_browser = models.BooleanField(default=False)
 
     # core

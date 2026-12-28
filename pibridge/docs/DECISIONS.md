@@ -1204,3 +1204,276 @@ wall of text that pushes Approve off the screen - the opposite of what a prompt 
   the headline is protected the same way the ticket chat's already was.
 * `test/approval-text.test.mjs` pins all of it, including the one-liner case (no blank line, so
   the body - and the cut inside its first line - is the whole ask).
+
+## 2026-11-21 — Groups get the same permission the individual models already had (owner)
+
+**Decision: a technician's ROLE names which agent groups it may use, and both the group list and
+the model list get an explicit NONE.**
+
+Until today the model allowlist (`Role.ai_allowed_models`) was the only AI scope a role could
+have, and it was porous: a chat opened on a group runs the group's roster, and a roster may use
+models the allowlist never granted. So "this role may only use DeepSeek Flash" was one group
+switch away from being false. Groups were also all-or-nothing: any role with `can_use_ai` could
+pick any enabled group.
+
+- `Role.ai_allowed_groups` mirrors the model list one level up. **Empty = every enabled group**,
+  which is exactly the old behaviour, so a migration alone restricts nobody. This is
+  deliberately the opposite of the model list, where empty already meant "the starred default".
+- **NONE is its own field for each list** (`ai_no_groups`, `ai_no_models`), because "nothing
+  picked" already means something in both, leaving no way to say "none". NONE on one list leaves
+  the other working; NONE on both means the role cannot open an AI window, and the refusal names
+  the reason instead of blaming the provider config.
+- **Enforced server-side only** — `core/ai_access.py` is the single rule; the window's group
+  picker, `pick_group()`, every session endpoint, the Odoo panel and the relay key path all call
+  it. A relay key was the obvious way around it, so issuing/PATCHing a key onto a forbidden group
+  is a 400 and `verify()` re-checks on every use (a key's group list is a grant, not a bypass).
+- **Superusers stay unrestricted**, as with every other AI permission: the way to recover from a
+  role set wrong must not itself be a role.
+
+## 2026-11-18 — Ticket attachments: inventory always, look once, never twice (owner)
+
+**Decision: read the attachment LIST every time, open an image only when it is new and relevant,
+and never open the same one twice in a conversation unless the technician asks.**
+
+The prompt used to say "Look at every screenshot a ticket carries before you decide anything".
+Measured cost of that: 25 decision conversations in 7 days carry images, one of them **21**, and
+that chat ran 1060 turns for **$120**. Every image stays in the context and is re-sent on every
+later turn, so the price multiplies, and a picture already described in words buys nothing. It is
+also how a JPEG labelled `image/png` could 400 an entire turn (see the `sniffImageMime` fix).
+
+The three candidate policies, and why this one:
+
+- **Only when the technician asks** — rejected: the model then asks a human for a screenshot the
+  ticket already has (a round trip per ticket), or quietly decides the evidence is not worth
+  looking at, which is the failure the `ticket_attachment` tool was built to fix on 2026-10-06.
+- **Look at everything, every time** (the old rule) — rejected on the numbers above.
+- **Inventory first, one look, then done** — chosen:
+  1. `helpdesk_call list_ticket_attachments` early, always. Text, ~free, and it stops "can you
+     send me a screenshot" when one is attached.
+  2. Open an image when it is NEW to this conversation and the decision turns on it (error
+     dialog, UI state, a log). Not every file a ticket happens to carry.
+  3. Once opened it is IN the conversation. A second `ticket_attachment` for the same id is
+     refused with a pointer to the earlier result; re-opening requires `again: true`, which the
+     prompt only allows when the technician asked ("look again", "zoom on the dialog").
+  4. Say in one line what the picture showed ("WinBox: printer HP1020 offline, error 0x2") —
+     that sentence survives compaction, the image does not.
+  5. Guards: 10 images per conversation, and an image over ~6 MB is refused by size with a way
+     forward (crop it / send the page as PNG) instead of eating the turn.
+
+Enforced in code, not just in the prompt: `ticket_attachment` keeps a per-conversation seen-set
+and an image budget (`buildTools` is per session, so it lives as long as the chat). The set is
+in memory: after a bridge restart the transcript still holds the image and the prompt still says
+not to re-open it, but the hard refusal resets. Making the seen-set part of the session state is
+the next step if that turns out to matter.
+
+## 2026-11-18 — The KB write budget: three per turn, and it is about narration, not quality
+
+The per-turn cap was 1 and it refused the second and third legitimate finding on a live VoIP
+outage (TICKET/64298), after a verified write had already gone in. The cap exists because of
+TICKET/63975 — five blocks in thirteen minutes, a reversal, a false claim, one client's guess
+promoted to a standing rule for everyone, invented dates, and automatic recall feeding the wrong
+block back into later chats. The KB is shared by every client, so that is not a local mess.
+
+That was a quality failure, and quality is held by rules that do not count anything: verification
+(no entry without a quote from a real tool result), dedupe, the server clock, scope (global needs
+the technician's instruction quoted), corrections by ref. The budget only stops the model narrating
+a long job step by step. So: three writes per turn (distinct findings), three per hour on its own
+initiative, fifteen when the technician asks — and "save that" now counts as asking, because the
+old noun+verb match missed the way technicians actually talk. Raising the cap also exposed that
+"supersedes everything above" had only ever been blocked by the cap, so it is now refused by rule
+and answered with `kind:"correction"` + `target_ref`.
+
+## 2026-11-20 — Reading a datastore is not modifying it (mutatingMatch)
+
+TICKET/64334: the technician was told to switch on Write mode to READ the UniFi controller. The
+three refused calls were
+
+    runuser -u uosserver -- podman exec uosserver mongo --quiet --port 27117 ace --eval 'db.device.find(...)'
+
+The read-only gate classifies a shell command with `mutatingMatch` (tools.js). Its NIX_MUTATE list
+carried `/\beval\b/` to catch the shell builtin `eval`, and `--eval` matched it — so every mongo /
+mongosh / redis-cli / node `--eval` query was "a command that modifies the system".
+
+Two changes, both narrow:
+
+1. `eval` only counts when it is not a flag: `/(?<![\w-])eval\b/`. In exchange, the PAYLOAD is
+   judged instead — `DB_WRITE` matches `updateOne|updateMany|deleteOne|deleteMany|insertOne|
+   insertMany|bulkWrite|dropDatabase|renameCollection|createIndex|setParameter` and the classic
+   `.save(/.insert(/.remove(/.drop(` forms, so a write through `--eval` is still refused.
+2. A command whose OUTER verb is a text reader (`grep|rg|awk|sed|cat|tail|find|ls|jq|…`) is a read,
+   and the words in its arguments are DATA. `grep -i "kill" /var/log/unifi/server.log` used to be
+   refused because of the word "kill" in the pattern. If the reader hands work to a writer or a
+   shell — `| tee`, `| sh`, `xargs`, `find -exec`, `sed -i`, a redirect — the normal list applies
+   again, so nothing that writes slips through that way.
+
+Pinned by `test/mutating-match.test.mjs` (6 cases: the exact UniFi command, the write-through
+`--eval` cases, the grep-pattern cases, `find -exec rm`, `xargs rm`, `sed -i`).
+Not changed: a bare shell redirect (`echo x > /etc/hosts`) is still not classified as a mutation —
+a pre-existing gap, left alone deliberately rather than widening a safety gate in the same change.
+
+## 2026-11-22 — Two "controller stack down" subjects, and what may restart itself
+
+TICKET/64446 arrived from our own weekly UISP scan: the UNMS stack on host `uisp` had been dead for
+eight days because an unattended `libc6` upgrade restarted **containerd** but not **dockerd** — every
+container process was gone while `docker ps` still said "Up 2 months", so nothing alerted. A
+`systemctl restart docker` fixed it in under a minute. That is automation work, not technician work.
+
+Two subjects, one host each — `fix_target` is pinned, so the model can never choose the machine:
+
+| subject | target | reviewed actions |
+|---|---|---|
+| #40 UISP / UNMS stack down | host `uisp` (our UNMS docker stack) | `restart-uisp-stack` (restart), `reboot-uisp-host` (restart) |
+| #41 UniFi OS Server down | host `unifi` (systemd `uosserver.service`, podman container, UI on :11443) | `restart-unifi-os` (restart), `reboot-unifi-host` (restart) |
+
+Rule (both): IF the cause is known → investigate read-only → restart the SERVICE → IF the fix
+verified → reply + close; ELSE note, reboot the HOST, hand to a human. Anything unclear goes to a
+human immediately. `allow_safe_bypass` is ON because every action is declared `restart` (the
+owner's rule of 2026-10-15), `may_close_ticket` is ON, cooldown 180 minutes so a stack that keeps
+dying escalates instead of restarting in a loop, and both are scoped to the BlueCloud client.
+
+Three details that matter:
+
+* **The restart script reports `RESULT: OK` when the restart itself worked, plus a separate
+  `VERIFIED: yes|no`.** `RESULT: FAIL` ends the run and hands over (the bridge treats a failed
+  verdict as a broken reviewed action) — so putting the health verdict in that line would abort
+  the chain before the reboot branch could ever run.
+* **A `verify-…` script run through the same `apply_fix` chain would do the same**, so there is no
+  separate verify script: the restart script polls its own health and the model judges from the
+  output ("the branches are the model's").
+* **The reboot is last and hands over.** A host reboot takes the RMM agent offline, so the same run
+  cannot verify it — a person confirms. The two hosts are ours (BlueCloud), never a customer's
+  controller: a client's UniFi box needs its own subject with its own pinned target, which is the
+  point of pinning.
+
+## 2026-11-23 — The logo that was never there: a placeholder that answers 200
+
+Every HTML email the AI wrote carried a grey box instead of the BlueCloud logo, and nothing ever
+logged an error. The configured `logoUrl` was
+
+    https://www.blueuc.com/web/image/1330-24f164ad/blue_cloud_logo_A.png
+
+which Odoo answers **`200` + `image/png` + `content-disposition: inline; filename=placeholder.png`**
+— its bundled 256x256 grey placeholder, because attachment 1330 no longer resolves. A broken image
+URL that returns 200 is invisible: the model copied it faithfully, `brandEmailPolicy()` printed it
+into every prompt, and the send_email description carried a SECOND hard-coded copy of the same dead
+URL, so even fixing the config would not have fixed the prompt.
+
+Three changes, so this cannot recur silently:
+
+1. **One source of truth.** `tools.js`'s send_email description no longer contains brand literals
+   (colours, logo, phone, footer); it is built from `BRAND`. A config change now changes the prompt.
+2. **The logo is verified, not trusted.** `verifyLogo()` (`brand.js`) fetches the URL once at
+   startup and drops it from `BRAND` on ANY doubt: non-2xx, a non-image content type, a
+   `placeholder` content-disposition or file name, or an implausibly small body. Dropped means the
+   existing degradation takes over — the company name as text, never `<img src="">` — and the log
+   says `brand_logo_invalid <url> - <why>`. A wrong logo is worse than no logo.
+3. **The URL now points at the real thing:** `https://www.blueuc.com/web/image/res.company/1/logo`
+   (600x428, 16,106 bytes, `filename="BlueCloud IAAS, LLC.png"`) — the canonical company logo, so
+   changing it in Odoo updates our emails too.
+
+Pinned by `test/brand-logo.test.mjs` (5 cases: real logo passes; placeholder dropped by
+content-disposition; placeholder dropped by URL; 404 / non-image / tiny / network error all
+dropped; empty config is a quiet no-op).
+
+## 2026-11-23 — A quotation looks the same every time, because nobody writes its HTML any more
+
+"Why does the color scheme keep changing... can we get it to be static when I ask for a quote?"
+
+It changed because the model wrote the document. `create_quotation` (sales.js, held in
+`CoreSettings.ai_sales_code`) *required* `note_html` to be 10,000–25,000 characters of the model's
+own HTML — "paste the EXACT body from the customer quote email" — and only accepted it if it
+looked like an email (table + inline styles + "Official quotation"/NTE). Every quote was therefore
+a fresh design: different header band, different table styling, sometimes a different accent. The
+same hand-written body was also what the customer received by email, so the PDF and the email
+could disagree too.
+
+There was already a deterministic renderer in that file — `buildFallbackNoteHtml()` — used only as
+a fallback. It is now the ONLY source of the quote body:
+
+* `create_quotation` renders the note from the structured fields (option_label, nte,
+  customer_blurb, project_blurb, workloads/phases/assumptions/out_of_scope/next_steps, lines) via
+  that template. `note_html` from the model is **ignored**, and nothing about the document is
+  stylistic guesswork any more. The quality gate on the structured fields stays — that gate is
+  what keeps quotes substantial, and it is data, not design.
+* `update_quotation` refuses a `note_html` full-body swap for the same reason; surgical
+  `text_edits` still work for fixing a line of wording.
+* The brand tokens in that file now carry the real logo
+  (`…/web/image/res.company/1/logo`), so the template cannot reintroduce the placeholder.
+* The bridge's `sales_call` description no longer asks for pasted HTML: it says the document is
+  rendered by the brand template from the fields.
+
+Proof (probe run against the deployed code, in the bridge container): two renders of the same
+fields are byte-identical (`identical on re-render: true`), 7,191 characters, the four brand
+colours present, the real logo URL, the sections rendered, and no placeholder URL anywhere.
+Backup of the previous sales code: `/docker/rmm.blueuc.com/backups/ai_sales_code-<ts>.js`;
+bridge prompt backup `src/tools.js.bak-pre-quotehtml`.
+
+### 2026-11-23 (later) — `quote_preview`: the model can see the document before it writes it
+
+"is there a way to script it so it knows what a template looks like when it goes to create any
+quote?" Half of it was already true — the document is rendered from fields — but the model had no
+way to look at what those fields would PRINT, so it could put a fact in `project_blurb` and repeat
+it in `assumptions`, or leave a section empty and not know.
+
+`sales_call quote_preview` (read-only, class `read`, no Odoo write, no approval) runs the SAME
+renderer `create_quotation` uses and returns:
+
+* `sections` — the printed order: header band (logo + "Official project quotation" + tagline),
+  prepared-for, Quoted investment/NTE box, lines table, workloads, phases, assumptions, out of
+  scope, next steps, terms, footer — with what each block will print and which are EMPTY;
+* `subtotal_estimate` and `chars_if_rendered`;
+* `duplicate_content` — a fact printed twice (the classic rendered-template mistake);
+* `html` only when `include_html: true` (large; only when a technician asks for the raw document).
+
+It cannot drift from the real thing: it calls `buildFallbackNoteHtml`, the one template
+`create_quotation` writes. The prompt tells the model to run it first on any quote the customer
+will read. Verified in the bridge container against the live code: seven operations listed,
+`preview ok: true`, 11 sections, subset deterministic across runs.
+
+### 2026-11-23 (later still) — S00093 re-rendered, and money printed to two decimals
+
+The first real quotation put through the template (S00093 / `sale.order` 118, Buckno Lisicky) had
+been written by the model in November, so its body still carried the old hand-made design. It was
+re-rendered from the order's OWN fields (the section/note/product lines that Odoo prints anyway)
+with the live template and written back to `note` — state, 31 lines and $11,517.85 all unchanged,
+and the customer already holds the sent PDF.
+
+Doing it exposed a formatting bug in the template: `toLocaleString("en-US")` with no fraction
+digits printed "$10,865.9" and "$1,717.2" next to "$1,800.00". Every money call in the sales code
+(10 places) now uses two decimals. "$10,865.9" on a quotation reads like a typo.
+
+Also: passing the same company in both `customer_blurb` and `company_name` printed
+"Prepared for / Company" twice. The renderer keeps both slots (they differ when the contact and the
+company differ) — the fix is to pass one, which is what the re-render did.
+
+What the template has NO slot for: the bespoke tables the old body carried (per-switch PoE budget,
+ring-failure matrix). They live on in the order lines and in the backed-up body
+(`backups/SO118-note-old-<ts>.html`); a "technical appendix" slot is a template change, not
+something to smuggle into a quote body by hand.
+
+## 2026-11-23 — HTTP 413 from the relay: it was a photo album, not a fault
+
+`RMM relay error (413): HTTP 413` on `/pi/relay/v1/stream`, user chris, client `Bun/1.4.4`
+(rmm-relay). The relay POSTs the WHOLE conversation every turn, and that pi session had grown to
+**33.0 MB — 32.6 MB of it base64 images**, 33 of them, every one from the built-in `read` tool
+(screenshots). The bridge's `MAX_BODY` (32 MB default, `PI_RELAY_MAX_BODY`) refused it, correctly:
+a 33 MB JSON body is a memory bomb on a shared bridge, and the provider would not thank us either.
+
+Two fixes:
+
+1. **The client trims old images** (`relay-client/index.ts`, 1.4.0). If the images in the request
+   exceed 6 MB, keep those from the last 2 technician turns and replace older ones with an explicit
+   placeholder ("[an image from an earlier turn was omitted … read the file again if you need to
+   look at it]") — never silent, the model must know it is not seeing it. If the body would still
+   exceed 24 MB, drop every image. A normal chat is untouched (budget check first). Measured on the
+   real session: 33.0 MB → 0.3 MB, 33 placeholders.
+2. **The cap is now 64 MB** (`PI_RELAY_MAX_BODY` in prod compose) as a backstop for a legitimately
+   large single turn, and the bridge was recreated so it is in effect.
+
+Also fixed while there: `/docker/rmm.blueuc.com/prod/pi-trmm-bridge/relay-client/` was EMPTY, so
+`/pi/relay/v1/client/install.sh` had nothing to serve and a fresh install had no `index.ts` to
+fetch. It now holds 1.4.0 plus the two installers, and `served_client_version` reports 1.4.0, which
+is what makes existing clients see the "update your extension" notice.
+
+Lesson worth keeping: an image the model "read once" is billed on every later turn of that chat.
+The placeholder is the honest trade — the bytes are re-readable, the cost of carrying them is not.

@@ -535,6 +535,22 @@ async function readViaGraph(link, cfg, opts, notes) {
 }
 
 /**
+ * Page a block of text: returns {total, slice, truncated, nextOffset, footer}. The footer tells the
+ * caller which offset to pass next (`label` is the tool name shown in it).
+ */
+export function pageText(text, offset = 0, { maxChars = DEFAULT_MAX_CHARS, label = "read_document" } = {}) {
+  text = String(text || "");
+  offset = Math.max(0, Number(offset || 0));
+  const total = text.length;
+  const slice = text.slice(offset, offset + maxChars);
+  const truncated = offset + slice.length < total;
+  const footer = truncated
+    ? `\n\n[showing characters ${offset.toLocaleString()}–${(offset + slice.length).toLocaleString()} of ${total.toLocaleString()} — call ${label} with offset=${offset + slice.length} for the next part]`
+    : "";
+  return { total, slice, truncated, nextOffset: truncated ? offset + slice.length : null, footer };
+}
+
+/**
  * Read one document behind a link. Order: the PUBLIC route (no credentials) first, then Graph if
  * configured. Never throws for an expected failure — a tool result the model can act on beats a
  * stack trace.
@@ -604,14 +620,11 @@ export async function readDocumentText(url, opts = {}) {
   if (!text) {
     return { ok: false, error: `no readable text came out of '${got.name}'. ${notes.join(" ")}`.trim(), hint: "Attach the file to the chat instead, or paste the relevant section.", name: got.name, webUrl: got.webUrl };
   }
-  const total = text.length;
-  const slice = text.slice(offset, offset + maxChars);
-  const truncated = offset + slice.length < total;
+  const pg = pageText(text, offset, { maxChars, label: "read_document" });
+  const { total, slice, truncated } = pg;
   const header = `${got.name}${got.bytes ? ` (${(got.bytes / 1024).toFixed(0)} KB)` : ""} — ${total.toLocaleString()} characters of text` +
     ` [${got.source === "public-link" ? "public link" : "Microsoft Graph"}]`;
-  const footer = truncated
-    ? `\n\n[showing characters ${offset.toLocaleString()}–${(offset + slice.length).toLocaleString()} of ${total.toLocaleString()} — call read_document with offset=${offset + slice.length} for the next part]`
-    : "";
+  const footer = pg.footer;
   const noteLine = notes.length ? `\n[${notes.join("; ")}]` : "";
   return {
     ok: true, name: got.name, webUrl: got.webUrl, bytes: got.bytes, mime: got.mime || "", kind: got.kind || "",

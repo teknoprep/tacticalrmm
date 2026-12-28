@@ -119,8 +119,11 @@ class BackupPolicy(models.Model):
     NOTIFY_MODES = [("none", "No email"), ("fail", "Failures only"), ("always", "Failures and successes")]
     OS_TARGETS = [("any", "Linux and Windows"), ("linux", "Linux only"), ("windows", "Windows only")]
     MEDIA_MODES = [("none", "No removable or network media"), ("all", "All connected media (auto-detect)"), ("selected", "Only the selected media")]
+    ENGINES = [("restic", "restic"), ("winimg", "Windows image (winimg)")]
 
     name = models.CharField(max_length=100)
+    # what moves the data: restic (default, every existing policy) or the host's own winimg tool (see runners/winimg.ps1)
+    engine = models.CharField(max_length=16, choices=ENGINES, default="restic")
     client = models.ForeignKey(
         "clients.Client", null=True, blank=True, on_delete=models.CASCADE,
         related_name="backup_policies",
@@ -571,6 +574,9 @@ class ImageSession(models.Model):
         "ValidationHost", null=True, blank=True, on_delete=models.SET_NULL, related_name="image_sessions",
     )
     status = models.CharField(max_length=12, choices=STATUSES, default="pending")
+    # 'winimg': served by the winimg mounter service (no exec_host; image_path holds the manifest, see winimgmounter.py)
+    engine = models.CharField(max_length=10, choices=[("proxmox", "Proxmox host"), ("winimg", "winimg mounter")], default="proxmox")
+    mounter_session_id = models.CharField(max_length=64, blank=True, default="")
     scratch_bytes = models.BigIntegerField(default=0)
     mount_point = models.CharField(max_length=255, blank=True, default="")
     parts = models.JSONField(default=list, blank=True)   # [{"name": "p1", "fstype": "ntfs", "size": n, "browsable": bool, "note": ""}]

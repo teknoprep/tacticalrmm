@@ -71,7 +71,8 @@ plus `candidate for a global rule — NOT yet a standard`.
 prefix unverified with `(UNVERIFIED — hypothesis, do not treat as fact)`. Automatic recall
 (`kb-recall.js`) uses it by default. Retracted never appears.
 
-**G. Budget + visibility.** 1 write per ticket per turn, 3 per ticket per hour, persisted at
+**G. Budget + visibility.** 3 writes per ticket per turn (one per FINDING — was 1 until
+2026-11-18, see the note below), 3 per ticket per hour, persisted at
 `<sessionsRoot>/kb-write-budget.json`. Every write/refusal prints one chat line:
 `KB write: <scope> · <article> · <action> · basis: <kind>`. Exhaustion says so — never silent.
 
@@ -149,3 +150,40 @@ and expect the technician to say which is which.
    recall returns only the corrected text.
 6. Retracted entry never appears in a later recall injection.
 7. Regression: a normal verified fix still writes exactly one recall-eligible entry.
+
+## 2026-11-18 — the per-turn cap was 1, now 3 (owner)
+
+TICKET/64298 (Astro Machine VoIP outage): the model made six `upsert_ai_kb_article` attempts in
+one turn — one entry of 3,573 characters (limit 1,500), four with no evidence — then one
+VERIFIED write (ref 77c42288), and then two more legitimate findings were refused by
+"1 KB write per ticket per turn already used". The technician asked, reasonably, why a limit
+like that exists at all.
+
+It exists for one incident: TICKET/63975 wrote five blocks in thirteen minutes — restating,
+reversing, a false claim plus its own correction, one client's result promoted to a "STANDING
+RULE … FOR ALL CLIENTS", dates invented by the model — and automatic recall then re-injected
+the wrong block into later chats. The KB is shared by every client, so a bad standing rule is
+not contained by one project.
+
+But that incident was a QUALITY failure, and quality is now held by rules that do not depend on
+volume: the verification gate refuses anything unproven, dedupe refuses restating, the clock
+refuses a guessed date, scope keeps one client's guess out of the global article, corrections
+need a pointer. The budget's job is only to stop the model narrating a long job step by step.
+Three findings in one turn is not narrating; it is what a real fix produces (cause, fix, one
+client fact).
+
+Changed, all in the bridge:
+
+- `PER_TURN` 1 → **3**; the hourly cap stays **3** on the AI's own initiative and **15** when the
+  technician asked, so the turn cap can no longer bite before the hour one.
+- `turnUsed` is now a COUNT (it was a boolean, which only worked while the cap was 1).
+- "save that", "record it", "note this down" now count as the technician asking, without needing
+  the letters KB — the old noun+verb rule missed how technicians actually talk, so the caps
+  refused work that had been requested. Questions ("did you save that?") and negations still do
+  not unlock anything.
+- A budget refusal no longer explains the policy to the model ("nothing is queued…"), which had
+  it discussing the budget with the technician instead of doing the work.
+- **"… supersedes everything above" is now refused by an explicit rule.** Raising the cap showed
+  that this had only ever been stopped by the 1-per-turn budget — an accident, not a rule — and
+  the repair is `kind:"correction"` with a `target_ref`, so the wrong claim stays in history with
+  a pointer instead of being argued with by hand.

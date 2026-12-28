@@ -164,3 +164,47 @@ raise the limit and keep the exposure, xAI is switched off:
 
 Re-enabling is one field (Provider row `xai` -> enabled) plus a model row and a group member.
 Backups: `backups/pi-relay-20260927T112652Z/xai-removal-before.json` and `xai-window-memory/`.
+
+## Which technician may use which group — and NONE (owner, 2026-11-21)
+
+Until this change a group had NO access control of its own. Any role with `can_use_ai` could
+switch to any enabled group in any window, and a group's roster may use models the role's own
+`ai_allowed_models` allowlist never granted — so the individual-model allowlist could be
+side-stepped by opening a chat on a team.
+
+`Settings > Accounts > Roles > Pi.dev AI` now mirrors the model allowlist one level up:
+
+| Role field | empty selection | NONE ticked |
+|---|---|---|
+| `ai_allowed_models` (individual models) | the starred default model only | no individual model at all |
+| `ai_allowed_groups` (teams) | **every enabled group** (unchanged behaviour) | no group at all |
+| `ai_no_groups` / `ai_no_models` | — | the switch that makes the selection above mean "none" |
+
+NONE exists because "nothing picked" already means something in both lists, so there was no way
+to say "none". NONE on one list leaves the other working: models NONE + a group allowed opens on
+the group's orchestrator (the model picker is empty); groups NONE runs a plain model chat with no
+team. NONE on BOTH = the role cannot open an AI window at all, and the refusal says so by name.
+
+Where it is enforced (all of it server-side — the UI list is a courtesy):
+
+- `core/ai_access.py` is the ONE rule; superusers are always unrestricted.
+- `core/agent_groups.pick_group()` filters the group list offered to a window AND refuses to
+  apply a group the role may not use, even if a crafted request names its id. Every session
+  endpoint (device chat, multi-machine, AI Decision) goes through it.
+- `core/relay.py`: a relay key can never be a way around the role. Issuing or PATCHing a key
+  onto a forbidden group is a 400; `verify()` re-checks on every use, so narrowing a role takes
+  effect on the key's next turn and the response names the blocked groups in
+  `scope.role_blocked_groups`.
+- `core/odoo_ai.py`: the ERP panel honours `ai_no_models` (403 with the reason) and does not
+  ride a group's roster when groups are NONE. It is a model picker, so models NONE means the
+  ERP panel cannot open — the group-only path is not offered there yet.
+
+Not covered, on purpose:
+
+- **Headless surfaces** (triage, autowork, miner, reports) have no logged-in role — they run on
+  the configured routing/preferred group, which is an admin setting already.
+- **A live window** keeps the group it opened on until it is reloaded or re-opened: the bridge
+  only replaces its roster when a freshly minted blob carries a group list, and an empty list
+  means "no change" (the same rule `allowed_models` has had since 2026-09, so a narrowing takes
+  effect at the next window, not mid-conversation). Relay keys are different and DO fail closed
+  per turn, because `verify()` re-reads the role every time.

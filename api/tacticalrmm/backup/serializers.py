@@ -236,7 +236,7 @@ class BackupPolicySerializer(serializers.ModelSerializer):
     class Meta:
         model = BackupPolicy
         fields = [
-            "id", "name", "client", "client_name", "site", "site_name",
+            "id", "name", "engine", "client", "client_name", "site", "site_name",
             "backend", "backend_name", "backend_provider",
             "paths", "excludes", "windows_paths", "windows_excludes",
             "os_target", "target_mode", "target_agents", "exclude_agents",
@@ -387,6 +387,7 @@ class BackupRunSerializer(serializers.ModelSerializer):
     site_name = serializers.SerializerMethodField()
     backend_name = serializers.SerializerMethodField()
     policy_name = serializers.SerializerMethodField()
+    engine = serializers.SerializerMethodField()
     age_hours = serializers.SerializerMethodField()
     snapshot_short = serializers.SerializerMethodField()
     summary = serializers.SerializerMethodField()
@@ -408,8 +409,11 @@ class BackupRunSerializer(serializers.ModelSerializer):
             "cancel_requested", "cancel_reason", "last_phase", "current_action", "progress_pct", "progress_bytes_done",
             "progress_bytes_total", "progress_eta_seconds", "progress_files_done", "last_activity",
             "progress_speed_bps", "progress_avg_bps", "progress_target",
-            "log_age_seconds", "stalled",
+            "log_age_seconds", "stalled", "engine",
         ]
+
+    def get_engine(self, obj):
+        return obj.policy.engine if obj.policy else "restic"
 
     def _tel(self, obj):
         from . import livelog

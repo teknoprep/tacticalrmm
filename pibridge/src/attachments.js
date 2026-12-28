@@ -44,6 +44,29 @@ export const ATTACH_CLOSE = "[[/pi-attachment]]";
 // rejected rather than sent and 400'd by the provider mid-turn.
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
+/** The REAL image type, read from the bytes - "" when they are not PNG/JPEG/GIF/WebP.
+ *
+ *  WHY SNIFF INSTEAD OF TRUSTING `mime`: a provider rejects the whole turn when the declared
+ *  media type does not match the data. Anthropic, 2026-11-17 (AI Decision, Astro Machine):
+ *  "The image was specified using the image/png media type, but the image appears to be a
+ *  image/jpeg image" - a 400, mid-conversation, with the technician's screenshot lost. And
+ *  the declared type is only ever a guess: a browser's File.type comes from the extension
+ *  (a screenshot saved as .png that is really a JPEG), and the chat window re-encodes a
+ *  shrunk picture with canvas.toDataURL("image/png") while the original File.type sticks.
+ *  The bytes are the only thing the provider will accept, so the bytes decide. */
+export function sniffImageMime(buf) {
+  if (!buf || buf.length < 12) return "";
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) return "image/png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  const head = buf.subarray(0, 12).toString("latin1");
+  if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) return "image/gif";
+  if (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP") return "image/webp";
+  return "";
+}
+
 // Extensions we treat as text even when the browser reports a useless mime
 // (application/octet-stream is what Chrome sends for .log, .ps1, .conf, ...).
 const TEXT_EXTS = new Set([
@@ -214,17 +237,24 @@ export async function normalizeAttachments(list, opts = {}) {
     const isImage = mime.startsWith("image/") || ["png", "jpg", "jpeg", "gif", "webp"].includes(ext);
 
     if (isImage) {
-      const mimeType = IMAGE_MIMES.has(mime)
-        ? mime
-        : ext === "png" ? "image/png"
+      const fromExt =
+        ext === "png" ? "image/png"
         : ext === "gif" ? "image/gif"
         : ext === "webp" ? "image/webp"
         : ["jpg", "jpeg"].includes(ext) ? "image/jpeg"
         : "";
+      const declared = IMAGE_MIMES.has(mime) ? mime : fromExt;
+      // The bytes win (see sniffImageMime). A type the provider would refuse - a JPEG declared
+      // as PNG, a .png that is really a JPEG, a canvas re-encode of a photo - is corrected here
+      // instead of being sent to fail the whole turn.
+      const mimeType = sniffImageMime(buf);
       if (!mimeType) {
         out.rejected.push({
           name,
-          reason: `${mime || ext || "this image format"} is not supported - save it as PNG or JPEG`,
+          reason: declared
+            ? `it is marked ${declared}, but its bytes are not a PNG, JPEG, GIF or WebP image - ` +
+              `re-save the picture as PNG or JPEG`
+            : `${mime || ext || "this image format"} is not supported - save it as PNG or JPEG`,
         });
         continue;
       }

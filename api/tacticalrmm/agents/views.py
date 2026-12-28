@@ -4223,28 +4223,11 @@ class AgentTerminalDefaults(APIView):
 
 
 def _pi_allowed_models(user):
-    """Enabled AI models this user may use (superuser: all; else role allowlist
-    falling back to the global default). Returns a list of AIModel."""
-    from core.models import AIModel
+    """Enabled AI models this user may use (superuser: all; else the role allowlist,
+    falling back to the global default, or NOTHING when the role is set to NONE)."""
+    from core.ai_access import allowed_models
 
-    is_super = user.is_superuser or (user.role and user.role.is_superuser)
-    enabled_models = AIModel.objects.filter(
-        enabled=True, provider__enabled=True
-    ).select_related("provider")
-    if is_super:
-        return list(enabled_models)
-    role = user.role
-    role_models = (
-        role.ai_allowed_models.filter(
-            enabled=True, provider__enabled=True
-        ).select_related("provider")
-        if role
-        else AIModel.objects.none()
-    )
-    allowed = list(role_models)
-    if not allowed:
-        allowed = [m for m in enabled_models if m.is_default]
-    return allowed
+    return allowed_models(user)
 
 
 def _pi_device_facts(agent):
@@ -4337,10 +4320,12 @@ class PiMultiSession(APIView):
     def post(self, request):
         from agents.pi_session import create_pi_session
         from tacticalrmm.permissions import _has_perm_on_agent
+        from accounts.models import ai_write_tier_for
 
         core = CoreSettings.objects.first()
         user = request.user
         is_super = user.is_superuser or (user.role and user.role.is_superuser)
+        write_tier = ai_write_tier_for(user)
 
         machines_in = request.data.get("machines") or []
         if not isinstance(machines_in, list) or not (
@@ -4370,13 +4355,13 @@ class PiMultiSession(APIView):
         if len(agents_by_id) != len(agent_ids):
             return notify_error("One of the selected agents no longer exists.")
 
+        # WHAT THIS ROLE MAY RUN (core/ai_access.py). `allowed` may be EMPTY on purpose: a
+        # role with models NONE but a group allowed opens on the group's orchestrator, so
+        # the refusal happens further down, once the group has had its chance to supply one.
+        from core.ai_access import denied_message
+
         allowed = _pi_allowed_models(user)
-        if not allowed:
-            return notify_error(
-                "No AI models are available for your role. Ask an admin to "
-                "configure providers/models and grant access."
-            )
-        default_model = next((m for m in allowed if m.is_default), allowed[0])
+        default_model = next((m for m in allowed if m.is_default), allowed[0] if allowed else None)
         req_id = request.data.get("model_id")
         chosen = default_model
         if req_id:
@@ -4388,6 +4373,14 @@ class PiMultiSession(APIView):
         from core.agent_groups import apply_group, group_provider_keys
         group_meta = {}
         chosen = apply_group(group_meta, request, chosen)
+        if chosen is None:
+            # Neither an individual model nor a group the role may use produced one.
+            return notify_error(
+                denied_message(user)
+                or "No AI models are available for your role. Ask an admin to configure "
+                "providers/models and grant the role access (or set the models to NONE and "
+                "grant an agent group instead)."
+            )
 
         def model_dict_full(m):
             return {**_pi_model_dict(m), "api_key": m.provider.api_key}
@@ -4454,15 +4447,14 @@ class PiMultiSession(APIView):
                 (is_super or (user.role and user.role.can_use_ai_autocredential))
                 and getattr(user, "ai_autocredential_default", False)
             ),
-            # mutate_allowed = may this session EVER write (role/super).
+            # write_tier_max = the highest Write mode tier this role may switch on
+            # (tmp / config / full). mutate_allowed = may this session EVER write.
             # allow_mutating = initial state; a read_only request (e.g. AI Resolve)
             # starts read-only but can be toggled to write if mutate_allowed.
-            "mutate_allowed": bool(
-                is_super or (user.role and user.role.can_use_ai_mutate)
-            ),
+            "write_tier_max": write_tier,
+            "mutate_allowed": write_tier != "none",
             "allow_mutating": bool(
-                (is_super or (user.role and user.role.can_use_ai_mutate))
-                and not request.data.get("read_only")
+                write_tier != "none" and not request.data.get("read_only")
             ),
             "persist_history": bool(core.ai_persist_history),
             "resume_session": request.data.get("resume_session") or None,
@@ -4535,7 +4527,7 @@ class AgentPiSession(APIView):
     permission_classes = [IsAuthenticated, PiPerms]
 
     def post(self, request, agent_id):
-        from core.models import AIModel, CoreSettings
+        from core.models import CoreSettings
         from agents.pi_session import create_pi_session
 
         agent = get_object_or_404(
@@ -4546,38 +4538,22 @@ class AgentPiSession(APIView):
 
         user = request.user
         is_super = user.is_superuser or (user.role and user.role.is_superuser)
+        from accounts.models import ai_write_tier_for
 
-        enabled_models = AIModel.objects.filter(
-            enabled=True, provider__enabled=True
-        ).select_related("provider")
+        write_tier = ai_write_tier_for(user)
 
-        if is_super:
-            allowed = list(enabled_models)
-        else:
-            role = user.role
-            role_models = (
-                role.ai_allowed_models.filter(
-                    enabled=True, provider__enabled=True
-                ).select_related("provider")
-                if role
-                else AIModel.objects.none()
-            )
-            allowed = list(role_models)
-            if not allowed:
-                # fall back to global default only
-                allowed = [m for m in enabled_models if m.is_default]
+        # See PiMultiSession: an empty `allowed` is allowed, because a group the role may use
+        # supplies the model. The refusal happens after apply_group(), below.
+        from core.ai_access import denied_message
+        from core.ai_access import allowed_models as _ai_allowed_models
 
-        if not allowed:
-            return notify_error(
-                "No AI models are available for your role. Ask an admin to "
-                "configure providers/models and grant access."
-            )
+        allowed = _ai_allowed_models(user)
 
         operator_policy = _pi_operator_policy(core, user)
         # Pi Chat always opens on the GLOBAL default model (e.g. Sonnet 5).
         # The Desktop Access model (e.g. Grok) is available in the picker for when the
         # tech wants it — it is never forced just because Operator tools are enabled.
-        default_model = next((m for m in allowed if m.is_default), allowed[0])
+        default_model = next((m for m in allowed if m.is_default), allowed[0] if allowed else None)
 
         # requested model (optional) must be in allowed set
         req_id = request.data.get("model_id")
@@ -4591,6 +4567,14 @@ class AgentPiSession(APIView):
         from core.agent_groups import apply_group, group_provider_keys
         group_meta = {}
         chosen = apply_group(group_meta, request, chosen)
+        if chosen is None:
+            # Neither an individual model nor a group the role may use produced one.
+            return notify_error(
+                denied_message(user)
+                or "No AI models are available for your role. Ask an admin to configure "
+                "providers/models and grant the role access (or set the models to NONE and "
+                "grant an agent group instead)."
+            )
 
         def model_dict(m):
             # safe for the browser (no api key)
@@ -4658,10 +4642,10 @@ class AgentPiSession(APIView):
                                  and getattr(user, "ai_autoapprove_default", False)),
             "auto_credential": bool((is_super or (user.role and user.role.can_use_ai_autocredential))
                                     and getattr(user, "ai_autocredential_default", False)),
-            "mutate_allowed": bool(is_super or (user.role and user.role.can_use_ai_mutate)),
+            "write_tier_max": write_tier,
+            "mutate_allowed": write_tier != "none",
             "allow_mutating": bool(
-                (is_super or (user.role and user.role.can_use_ai_mutate))
-                and not request.data.get("read_only")
+                write_tier != "none" and not request.data.get("read_only")
             ),
             "persist_history": bool(core.ai_persist_history),
             "resume_session": request.data.get("resume_session") or None,

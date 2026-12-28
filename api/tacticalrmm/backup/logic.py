@@ -47,6 +47,8 @@ RUNNER_DIR = Path(__file__).resolve().parent / "runners"
 RUNNERS = {
     "linux": ("RMM Backup runner (Linux)", "shell", "linux.sh"),
     "windows": ("RMM Backup runner (Windows)", "powershell", "windows.ps1"),
+    # engine 'winimg' (Windows image tool on the host): same report protocol, no repository, see runners/winimg.ps1
+    "winimg": ("RMM Backup runner (winimg)", "powershell", "winimg.ps1"),
     # restore validation: runs as root on a Proxmox host (a Linux agent), see validation.py
     "proxmox": ("RMM Validation runner (Proxmox)", "shell", "proxmox-validate.sh"),
     # browse inside a disk image of a snapshot: runs as root on a Proxmox host, see imagebrowse.py
@@ -401,6 +403,8 @@ def repo_agent_id(obj, agent: "Agent") -> str | None:
     """Whose repository a browse/restore runner opens. Normally the agent's own; a restore of files from inside an
     image restores on the TARGET agent from the extract snapshot, which lives in the SOURCE host's repository."""
     if isinstance(obj, RestoreJob) and obj.kind == "imagefiles":
+        if obj.image_session_id and obj.image_session.engine == "winimg":
+            return obj.agent_id   # the winimg host has no repository: the extract snapshot lives in the TARGET's
         return obj.image_session.source_agent_id if obj.image_session_id else None
     if isinstance(obj, RestoreJob) and obj.kind in ("server", "systemstate"):
         return obj.agent_id   # the SOURCE server's repository, even when another agent runs the restore
@@ -459,7 +463,8 @@ def read_document(obj, agent: "Agent") -> dict | None:
         from . import imagebrowse
 
         host = obj.image_session.exec_host if obj.image_session_id else None
-        if host is None or not obj.extract_snapshot_id:
+        winimg = bool(obj.image_session_id) and obj.image_session.engine == "winimg"
+        if (host is None and not winimg) or not obj.extract_snapshot_id:
             return None
         doc.update(
             {
@@ -467,9 +472,9 @@ def read_document(obj, agent: "Agent") -> dict | None:
                 "mode": "restore",
                 "job": "restore files from an image",
                 "kind": "files",
-                "paths": imagebrowse.extract_snapshot_paths(host, obj),
+                "paths": [] if winimg else imagebrowse.extract_snapshot_paths(host, obj),   # winimg: the whole extract snapshot
                 "target_path": obj.target_path,
-                "overwrite": False,
+                "overwrite": bool(obj.overwrite),
             }
         )
     else:
@@ -516,7 +521,7 @@ def runner_script(os_: str):
         script = Script.objects.create(
             name=name, shell=shell, script_body=body, hidden=True,
             category="Backup", description="Dispatched by the backup module. Do not edit here.",
-            supported_platforms=["linux" if os_.startswith("proxmox") else os_], default_timeout=21600,
+            supported_platforms=["linux" if os_.startswith("proxmox") else ("windows" if os_ == "winimg" else os_)], default_timeout=21600,
         )
     elif script.script_body != body or script.shell != shell:
         script.script_body, script.shell = body, shell
@@ -603,17 +608,25 @@ def new_run(job: BackupPolicy, agent: "Agent", trigger: str, dispatch_after=None
     )
 
 
+def is_winimg(policy) -> bool:
+    return getattr(policy, "engine", "restic") == "winimg"
+
+
 def dispatch(run: BackupRun, agent: "Agent") -> bool:
     """Send the runner to the agent. Returns False (run stays pending) if the agent is offline."""
     from tacticalrmm.constants import AGENT_STATUS_ONLINE
 
-    if not run.policy or not run.backend:
+    winimg = bool(run.policy) and is_winimg(run.policy)
+    if not run.policy or (not run.backend and not winimg):   # winimg keeps its data on the host: no destination needed
         finish(run, "error", "job or destination was deleted before dispatch")
         return False
-    if not run.backend.enabled or not run.policy.enabled:
+    if (run.backend is not None and not run.backend.enabled) or not run.policy.enabled:
         finish(run, "error", "job or destination is disabled")
         return False
-    if run.backend.provider == "nfs" and run.os == "windows":
+    if winimg and run.os != "windows":
+        finish(run, "error", "the winimg engine runs on Windows hosts only")
+        return False
+    if run.backend is not None and run.backend.provider == "nfs" and run.os == "windows" and not winimg:
         finish(run, "error", "NFS destinations are Linux-only; use SMB for Windows hosts")
         return False
     if not dispatch_allowed(agent.agent_id):
@@ -627,7 +640,7 @@ def dispatch(run: BackupRun, agent: "Agent") -> bool:
         finish(run, "error", f"host {run.host} already has run {busy.pk} in progress, skipped")
         return False
 
-    script = runner_script(run.os)
+    script = runner_script("winimg" if winimg else run.os)
     run.token = secrets.token_hex(32)
     run.token_expires = timezone.now() + timedelta(hours=TOKEN_TTL_HOURS)
     run.status = "dispatched"

@@ -24,6 +24,9 @@ import { CONFIG } from "./config.js";
 import { makeCostMeter } from "./cost-meter.js";
 import { ledgerSink } from "./spend-ledger.js";
 import { readDocumentText } from "./doc-link.js";
+import { makeRelayWorkLedger, defaultStateFile } from "./relay-work.js";
+import { trmm } from "./trmm.js";
+import { SECRETS } from "./secret-store.js";
 
 // 2 (2026-09-27): one key can reach SEVERAL groups. whoami returns `groups: [...]` (was
 // `group: {...}`) and /stream takes `group` (the slug) alongside `role`.
@@ -34,6 +37,12 @@ const CACHE_MS = 30_000;
 const FAIL_WINDOW_MS = 15 * 60_000;
 const FAIL_LIMIT = 20;
 const MAX_CONCURRENT_PER_KEY = Number(process.env.PI_RELAY_MAX_CONCURRENT || 6);
+// Per-key cap from RMM Settings > AI > pi Relay Keys (AIRelayKey.max_concurrent); null = the
+// server-wide PI_RELAY_MAX_CONCURRENT default above.
+function keyConcurrency(auth) {
+  const n = Number(auth?.key?.max_concurrent);
+  return Number.isFinite(n) && n > 0 ? n : MAX_CONCURRENT_PER_KEY;
+}
 const HEARTBEAT_MS = 15_000;
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const CLIENT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "relay-client");
@@ -119,8 +128,15 @@ async function djangoVerify(username, key, ip, client = "") {
   return await res.json();
 }
 
-export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, ledger = null } = {}) {
+export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, ledger = null, work = undefined } = {}) {
   const sink = ledger || ledgerSink(log);
+  // TIME in the work ledger (src/relay-work.js): the PI addon's hours and what they cost, per
+  // technician. `work: null` turns it off (tests); default posts through the RMM API.
+  const workLedger = work !== undefined ? work : makeRelayWorkLedger({
+    post: (entry) => trmm.logWork(entry), log,
+    redact: (s) => SECRETS.redact(String(s || "")),
+    stateFile: defaultStateFile(CONFIG.sessionsRoot),
+  });
   // Per-instance state (one relay per bridge process).
   const verifyCache = new Map();   // sha256(user\0key\0ip) -> { at, result }
   const failures = new Map();      // ip -> [timestamps]
@@ -207,7 +223,7 @@ export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, le
     json(res, 200, {
       protocol: RELAY_PROTOCOL,
       user: auth.user,
-      key: { key_id: auth.key.key_id, label: auth.key.label, expires_at: auth.key.expires_at,
+      key: { key_id: auth.key.key_id, label: auth.key.label, expires_at: auth.key.expires_at, max_concurrent: keyConcurrency(auth),
         daily_budget_usd: auth.key.daily_budget_usd, monthly_budget_usd: auth.key.monthly_budget_usd, spend: auth.key.spend },
       groups,
     });
@@ -239,8 +255,9 @@ export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, le
     if (!Array.isArray(messages) || !messages.length) { json(res, 400, { error: "context.messages is required." }); return; }
 
     const keyId = auth.key.key_id;
+    const limit = keyConcurrency(auth);
     const n = inFlight.get(keyId) || 0;
-    if (n >= MAX_CONCURRENT_PER_KEY) { json(res, 429, { error: `Too many simultaneous requests for this key (max ${MAX_CONCURRENT_PER_KEY}).` }); return; }
+    if (n >= limit) { json(res, 429, { error: `Too many simultaneous requests for this key (max ${limit}).` }); return; }
     inFlight.set(keyId, n + 1);
 
     const abort = new AbortController();
@@ -248,6 +265,9 @@ export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, le
     res.on("close", onClose);
     let heartbeat = null;
     const requestId = crypto.randomUUID();
+    const startedAt = Date.now();
+    let final = null;
+    let ran = "";
     try {
       const rt = await runtimeFor(auth.provider_keys);
       const model = rt.findModel(role.provider, role.model_id);
@@ -271,7 +291,7 @@ export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, le
       let last = Date.now();
       heartbeat = setInterval(() => { if (Date.now() - last > HEARTBEAT_MS) { write({ type: "relay_ping" }); last = Date.now(); } }, 5000);
 
-      let final = null;
+      ran = `${model.provider}/${model.id}`;
       const s = rt.raw.streamSimple(model, { messages }, options);
       for await (const ev of s) {
         write(wireEvent(ev));
@@ -301,6 +321,15 @@ export function makeRelay({ log = () => {}, piRuntime, verify = djangoVerify, le
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       res.off("close", onClose);
+      // Every request that reached a model is time on the technician's ledger - including an
+      // aborted or failed one: they were working, and whatever it cost was spent.
+      if (ran) {
+        try {
+          workLedger?.observe({ auth, messages, role: roleName, group: grp.slug, model: ran,
+            piSessionId: String(body?.options?.sessionId || ""), startedAt,
+            cost: Number(final?.usage?.cost?.total || 0) });
+        } catch { /* bookkeeping must never cost the answer */ }
+      }
       inFlight.set(keyId, Math.max(0, (inFlight.get(keyId) || 1) - 1));
     }
   }

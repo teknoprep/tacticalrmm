@@ -19,7 +19,7 @@ from agents.models import Agent
 from clients.models import Client
 from tacticalrmm.permissions import _has_perm_on_agent
 
-from . import ai_validation, imagebrowse, livelog, logic, notify, report, serverrestore, stream, validation
+from . import ai_validation, imagebrowse, livelog, logic, notify, report, serverrestore, stream, validation, winimgmounter
 from .models import (
     AiValidationTemplate,
     BackupNotify,
@@ -680,6 +680,9 @@ class AgentJob(APIView):
                 else:
                     logic.finish_restore(run, "error", "agent or repository no longer exists")
                 return Response({"detail": "gone"}, status=410)
+        elif run.policy and logic.is_winimg(run.policy):
+            # the winimg runner needs nothing from here; never serve repository secrets for it
+            return Response({"detail": "this run has no job document (engine winimg)"}, status=410)
         elif agent is None or not run.policy or not run.backend:
             logic.finish(run, "error", "agent, job or location no longer exists")
             return Response({"detail": "gone"}, status=410)
@@ -1091,6 +1094,23 @@ def _browse_payload(br: BrowseRequest, request) -> dict:
     }
 
 
+WINIMG_REFUSAL = "This host is backed up by the winimg engine: its images are not restic snapshots and cannot be browsed or restored here."
+
+
+def _is_winimg_host(agent) -> bool:
+    last = BackupRun.objects.filter(agent_id=agent.agent_id).select_related("policy").order_by("-id").first()
+    return last is not None and last.policy is not None and logic.is_winimg(last.policy)
+
+
+def _winimg_refusal(backend, agent):
+    """400 when the host's latest run is a winimg run and it has no restic repository on this location, else None."""
+    last = BackupRun.objects.filter(agent_id=agent.agent_id).select_related("policy").order_by("-id").first()
+    if last is not None and last.policy is not None and logic.is_winimg(last.policy) \
+            and logic.existing_repo_key(backend, agent.agent_id) is None:
+        return Response({"detail": WINIMG_REFUSAL}, status=400)
+    return None
+
+
 class BrowseStorage(APIView):
     """POST /backup/storage/<pk>/browse/ {agent_id, op: snapshots|ls, snapshot_id, path}
 
@@ -1119,6 +1139,11 @@ class BrowseStorage(APIView):
             if not isinstance(snapshot_id, str) or not logic.HEX64.match(snapshot_id):
                 raise ValidationError({"snapshot_id": "must be the full 64-character snapshot id"})
             path = _clean_browse_path(request.data.get("path"))
+        if op in ("snapshots", "ils") and _is_winimg_host(agent) and logic.existing_repo_key(backend, agent.agent_id) is None:
+            return self._winimg(request, backend, agent, op)
+        refused = _winimg_refusal(backend, agent)
+        if refused is not None:
+            return refused
         if logic.existing_repo_key(backend, agent.agent_id) is None:
             return Response({"detail": "This host has no repository on this location."}, status=404)
         if op == "ils":
@@ -1150,6 +1175,59 @@ class BrowseStorage(APIView):
             return Response({"detail": "The agent is offline; browsing needs it online."}, status=409)
         return Response({"id": br.id, "status": br.status}, status=202)
 
+
+    def _winimg(self, request, backend, agent, op):
+        """Browse of a winimg (block image) host, served by the mounter service. 'snapshots' lists the manifests that
+        can be mounted ('latest'); 'ils' {snapshot_id: manifest, path} lists one folder of the mounted image."""
+        if not winimgmounter.configured():
+            return Response({"detail": "The winimg image mounter is not configured on this server."}, status=409)
+        if op == "snapshots":
+            br = BrowseRequest.objects.create(
+                backend=backend, agent_id=agent.agent_id, op="snapshots", requested_by=request.user.username,
+            )
+            logic.finish_browse(br, "done", result={"snapshots": [
+                {"id": "latest", "time": "", "tags": ["image", "winimg"], "paths": [], "hostname": agent.hostname}]})
+            return Response(_browse_payload(br, request), status=200)
+        manifest = request.data.get("snapshot_id")
+        if not isinstance(manifest, str) or not re.fullmatch(r"[A-Za-z0-9._/=-]{1,64}", manifest) or ".." in manifest:
+            raise ValidationError({"snapshot_id": "must be 'latest' or a manifest key (up to 64 characters)"})
+        try:
+            inner = imagebrowse.clean_inner_path(request.data.get("path"))
+        except imagebrowse.ImageBrowseError as e:
+            return Response({"detail": str(e)}, status=400)
+        session = imagebrowse.find_active_session(backend.id, agent.agent_id, manifest, manifest)
+        if session is None:
+            session = imagebrowse.new_session(
+                backend=backend, source_agent_id=agent.agent_id, snapshot_id=manifest, image_path=manifest,   # a winimg session keeps the manifest in both
+                host=None, user=request.user.username, engine="winimg",
+            )
+            imagebrowse.dispatch_session(session)
+            session.refresh_from_db()
+            if session.status == "error":
+                return Response({"detail": session.error or "could not mount the image"},
+                                status=409 if "busy" in (session.error or "") else 400)
+        imagebrowse.touch(session)
+        try:
+            raw = winimgmounter.list_dir(session.mounter_session_id, inner.lstrip("/"))
+        except winimgmounter.MounterError as e:
+            if e.unknown_session:
+                imagebrowse.finish_session(session, "expired", "the mounter no longer has this session")
+            return Response({"detail": str(e)}, status=409 if e.unknown_session else 400)
+        base = "" if inner == "/" else inner
+        entries = [
+            {"name": str(e.get("name"))[:1024], "path": f"{base}/{e.get('name')}"[:4096],
+             "type": "dir" if e.get("type") == "dir" else "file",
+             "size": e["size"] if isinstance(e.get("size"), int) and e["size"] >= 0 else 0,
+             "mtime": str(e.get("mtime") or "")[:40]}
+            for e in raw if isinstance(e.get("name"), str) and e["name"]
+        ]
+        result, truncated = logic.clean_listing("ls", entries, skip_path="")
+        br = BrowseRequest.objects.create(
+            backend=backend, agent_id=agent.agent_id, op="ils", snapshot_id=manifest, path=inner,
+            image_session=session, requested_by=request.user.username,
+        )
+        logic.finish_browse(br, "done", result=result, truncated=truncated)
+        return Response({**_browse_payload(br, request), "image_session": _session_payload(session)}, status=200)
 
     def _ils(self, request, backend, agent):
         """op 'ils' {snapshot_id, image_path, path}: one folder level INSIDE a disk image. Answered by the image
@@ -1367,7 +1445,8 @@ def _session_payload(s: ImageSession) -> dict:
         "status": s.status,
         "snapshot_id": s.snapshot_id,
         "image_path": s.image_path,
-        "host": s.exec_host.name if s.exec_host else "",
+        "host": s.exec_host.name if s.exec_host else ("winimg mounter" if s.engine == "winimg" else ""),
+        "engine": s.engine,
         "parts": s.parts or [],
         "error": s.error if s.status in ("error", "cancelled", "expired") else "",
         "scratch_bytes": s.scratch_bytes,
@@ -1640,14 +1719,34 @@ class GetAddRestores(APIView):
             )
         except logic.RestoreValidationError as e:
             return Response({"detail": str(e)}, status=400)
+        target_key = None
+        if session.engine == "winimg":
+            # the winimg host has no repository: the extract snapshot goes into the TARGET agent's repository
+            target_key = logic.existing_repo_key(backend, agent.agent_id)
+            if target_key is None:
+                return Response({"detail": "This host has no repository on this location."}, status=404)
+            if imagebrowse.winimg_repo_url(backend, target_key) is None:
+                return Response({"detail": "Restoring from a winimg image needs an S3 backup location."}, status=400)
         with transaction.atomic():
             job = logic.new_restore(
                 backend=backend, agent=agent, snapshot_id=session.snapshot_id,
-                snapshot_time=logic.cached_snapshot_time(backend.id, session.source_agent_id, session.snapshot_id),
+                snapshot_time=None if session.engine == "winimg" else logic.cached_snapshot_time(backend.id, session.source_agent_id, session.snapshot_id),
                 user=request.user.username, image_session=session, **clean,
             )
             logic.audit_restore(job, request.user.username)
         imagebrowse.touch(session)
+        if target_key is not None:
+            try:
+                snap = imagebrowse.winimg_extract(job, target_key)
+            except winimgmounter.MounterError as e:
+                logic.finish_restore(job, "error", "copying the files out of the image failed: " + str(e)[:500])
+            else:
+                job.extract_snapshot_id = snap
+                job.status = "pending"
+                job.message = "files copied out of the image; waiting for the target agent"
+                job.save(update_fields=["extract_snapshot_id", "status", "message"])
+                logic.dispatch_read(job, agent)   # offline: the scheduler sends it when the agent is back
+            job.refresh_from_db()
         return Response(RestoreJobSerializer(job).data, status=201)
 
     def _post_systemstate(self, request, backend, agent):
@@ -1791,11 +1890,19 @@ class GetAddRestores(APIView):
         agent_id = d.get("agent_id")
         if not isinstance(agent_id, str) or not agent_id:
             raise ValidationError({"agent_id": "is required"})
-        agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
+        if d.get("kind") == "imagefiles":
+            agent = _scoped_agents(request).filter(agent_id=agent_id).first()
+            if agent is None:
+                return Response({"detail": "Unknown target agent."}, status=400)
+        else:
+            agent = get_object_or_404(_scoped_agents(request), agent_id=agent_id)
         if not _has_perm_on_agent(request.user, agent.agent_id):
             return Response({"detail": "No access to this agent."}, status=403)
         if backend.client_id and backend.client_id != agent.site.client_id:
             return Response({"detail": "This location belongs to another client."}, status=400)
+        refused = _winimg_refusal(backend, agent)
+        if refused is not None:
+            return refused
         if d.get("kind") == "imagefiles":
             return self._post_imagefiles(request, backend, agent)
         if d.get("kind") == "server":

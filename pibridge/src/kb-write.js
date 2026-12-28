@@ -24,7 +24,15 @@ export const UNPROVEN_KINDS = new Set(["plan", "hypothesis", "instruction", "sho
 export const MIN_QUOTE = 20;
 export const WINDOW_MS = 24 * 3600 * 1000;
 export const HOUR_MS = 3600 * 1000;
-export const PER_TURN = 1;
+// ONE PER TURN BECAME THREE (owner, 2026-11-18). A real fix has up to three outcomes worth
+// recording - the cause, the fix, and one client-specific fact - and the cap of 1 refused the
+// 2nd and 3rd on a live VoIP outage after the first (verified) write had gone in, so the
+// technician saw refusals for work that was correct. Volume is not what protects the KB: the
+// verification gate refuses anything unproven, dedupe refuses restating, the clock refuses a
+// guessed date, scope keeps one client's guess out of the global rules. What the budget stops
+// is the model narrating a long job step by step, and three distinct topics in one turn is
+// not narrating. The hourly cap is unchanged, so a run of turns still cannot flood it.
+export const PER_TURN = 3;
 export const PER_HOUR = 3;
 export const UNVERIFIED_PREFIX = "(UNVERIFIED \u2014 hypothesis, do not treat as fact)";
 export const CANDIDATE_TAG = "candidate for a global rule \u2014 NOT yet a standard";
@@ -160,7 +168,15 @@ export function classifyBasis({ evidence = null, state = "verified", results = [
   if (!VERIFIED_KINDS.has(kind))
     return { ok: false, basis: kind || "none", reason: "unproven: no evidence given. A verified entry needs evidence {kind: readback|result_json|log|cdr, quote}. A change you applied but could not verify is saved with state:'unverified'" };
   if (quote.length < MIN_QUOTE)
-    return { ok: false, basis: kind, reason: `unproven: the evidence quote is under ${MIN_QUOTE} characters` };
+    // Say what to DO, not just what was wrong. On 2026-11-18 (TICKET/64298) the model was told
+    // only "under 20 characters", so it ended its turn telling the technician it would "retry
+    // next turn" - and nothing carries an intention across turns, so the entry was never written.
+    return {
+      ok: false, basis: kind,
+      reason: `unproven: the evidence quote is ${quote.length} characters, the floor is ${MIN_QUOTE} - ` +
+        `copy a LONGER exact fragment of the log/result you just read (same turn), and call ` +
+        `upsert_ai_kb_article again NOW, in this same turn. Do not defer it to the next turn`,
+    };
   if (!results.some((r) => squash(r).includes(quote)))
     return { ok: false, basis: kind, reason: "unproven: the evidence quote was not found verbatim in any tool result observed in this chat" };
   return { ok: true, state: "verified", basis: kind };
@@ -262,14 +278,62 @@ export function dedupe({ blocks = [], hash, topic, state, kind = "entry", now, r
 
 // ---- G. budget + visibility ------------------------------------------------------------
 
-/** 1 write per ticket per turn, 3 per ticket per hour. Retractions and corrections pass. */
+// The budget exists to stop the MODEL narrating every step into the KB on its own (the
+// TICKET/63975 incident). It must never overrule the technician: on 2026-11-16 (TICKET/60427)
+// Chris said "update the KB articles on how this should work" and then "record the KB work",
+// and the 3-per-hour cap refused both, so the AI spent the chat explaining a refusal instead
+// of doing what it was told. When the technician's CURRENT message asks for KB work, the
+// per-turn cap is lifted and the hourly cap rises to a loop guard. Only the latest message
+// counts: one request earlier in a long chat must not unlock writes for the rest of it.
+export const ASKED_PER_HOUR = 15;
+const KB_NOUN = /\b(kb|knowledge ?base|kb articles?|articles?|runbooks?|documentation)\b/i;
+const KB_VERB = /\b(update|updating|edit|editing|record|recording|write|writing|document|documenting|save|saving|add|adding|log|capture|note|put|fix|rewrite|consolidate|merge|clean|cleanup|organi[sz]e)\b/i;
+const KB_DEMONSTRATIVE = /\b(that|this|it|these|those|them)\b/i;
+const KB_NEGATED = /\b(do ?n'?t|dont|do not|never|not yet|hold off|no need|stop)\b[^.!?]{0,40}\b(kb|knowledge|article|document|record|write|save|note|log|add|edit|update|put|capture|fix|merge|clean)/i;
+
+/** Did the technician's latest message ask for KB work? -> {ok, quote}
+ *
+ *  A KB noun plus a verb was too narrow: "save that", "record it", "note this down" are the
+ *  same instruction in a technician's words, and on 2026-11-18 the AI was refused for the
+ *  rest of the turn because the message said "record it" without the letters KB. So a short
+ *  imperative verb + THAT/THIS/IT also counts. It is still an INSTRUCTION, not an inference:
+ *  a negated clause, a question, or a long sentence that merely mentions recording does not
+ *  unlock anything, and one earlier request stays earlier - only the latest message counts. */
+export function checkKbInstruction({ techTurns = [] } = {}) {
+  const last = [...(techTurns || [])].pop();
+  // Keep the punctuation: "did you save that?" is a question, "save that" is an instruction,
+  // and splitting on [.!?] threw away the one character that tells them apart.
+  for (const raw of String(last?.text || "").split(/(?<=[.!?\n])/)) {
+    if (/\?\s*$/.test(raw)) continue;              // a question is not an instruction
+    const c = squash(raw);
+    if (c.length < 6 || KB_NEGATED.test(c)) continue;
+    if (KB_NOUN.test(c) && KB_VERB.test(c)) return { ok: true, quote: c.slice(0, 200) };
+    const words = c.split(/\s+/);
+    if (words.length <= 14 && KB_VERB.test(c) && KB_DEMONSTRATIVE.test(c))
+      return { ok: true, quote: c.slice(0, 200) };
+  }
+  return { ok: false };
+}
+
+/** 1 write per ticket per turn, 3 per ticket per hour - unless the technician asked for the
+ *  KB work in this message (exempt "asked": no turn cap, ASKED_PER_HOUR). Corrections are
+ *  exempt from the turn cap. Retractions never reach here. */
 export function budgetVerdict({ stamps = [], turnUsed = false, now, exempt = "" }) {
   if (exempt === "all") return { ok: true };
   const t = new Date(now).getTime();
-  if (exempt !== "turn" && turnUsed && PER_TURN === 1)
-    return { ok: false, reason: `budget: ${PER_TURN} KB write per ticket per turn already used - save the outcome once, not each step` };
+  const asked = exempt === "asked";
+  // `turnUsed` is the count for this turn (it was a boolean when the cap was 1).
+  if (!asked && exempt !== "turn" && Number(turnUsed || 0) >= PER_TURN)
+    return { ok: false, reason: `budget: ${PER_TURN} KB writes in this turn already - save the outcome once per finding, not each step` };
+  const cap = asked ? ASKED_PER_HOUR : PER_HOUR;
   const n = stamps.filter((s) => t - s < HOUR_MS).length;
-  if (n >= PER_HOUR) return { ok: false, reason: `budget: ${PER_HOUR} KB writes per ticket per hour already used` };
+  if (n >= cap) return {
+    ok: false,
+    reason: asked
+      ? `budget: ${cap} KB writes per ticket per hour already used, even with the technician's instruction - merge what is left into ONE entry or an amend`
+      : `budget: ${cap} KB writes per ticket per hour already used on this ticket. Do not ask the technician about ` +
+        `the budget: answer them, and carry on with the work`,
+  };
   return { ok: true };
 }
 

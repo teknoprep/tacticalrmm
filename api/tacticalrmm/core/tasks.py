@@ -3830,6 +3830,55 @@ def refresh_ai_model_catalog(force=False):
             + register_note)
 
 
+@app.task
+def reprice_ai_spend():
+    """Re-price ledger turns recorded as unpriced once the bridge has a rate card for them.
+
+    `refresh_ai_model_catalog` already calls `reprice_unpriced_spend`, but only when its own
+    admin-set interval (72 h here) lets a provider probe run. A price that arrives in
+    between - a card added to the bridge's models.json, or a provider publishing one - left
+    those turns at $0 until the next probe. Reading the runtime catalogue without probing
+    providers (`probe: false`, no provider API calls) is cheap enough for a short schedule,
+    so a missing price is repaired within minutes instead of days.
+
+    Exits before calling the bridge when nothing is unpriced, which is the normal case.
+    """
+    import requests as _requests
+
+    from core.models import AIProvider, AISpendEntry
+
+    core = get_core_settings()
+    if not core.ai_module_enabled:
+        return "ai module disabled"
+    if not AISpendEntry.objects.filter(priced=False).exists():
+        return "nothing unpriced"
+    providers = [
+        {"name": p.name, "api_key": p.api_key, "base_url": p.base_url}
+        for p in AIProvider.objects.filter(enabled=True)
+        if p.api_key
+    ]
+    if not providers:
+        return "no enabled providers with keys"
+    bridge = getattr(settings, "PI_BRIDGE_URL", "http://127.0.0.1:8787")
+    try:
+        r = _requests.post(
+            f"{bridge}/pi/models", json={"providers": providers, "probe": False}, timeout=(10, 60)
+        )
+        data = r.json()
+    except Exception as e:
+        return f"bridge error: {e}"
+    rows = data.get("models") or []
+    if not rows:
+        return "bridge returned an empty catalog"
+    try:
+        repriced = reprice_unpriced_spend(rows)
+    except Exception as e:
+        return f"reprice failed: {str(e)[:200]}"
+    if not repriced:
+        return "nothing repriced (no matching rate card yet)"
+    return "repriced " + ", ".join(f"{k} x{v}" for k, v in repriced.items())
+
+
 # ---------------------------------------------------------------------------
 # SCHEDULED AI RUNTIME UPDATE
 #
@@ -5671,6 +5720,19 @@ def send_ai_spend_report(hours=None, recipients_override=None, options=None):
         return f"email failed: {str(msg)[:200]}"
     return (f"sent to {len(recipients)} recipient(s): {_spend_money(t['cost_total'])} "
             f"over {t['turns']} turns")
+
+
+@app.task
+def rotate_ai_provider_keys() -> dict:
+    """Daily: sync the Claude key pool's expiries and keep the provider on the best key.
+    Returns the status dict. 'Sync now' queues this task behind a cache lock, which is
+    released here. See core/ai_key_rotation.py."""
+    from core.ai_key_rotation import run_rotation
+
+    try:
+        return run_rotation()
+    finally:
+        cache.delete("ai_key_rotation_run")
 
 
 @app.task

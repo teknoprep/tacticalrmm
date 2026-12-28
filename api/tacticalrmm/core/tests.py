@@ -77,6 +77,25 @@ class TestConsumers(TacticalTestCase):
         assert connected
         await communicator.disconnect()
 
+    @override_settings(
+        CERT_FILE="/tmp/trmm-missing-cert.pem",
+        KEY_FILE="/tmp/trmm-missing-key.pem",
+    )
+    async def test_dash_info_sends_agent_counts_without_cert(self):
+        key = await self.get_token()
+        communicator = WebsocketCommunicator(
+            DashInfo.as_asgi(), f"/ws/dashinfo/?access_token={key}"
+        )
+        communicator.scope["user"] = self.john
+        connected, _ = await communicator.connect()
+        assert connected
+        data = await communicator.receive_json_from()
+        self.assertEqual(data["action"], "dashboard.agentcount")
+        self.assertEqual(data["data"]["days_until_cert_expires"], 180)
+        self.assertIn("total_server_count", data["data"])
+        self.assertIn("total_workstation_count", data["data"])
+        await communicator.disconnect()
+
 
 class TestCoreTasks(TacticalTestCase):
     def setUp(self):

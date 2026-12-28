@@ -81,6 +81,35 @@ const CATALOG = [
     desc: "Allow Pi to email the customer from this conversation.",
   },
   {
+    // GO MODE (judge-control.js): a standing grant the judge is shown on every action.
+    name: "go",
+    aliases: ["gomode", "go-mode", "getitdone"],
+    kind: "action",
+    actionKey: "go",
+    args: ["off", "status"],
+    usage: "/go [system] | /go off",
+    desc: "Go mode for 2 h - the judge treats restarts, service stops and config changes on that system (or this whole conversation) as asked for. Secrets, new logins/keys and firewall openings are still judged.",
+  },
+  {
+    name: "judge",
+    aliases: ["judgemode", "judge-mode"],
+    kind: "action",
+    actionKey: "judge",
+    args: ["advisory", "strict", "off"],
+    usage: "/judge [advisory|strict|off]",
+    desc: "Judge mode (admins). advisory: a refusal becomes a card you can overrule. strict: a refusal is final. off: no judge.",
+  },
+  {
+    // /unguard (guard-bypass.js): Super Admin only, follows the seat, never persisted.
+    name: "unguard",
+    aliases: ["guard-off", "bypass", "clearguard", "clear-guard"],
+    kind: "action",
+    actionKey: "unguard",
+    args: ["30", "60", "off", "status"],
+    usage: "/unguard [minutes] | /unguard off",
+    desc: "Super Admin: lift the credential-command guard (\"would print or save the password\") for 30 min (max 240). The password is still scrubbed from all output; device changes still need Write mode and approval.",
+  },
+  {
     name: "label",
     aliases: ["name", "title"],
     kind: "label",
@@ -130,15 +159,21 @@ const onOff = (v) => (v ? "ON" : "OFF");
  *   on?: string, off?: string, // one line of consequence, shown after a change
  *   label?: string,
  * }>} o.switches         which switches this surface has
+ * @param {Record<string, {
+ *   allowed: boolean, denied?: string,
+ *   run: (arg: string, who: string) => string,   // returns the reply
+ *   state?: () => string,
+ * }>} [o.actions]         commands that DO something rather than flip a switch (/go, /judge)
  * @param {{get: () => string, set: (v: string) => void}} [o.label]
  * @param {() => object} [o.info]   extra facts for /status (model, machine, ticket...)
  * @param {function} [o.log]
  */
-export function makeChatCommands({ switches = {}, label = null, info = null, log = null } = {}) {
+export function makeChatCommands({ switches = {}, actions = {}, label = null, info = null, log = null } = {}) {
   /** Commands that exist on THIS surface. */
   const available = CATALOG.filter((c) => {
     if (c.kind === "switch") return !!switches[c.switchKey];
     if (c.kind === "label") return !!label;
+    if (c.kind === "action") return !!actions[c.actionKey];
     return true;
   });
 
@@ -200,7 +235,7 @@ export function makeChatCommands({ switches = {}, label = null, info = null, log
   function helpText() {
     const lines = ["Commands you can use here:"];
     for (const c of available) {
-      const s = c.kind === "switch" ? switches[c.switchKey] : null;
+      const s = c.kind === "switch" ? switches[c.switchKey] : c.kind === "action" ? actions[c.actionKey] : null;
       const tail = s && !s.allowed ? "  (not available to your role)" : "";
       lines.push(`  ${c.usage}${tail}`);
       lines.push(`      ${c.desc}`);
@@ -216,16 +251,16 @@ export function makeChatCommands({ switches = {}, label = null, info = null, log
     /** Autocomplete payload for the browser. Includes what is refused, and says so. */
     spec() {
       return available.map((c) => {
-        const s = c.kind === "switch" ? switches[c.switchKey] : null;
+        const s = c.kind === "switch" ? switches[c.switchKey] : c.kind === "action" ? actions[c.actionKey] : null;
         return {
           name: c.name,
           aliases: c.aliases || [],
           usage: c.usage,
           desc: c.desc,
-          args: c.kind === "switch" ? ["on", "off"] : [],
+          args: c.kind === "switch" ? ["on", "off"] : (c.args || []),
           allowed: s ? !!s.allowed : true,
           denied: s && !s.allowed ? (s.denied || "Your role does not carry this permission.") : "",
-          state: s && s.allowed ? onOff(s.get()) : "",
+          state: s && s.allowed ? (c.kind === "switch" ? onOff(s.get()) : String(s.state?.() || "")) : "",
         };
       });
     },
@@ -240,6 +275,17 @@ export function makeChatCommands({ switches = {}, label = null, info = null, log
       if (cmd.kind === "passthrough") return { reply: "", passthrough: true };
       if (cmd.kind === "help") return { reply: helpText() };
       if (cmd.kind === "status") return { reply: ["This window right now:", ...statusLines()].join("\n") };
+
+      if (cmd.kind === "action") {
+        const a = actions[cmd.actionKey];
+        if (!a.allowed) {
+          log?.(`command /${cmd.name} refused`, who, "role permission");
+          return { reply: `/${cmd.name} is not available to your role. ` + (a.denied || "Ask an administrator.") };
+        }
+        const reply = String(a.run(arg, who) || "");
+        log?.(`command /${cmd.name}`, who, arg || "(no argument)");
+        return { reply, changed: true };
+      }
 
       if (cmd.kind === "label") {
         const next = arg.replace(/\s+/g, " ").trim().slice(0, 120);

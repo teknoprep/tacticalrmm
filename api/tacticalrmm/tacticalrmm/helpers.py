@@ -153,11 +153,18 @@ def make_random_password(*, len: int) -> str:
     return "".join(secrets.choice(alphabet) for i in range(len))
 
 
-def days_until_cert_expires() -> int:
-    cert_file, _ = get_certs()
-    cert_bytes = Path(cert_file).read_bytes()
+def days_until_cert_expires() -> int | None:
+    """Days until the app certificate expires, or None when no cert is available.
 
-    cert = x509.load_pem_x509_certificate(cert_bytes)
+    Containerised deployments terminate TLS at the edge proxy, so the app
+    container has no certificate at CERT_FILE.
+    """
+    cert_file, _ = get_certs()
+    try:
+        cert_bytes = Path(cert_file).read_bytes()
+        cert = x509.load_pem_x509_certificate(cert_bytes)
+    except (OSError, ValueError):
+        return None
     delta = cert.not_valid_after_utc - djangotime.now()
 
     return delta.days

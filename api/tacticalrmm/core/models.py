@@ -475,6 +475,18 @@ class CoreSettings(BaseAuditModel):
         choices=FileBrowserModeChoices.choices,
         default=FileBrowserModeChoices.NEW,
     )
+    # ---- Claude API key rotation (key-pool rotator + expiry watchdog) -------------
+    # The Anthropic Admin API cannot CREATE a key, so keys are made by hand in the
+    # Console (max 7 days) and added to the pool (AIProviderKey). The daily task
+    # core.tasks.rotate_ai_provider_keys reads their expiry through the admin key and
+    # keeps AIProvider("anthropic").api_key on the usable key that lasts longest.
+    # ai_anthropic_admin_key is a secret: write-only in the API, excluded from the audit log.
+    ai_key_rotation_enabled = models.BooleanField(default=False)
+    ai_anthropic_admin_key = models.CharField(max_length=255, blank=True, default="")
+    ai_key_rotation_lead_days = models.PositiveSmallIntegerField(default=2)
+    # Archiving is permanent in Anthropic, so it is opt-in.
+    ai_key_rotation_archive_retired = models.BooleanField(default=False)
+    ai_key_rotation_status = models.JSONField(default=dict, blank=True)
 
     def save(self, *args, **kwargs) -> None:
         from alerts.tasks import cache_agents_alert_template
@@ -1054,6 +1066,62 @@ class AIProvider(BaseAuditModel):
         return AIProviderSerializer(obj).data
 
 
+class AIProviderKey(BaseAuditModel):
+    """One hand-made key in the rotation pool of a provider (only `anthropic` for now).
+
+    `api_key` is the secret and never leaves the server: serialize() (the audit log) and
+    AIProviderKeySerializer both leave it out.
+    """
+
+    STATUS_CHOICES = [
+        ("unknown", "Unknown"),
+        ("active", "Active"),
+        ("inactive", "Inactive"),
+        ("archived", "Archived"),
+        ("expired", "Expired"),
+    ]
+    provider = models.ForeignKey(
+        "core.AIProvider", related_name="pool_keys", on_delete=models.CASCADE
+    )
+    label = models.CharField(max_length=80)
+    api_key = models.CharField(max_length=500)
+    anthropic_key_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    key_hint = models.CharField(max_length=64, blank=True, default="")
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="unknown")
+    expires_at = models.DateTimeField(null=True, blank=True)
+    workspace_id = models.CharField(max_length=64, blank=True, default="")
+    promoted_at = models.DateTimeField(null=True, blank=True)
+    retired_at = models.DateTimeField(null=True, blank=True)
+    last_synced = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["provider", "expires_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "anthropic_key_id"],
+                condition=~models.Q(anthropic_key_id=""),
+                name="uniq_aiproviderkey_provider_anthropic_id",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.provider.name}: {self.label}"
+
+    @staticmethod
+    def serialize(obj):
+        # api_key is deliberately absent - an audit record must never carry the secret.
+        return {
+            "provider": obj.provider_id,
+            "label": obj.label,
+            "anthropic_key_id": obj.anthropic_key_id,
+            "key_hint": obj.key_hint,
+            "status": obj.status,
+            "expires_at": obj.expires_at.isoformat() if obj.expires_at else None,
+            "api_key_set": bool(obj.api_key),
+        }
+
+
 class AIModel(BaseAuditModel):
     provider = models.ForeignKey(
         "core.AIProvider", related_name="models", on_delete=models.CASCADE
@@ -1112,6 +1180,23 @@ class AIAgentGroup(BaseAuditModel):
     )
     enabled = models.BooleanField(default=True)
     is_default = models.BooleanField(default=False)
+    # WHICH GROUP A RELAY KEY GETS WHEN NOBODY PICKED ONE (owner, 2026-11-12). Used for a new
+    # key issued without a group, and as the fallback for a key whose groups are all disabled.
+    # OFF by default and opt-in per group, deliberately: verify() refusing a key with no group
+    # is a safety property, and a group an admin removed from a key must never come back by
+    # itself. Only a group marked here can be handed out without being named.
+    public_to_all_keys = models.BooleanField(
+        default=False,
+        help_text="Offer this group to any valid relay key that has no group of its own.",
+    )
+    # "THE CHEAPEST ONE" NEEDS A RANKING WE CANNOT COMPUTE HERE (owner, 2026-11-12): model
+    # prices live in the bridge's model catalogue, not in this database. So the admin records
+    # the ordering once - lower is cheaper - and set_ai_default_group marks the lowest-ranked
+    # public group as the default. No pricing table is guessed in code.
+    cost_rank = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="Lower = cheaper. Decides which public group becomes the default for new keys.",
+    )
     # Auto-summarize threshold (tokens of context) for chats running on this group. A window's
     # own setting still wins; a group's beats a model's. 100k default (owner, 2026-09-26).
     auto_summarize_tokens = models.PositiveIntegerField(default=100000)
@@ -1121,6 +1206,19 @@ class AIAgentGroup(BaseAuditModel):
 
     def __str__(self) -> str:
         return self.name
+
+    @classmethod
+    def public_default(cls):
+        """The group a relay key gets when none is assigned: public, enabled, cheapest first.
+
+        Prefers an explicit is_default, then the lowest cost_rank. Returns None when no group
+        is marked public_to_all_keys - in that case a key with no group still gets a 403.
+        """
+        qs = cls.objects.filter(enabled=True, public_to_all_keys=True)
+        return (
+            qs.filter(is_default=True).order_by("id").first()
+            or qs.order_by(models.F("cost_rank").asc(nulls_last=True), "id").first()
+        )
 
     def save(self, *args, **kwargs) -> None:
         if self.is_default:
@@ -1177,7 +1275,9 @@ class AIRelayKey(models.Model):
     keys, spend ledger and group config - see /opt/pi-trmm-bridge/docs/PI-RELAY.md.
 
     Credential = RMM username (or email) + this key, sent as HTTP Basic over TLS. One key =
-    one user + one group; a user may hold several (one per group, per machine).
+    one user + the groups and/or roles it reaches; a user may hold several (one per group, per
+    machine). An individual role (a group's specialist) can be granted on its own - that is
+    what makes a single "agent" addressable without handing over its whole group.
 
     The key is shown ONCE at creation. Only an HMAC-SHA256 of it (peppered with
     settings.PI_RELAY_KEY_PEPPER) is stored, so a database leak does not leak usable keys.
@@ -1194,6 +1294,22 @@ class AIRelayKey(models.Model):
     # ONE key can reach SEVERAL groups (2026-09-27, owner): a technician signs in once and can
     # switch between IT and Coding with /group. Budgets stay per key, not per group.
     groups = models.ManyToManyField("core.AIAgentGroup", related_name="relay_keys")
+    # ROLE-LEVEL SCOPE (owner, 2026-11-12): "agents" as well as groups. The bridge already
+    # presents one model per role (rmm/<group>/<role>), so a key that lists members here reaches
+    # ONLY those specialists, and the bare group model (rmm/<group>) exists only when the
+    # orchestrator is among them. EMPTY = the whole group, exactly as before this change, so
+    # every existing key keeps working untouched.
+    members = models.ManyToManyField(
+        "core.AIAgentGroupMember", related_name="relay_keys", blank=True,
+        help_text="Optional: restrict the key to these roles. Empty = every role of its groups.",
+    )
+    # Which group the client should open on for this key. A hint only: it must also be one of
+    # `groups` (or the public default) to be usable, so it can never widen access.
+    default_group = models.ForeignKey(
+        "core.AIAgentGroup", related_name="+", null=True, blank=True,
+        on_delete=models.SET_NULL,
+        help_text="Group the client opens on for this key (must be one the key can reach).",
+    )
     label = models.CharField(max_length=100, blank=True, default="", help_text="e.g. 'Sean laptop'")
     # WHY THIS KEY EXISTS (owner, 2026-09-30): which computer / person / job it is for, and why
     # it was issued. A key with only a label and "created by manage.py" could not be explained.
@@ -1211,6 +1327,14 @@ class AIRelayKey(models.Model):
     # Spend caps in USD, enforced by the bridge from the spend ledger. Null = no cap.
     daily_budget_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     monthly_budget_usd = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    # Simultaneous relay requests this key may run (enforced by the bridge). Null = the
+    # bridge's server-wide default (PI_RELAY_MAX_CONCURRENT, 6). Per key, not per user: a
+    # laptop running several subagents needs a higher cap than a single chat, and the cap
+    # belongs to the key that will use it.
+    max_concurrent = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        help_text="Max simultaneous relay requests for this key. Blank = server default (6).",
+    )
     # Optional comma-separated IPs/CIDRs the key may be used from. Empty = anywhere.
     allowed_ips = models.TextField(blank=True, default="")
     # "Send Pi RMM install" (2026-09-27): the key cannot be read back (hash only), so the
@@ -1242,7 +1366,8 @@ class AIRelayKey(models.Model):
 
     @classmethod
     def issue(cls, *, user, label="", created_by="", expires_at=None,
-              daily_budget_usd=None, monthly_budget_usd=None, allowed_ips=""):
+              daily_budget_usd=None, monthly_budget_usd=None, allowed_ips="",
+              max_concurrent=None):
         """Create a key. Returns (row, full_key). full_key is NEVER retrievable again.
         The caller sets `groups` afterwards (issue_key in core/relay.py does)."""
         import secrets
@@ -1259,6 +1384,7 @@ class AIRelayKey(models.Model):
             user=user, label=label, key_id=key_id, secret_hash=cls._hash(full_key),
             created_by=created_by, expires_at=expires_at, daily_budget_usd=daily_budget_usd,
             monthly_budget_usd=monthly_budget_usd, allowed_ips=allowed_ips or "",
+            max_concurrent=max_concurrent,
         )
         return row, full_key
 
@@ -2159,6 +2285,11 @@ class TicketWorkEntry(models.Model):
         # so its entries are actor_kind="tech_via_ai" and the minutes land in
         # human_minutes: the tech really was working, the AI was the tool.
         ("odoo_ai", "Odoo AI panel (CRM / quotations)"),
+        # The PI addon: a technician's own pi (laptop, server) running on the RMM's agent groups
+        # through the pi relay. Also always a technician driving (tech_via_ai, human_minutes).
+        # What the work cost is the same money as the "relay" rows of AISpendEntry; each entry
+        # carries its burst's share in evidence["cost_usd"] so the ledger row says both.
+        ("relay", "PI addon (pi relay)"),
     )
     CONFIDENCE = (
         ("measured", "Measured from timestamps"),

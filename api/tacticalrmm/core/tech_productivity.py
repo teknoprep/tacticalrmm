@@ -1225,7 +1225,7 @@ def ledger_by_actor(hours: int) -> Dict[str, Dict[str, Any]]:
     for e in (TicketWorkEntry.objects
               .filter(started_at__gte=since, superseded_by=None)
               .only("actor_display", "actor_username", "actor_kind", "surface", "human_minutes",
-                    "ai_minutes", "ticket_ref", "started_at", "confidence")):
+                    "ai_minutes", "ticket_ref", "started_at", "confidence", "evidence", "note")):
         if e.actor_kind not in ("tech", "tech_via_ai"):
             continue
         who = e.actor_display or e.actor_username or "?"
@@ -1245,10 +1245,58 @@ def ledger_by_actor(hours: int) -> Dict[str, Dict[str, Any]]:
             d["off_ticket_minutes"] += m
         if e.started_at:
             d["days"].add(djangotime.localtime(e.started_at).date())
+        if e.surface == "relay":
+            # PI ADDON: what each burst was about, and what it cost, so "what are my guys working
+            # on" has an answer for work done in their own pi as well as in the RMM's chats.
+            ev = e.evidence if isinstance(e.evidence, dict) else {}
+            r = d.setdefault("relay", {"minutes": 0.0, "cost_usd": 0.0, "sessions": 0, "work": []})
+            r["minutes"] += m
+            r["sessions"] += 1
+            cost = _num(ev.get("cost_usd"))
+            r["cost_usd"] += cost
+            r["work"].append({"at": e.started_at.isoformat() if e.started_at else "",
+                              "minutes": round(m, 1), "cost_usd": round(cost, 4),
+                              "ticket": e.ticket_ref or "", "what": e.note or ""})
     return out
 
 
-AI_SURFACES = ("device_chat", "ticket_chat", "decision_chat")
+def _num(v) -> float:
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def relay_spend_by_actor(hours: int) -> Dict[str, Dict[str, Any]]:
+    """What each technician's PI addon (pi relay) use COST, from the spend ledger.
+
+    The authoritative money: one AISpendEntry per model call, cost exactly as reported. The work
+    ledger's per-burst figure is the same money split by burst; this total also covers calls no
+    burst was recorded for (relay use before the work ledger knew about the addon). Keyed the way
+    the work ledger names people (full name, else username), so the two join.
+    """
+    from django.db.models import Count, Sum
+    from django.utils import timezone as djangotime
+
+    from accounts.models import User
+    from core.models import AISpendEntry
+
+    since = djangotime.now() - timedelta(hours=max(1, int(hours or 24)))
+    rows = (AISpendEntry.objects.filter(at__gte=since, surface="relay")
+            .values("actor_user", "actor_username")
+            .annotate(cost=Sum("cost_total"), calls=Count("id")))
+    users = {u.id: u for u in User.objects.filter(id__in={r["actor_user"] for r in rows if r["actor_user"]})}
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        u = users.get(r["actor_user"])
+        who = ((u.get_full_name() or u.username) if u else r["actor_username"]) or "?"
+        d = out.setdefault(who, {"cost_usd": 0.0, "calls": 0})
+        d["cost_usd"] += float(r["cost"] or 0)
+        d["calls"] += int(r["calls"] or 0)
+    return out
+
+
+AI_SURFACES = ("device_chat", "ticket_chat", "decision_chat", "relay")
 
 
 def ai_credits_by_actor(hours: int) -> Dict[str, int]:
@@ -1286,6 +1334,10 @@ def build(data: Dict[str, Any], tickets: List[Dict[str, Any]], actors: Dict[str,
     names = [a["name"] for a in techs]
     led = ledger_by_actor(hours)
     credits = ai_credits_by_actor(hours)
+    try:
+        relay_spend = relay_spend_by_actor(hours)
+    except Exception:  # the report must not fail because one ledger could not be read
+        relay_spend = {}
 
     pbx = {"map": {}, "unmatched": [], "ambiguous": []}
     if phone.get("ok"):
@@ -1419,6 +1471,16 @@ def build(data: Dict[str, Any], tickets: List[Dict[str, Any]], actors: Dict[str,
                               if s in AI_SURFACES), 1)
         hands_on = round((L.get("by_surface") or {}).get("rmm_activity", 0.0), 1)
         in_ticket = round((L.get("by_surface") or {}).get("helpdesk_direct", 0.0), 1)
+        R = L.get("relay") or {}
+        RS = relay_spend.get(name) or {}
+        pi_addon = {
+            "minutes": round(R.get("minutes") or 0.0, 1),
+            "sessions": R.get("sessions") or 0,
+            # Spend ledger first (every call); the burst sum when the spend ledger has nothing.
+            "cost_usd": round(RS.get("cost_usd") if RS else (R.get("cost_usd") or 0.0), 2),
+            "calls": RS.get("calls") or 0,
+            "work": sorted(R.get("work") or [], key=lambda w: w["at"], reverse=True)[:12],
+        }
         total_incl_phone = round(minutes + (ph.get("talk_minutes") or 0.0), 1)
 
         active_days = set(L.get("days") or set()) | set(ph.get("call_days") or set())
@@ -1467,6 +1529,7 @@ def build(data: Dict[str, Any], tickets: List[Dict[str, Any]], actors: Dict[str,
             "in_ticket_minutes": in_ticket,
             "ai_collab_minutes": ai_collab,
             "hands_on_minutes": hands_on,
+            "pi_addon": pi_addon,
             "off_ticket_minutes": round(L.get("off_ticket_minutes") or 0.0, 1),
             "time_is_measured": bool(L.get("entries")),
             "measured_share": round(100.0 * (L.get("measured_entries") or 0)
@@ -1548,6 +1611,8 @@ def build(data: Dict[str, Any], tickets: List[Dict[str, Any]], actors: Dict[str,
         "tickets_touched": sum(r["tickets_touched"] for r in rows),
         "minutes": round(sum(r["minutes"] for r in rows), 1),
         "ai_collab_minutes": round(sum(r["ai_collab_minutes"] for r in rows), 1),
+        "pi_addon_minutes": round(sum(r["pi_addon"]["minutes"] for r in rows), 1),
+        "pi_addon_cost_usd": round(sum(r["pi_addon"]["cost_usd"] for r in rows), 2),
         "talk_minutes": round(sum((r["phone"] or {}).get("talk_minutes", 0) for r in rows), 1),
         "calls": sum((r["phone"] or {}).get("calls_total", 0) for r in rows),
         "avg_complexity": round(statistics.mean([r["avg_complexity"] for r in rows]), 2) if rows else 0,
@@ -1874,7 +1939,10 @@ def integrity_checks(payload: Dict[str, Any], hours: int) -> List[Dict[str, str]
                             "effect": "Their total time - and so every rate derived from it - is "
                                       "understated."})
         # Time in the AI surfaces but no credited AI action, or the reverse.
-        if r["ai_collab_minutes"] >= 60 and r["ai_driven_actions"] == 0:
+        # PI addon time is excluded: work in a tech's own pi does not go through the helpdesk
+        # action tools, so it never earns an action credit and is not a gap.
+        if (r["ai_collab_minutes"] - (r.get("pi_addon") or {}).get("minutes", 0)) >= 60 \
+                and r["ai_driven_actions"] == 0:
             out.append({"severity": "note", "area": "AI attribution",
                         "finding": f'{r["name"]} has {fmt_mins(r["ai_collab_minutes"])} of AI '
                                    f"session time but zero credited AI-driven helpdesk actions.",
@@ -2012,7 +2080,10 @@ def audit(payload: Dict[str, Any], checks: List[Dict[str, str]], hours: int,
                     "messages where no ledger entry exists. Cannot see on-site work, meetings, "
                     "project work or mobile calls.",
             "ai_collab_minutes": "their own measured minutes in AI surfaces (device chat, ticket "
-                                 "chat, decision chat).",
+                                 "chat, decision chat, the PI addon).",
+            "pi_addon": "time in their own pi through the pi relay (work ledger, surface relay), "
+                        "its AI cost (spend ledger, surface relay) and what each session was "
+                        "about, in their own first words.",
             "phone": "FusionPBX CDRs. Outbound attributed by caller-ID name, inbound by the "
                      "answering extension. Unanswered inbound is NOT attributed to individuals "
                      "because inbound rings every extension at once. Internal extension-to-"
@@ -2217,6 +2288,9 @@ def _cards(desk: Dict[str, Any], payload: Dict[str, Any]) -> str:
              f'{round(100.0 * desk["ai_collab_minutes"] / max(1.0, desk["minutes"]))}% of tech time',
              "cg"),
     ]
+    if desk.get("pi_addon_minutes") or desk.get("pi_addon_cost_usd"):
+        cards.append(card(fmt_mins(desk.get("pi_addon_minutes")), "in the PI addon",
+                          f'${desk.get("pi_addon_cost_usd", 0):,.2f} AI cost', "cg"))
     if payload.get("phone_ok"):
         cards.append(card(fmt_mins(desk["talk_minutes"]), "talk time", f'{desk["calls"]} calls'))
         # Outbound the PBX cannot attribute. On its own tile rather than folded into the total:
@@ -2537,6 +2611,14 @@ def _tech_block(r: Dict[str, Any], narrative: str = "") -> str:
            f'{r["ai_time_share_pct"]}% of their time &middot; {r["ai_driven_actions"]} actions'),
         kv("hands-on / RMM", fmt_mins(r["hands_on_minutes"]), "remote sessions, device work"),
     ]))
+    pa = r.get("pi_addon") or {}
+    if pa.get("minutes") or pa.get("cost_usd"):
+        h.append(group("PI addon (their own pi on the RMM's AI)", [
+            kv("time", fmt_mins(pa.get("minutes")), f'{pa.get("sessions", 0)} work session(s)'),
+            kv("cost", f'${pa.get("cost_usd", 0):,.2f}', f'{pa.get("calls", 0)} model calls'),
+            kv("per hour", (f'${pa["cost_usd"] / (pa["minutes"] / 60.0):,.2f}'
+                            if pa.get("minutes") else "n/a"), "AI cost of an hour of their time"),
+        ]))
     if ph:
         h.append(group("Phone", [
             kv("talk time", fmt_mins(ph.get("talk_minutes")),
@@ -2618,6 +2700,18 @@ def _tech_block(r: Dict[str, Any], narrative: str = "") -> str:
                      'does not also handle. That is good for cover, and it also means there is '
                      'room to grow into the harder categories.</div></td>')
         h.append("</tr></table>")
+
+    # PI ADDON: what the time in their own pi went on, in their own words, with its cost.
+    pw = (r.get("pi_addon") or {}).get("work") or []
+    if pw:
+        h.append('<div class="lbl nb-b">In the PI addon</div><ul class="ul">'
+                 + "".join(
+                     f'<li>{esc((w.get("at") or "")[:16].replace("T", " "))} &middot; '
+                     f'{fmt_mins(w.get("minutes"))} &middot; ${w.get("cost_usd", 0):,.2f}'
+                     + (f' &middot; {esc(w["ticket"])}' if w.get("ticket") else "")
+                     + f' &mdash; {esc(w.get("what") or "(no prompt recorded)")}</li>'
+                     for w in pw)
+                 + "</ul>")
 
     if narrative:
         if isinstance(narrative, dict):

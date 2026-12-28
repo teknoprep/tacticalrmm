@@ -44,6 +44,24 @@ test("one enormous message is still shown", () => {
   assert.equal(out[0].role, "user");
 });
 
+test("the dropped head's work totals travel on the notice", () => {
+  const all = [
+    msg("user", "first prompt"),
+    { role: "assistant", content: [
+      { type: "toolCall", id: "a", name: "run", arguments: {} },
+      { type: "toolCall", id: "b", name: "run", arguments: {} },
+    ] },
+    { role: "assistant", content: [{ type: "text", text: "answer" }] },
+    { role: "system", content: [{ type: "text", text: "\u{1F4B2} This run: $1.00" + "x".repeat(4000) }], ms: 600000 },
+    msg("user", "newer prompt"),
+    { role: "assistant", content: [{ type: "toolCall", id: "c", name: "run", arguments: {} }] },
+    { role: "assistant", content: [{ type: "text", text: "newer answer" }] },
+  ];
+  const out = boundTranscript(all, 600);
+  assert.equal(out[0].role, "system");
+  assert.deepEqual(out[0].work, { ai_ms: 600000, tool_steps: 2, prompts: 1, answers: 1 });
+});
+
 test("a tool result whose call was cut off is dropped, not shipped blind", () => {
   // The browser matches a result to its call by id; an orphan renders as nothing, so
   // sending it spends the budget on something invisible.
