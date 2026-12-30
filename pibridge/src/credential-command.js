@@ -59,11 +59,14 @@ const PRINTS_SECRET = new RegExp(
   "|\\bprintenv\\b|(^|[;&|]\\s*)env\\s*($|[;&|])|(^|[;&|]\\s*)set\\s*($|[;&|])|\\bexport\\s+-p\\b|\\bdeclare\\s+-x\\b" +
   "|\\b(get-childitem|gci|dir|ls)\\s+env:|\\$env:PI_PASS[\"']?\\s*($|[;|>])" +
   "|\\$\\{?PI_PASS\\}?[\"']?\\s*\\d?>>?\\s*(?!&|\\$null\\b|/dev/null\\b|nul\\b)\\S", "i");
+const printsVar = (name) => new RegExp(PRINTS_SECRET.source.replaceAll("PI_PASS", `PI_${name}`), PRINTS_SECRET.flags);
+const PRINTS_PI_KEY = printsVar("KEY");
+const PRINTS_PI_URL = printsVar("URL");
 const CRED_STORE = /partner[._]secure[._]note|shared[._]totp|secure_note|res_users_apikeys/i;
 // An API call that writes. mutatingMatch knows shell commands, not HTTP verbs.
 const HTTP_WRITE = /(-X|--request)\s*['"]?(POST|PUT|PATCH|DELETE)\b|--data(-raw|-binary|-urlencode)?\b|\s-d\s|-Method\s+['"]?(Post|Put|Patch|Delete)\b|--json\b/i;
 
-function scrub(raw, login) {
+function scrub(raw, login, includeUser = false) {
   let out = String(raw ?? "");
   const pass = String(login?.pass || "");
   if (pass.length >= 3) {
@@ -74,7 +77,25 @@ function scrub(raw, login) {
     ]);
     for (const f of forms) if (f && f.length >= 3) out = out.split(f).join("[REDACTED]");
   }
-  return out;
+  const user = String(login?.user || "");
+  if (includeUser && user.length >= 3) {
+    const forms = new Set([
+      user, encodeURIComponent(user), JSON.stringify(user).slice(1, -1),
+      Buffer.from(`${user}:${pass}`).toString("base64"),
+      Buffer.from(user).toString("base64"),
+    ]);
+    for (const f of forms) if (f && f.length >= 3) out = out.split(f).join("[REDACTED]");
+  }
+  for (const value of [login?.apiKey, login?.apiUrl]) {
+    const val = String(value || "");
+    if (val.length < 3) continue;
+    const forms = new Set([
+      val, encodeURIComponent(val), JSON.stringify(val).slice(1, -1),
+      Buffer.from(val).toString("base64"), Buffer.from(val).toString("base64url"),
+    ]);
+    for (const f of forms) if (f && f.length >= 3) out = out.split(f).join("[REDACTED]");
+  }
+  return SECRETS.redact(out);
 }
 
 /**
@@ -162,6 +183,117 @@ export function credentialCommandTool({ hd, deviceGate, secretGate, authorizerRe
           (clean.length > 20000 ? clean.slice(0, 20000) + `\n...[${clean.length - 20000} more chars]` : clean));
       } catch (e) {
         return t("run_device_command_with_credential failed: " + scrub(String(e?.message || e), login));
+      }
+    },
+  };
+}
+
+/**
+ * Temporary login info (the Login info button): the technician pastes User / Pass or an
+ * API key / API URL into a chat dialog; the bridge stores it only for this live session and
+ * the model never sees it.
+ *
+ * The model names the saved login by label/id. The command uses the SAME fixed TRMM runner
+ * script and HEX environment variables as run_device_command_with_credential, so the values
+ * never appear in command text, TRMM history or the model's output. Output is scrubbed of
+ * the username, password, API key and API URL. An API key travels in PI_PASS (with a
+ * PI_KEY alias for the command), so it gets the runner's own output scrub too; an API URL
+ * travels in PI_URL.
+ */
+export function loginInfoCommandTool({ logins, deviceGate, mutatingMatch, ticketRef = "", guardBypass = null, log = null }) {
+  const t = (s) => ({ content: [{ type: "text", text: s }], details: {} });
+  return {
+    name: "run_device_command_with_login",
+    label: "Run with saved login info",
+    description:
+      "Run a command on ANY RMM agent using the temporary login info the technician saved with the Login info button in this chat (not the IT Notebook). " +
+      "You never see the username, password, API key or API URL. Pass the login label or id shown in the LOGIN INFO section of your prompt. " +
+      "The command reads $PI_USER, $PI_PASS and $PI_URL (PowerShell: $env:PI_USER, $env:PI_PASS, $env:PI_URL) - e.g. a CLI sign-in or " +
+      "curl -sk -c /tmp/c -H 'Content-Type: application/json' -d \"{\\\"username\\\":\\\"$PI_USER\\\",\\\"password\\\":\\\"$PI_PASS\\\"}\" https://127.0.0.1:11443/api/auth/login. " +
+      "For an API key row use $PI_KEY (or $PI_PASS); for an API URL row use $PI_URL. " +
+      "Never print the variables; the values are scrubbed from the output anyway. Changes still need Write mode and pass the judge.",
+    parameters: Type.Object({
+      agent_id: Type.String({ description: "Target RMM agent_id" }),
+      shell: Type.String({ description: "bash | powershell" }),
+      command: Type.String({ description: "The command; use $PI_USER / $PI_PASS / $PI_URL / $PI_KEY for the login info" }),
+      login: Type.String({ description: "Label or id of the saved login info row" }),
+      timeout: Type.Optional(Type.Number({ description: "Seconds (default 60)" })),
+    }),
+    execute: async (_id, p, signal) => {
+      const shell = String(p.shell || "bash").toLowerCase() === "powershell" ? "powershell" : "bash";
+      const cmd = String(p.command || "");
+      if (!/PI_(PASS|USER|URL|KEY)/.test(cmd)) return t("This command does not use $PI_USER/$PI_PASS/$PI_URL/$PI_KEY - run it with run_device_command instead.");
+      if (!logins) return t("No login info is available in this window.");
+      let bypassed = false;
+      if (PRINTS_SECRET.test(cmd)) {
+        if (!guardBypass?.active?.()) {
+          return t("BLOCKED - the command would print or save the password. Pass $PI_PASS straight to the program that needs it (login flag, curl body) and never echo, log or write it." +
+            (guardBypass ? " If the technician wants it this way anyway, a Super Admin holding this window can type /unguard to lift this one check for 30 minutes (the output stays scrubbed). Tell them that; do not retry until they say it is lifted." : ""));
+        }
+        bypassed = true;
+      }
+      if (CRED_STORE.test(cmd)) return t("BLOCKED - that touches the credential store directly. Name the saved login info instead.");
+      const login = logins.resolve(p.login);
+      if (login.error) {
+        return t(`No saved login info found: ${login.error}.` +
+          (login.labels?.length ? ` Saved in this chat: ${login.labels.join("; ")}.` : "") +
+          " Ask the technician to add it with the Login info button, or use one of the exact labels.");
+      }
+      if (/PI_KEY/.test(cmd) && !login.apiKey) {
+        return t(`Saved login info "${login.label}" has no API key. Use $PI_USER/$PI_PASS for a user/password row or $PI_URL for an API URL row.`);
+      }
+      if (/PI_URL/.test(cmd) && !login.apiUrl) {
+        return t(`Saved login info "${login.label}" has no API URL. Use $PI_USER/$PI_PASS for a user/password row or $PI_KEY for an API key row.`);
+      }
+      if (login.apiKey && login.pass) {
+        return t(`Saved login info "${login.label}" has both a password and an API key; ask the technician to save them as separate rows.`);
+      }
+      const printedExtra = [];
+      if (login.apiKey && PRINTS_PI_KEY.test(cmd)) printedExtra.push("API key");
+      if (login.urlSecret && PRINTS_PI_URL.test(cmd)) printedExtra.push("API URL");
+      if (printedExtra.length) {
+        if (!guardBypass?.active?.()) {
+          return t(`BLOCKED - the command would print or save the ${printedExtra.join(" / ")}. Pass the variable straight to the program that needs it and never echo, log or write it.` +
+            (guardBypass ? " If the technician wants it this way anyway, a Super Admin holding this window can type /unguard to lift this one check for 30 minutes (the output stays scrubbed). Tell them that; do not retry until they say it is lifted." : ""));
+        }
+        bypassed = true;
+      }
+      // This login was supplied by the technician for this chat, so using it is already
+      // authorised. Device changes still go through the usual gate.
+      const win = shell === "powershell";
+      if (mutatingMatch?.(cmd, win) || HTTP_WRITE.test(cmd)) {
+        const g = await deviceGate(
+          `Run a command that MODIFIES ${p.agent_id} [${shell}] using the saved login info "${login.label}" (temporary, this chat only):\n\n${cmd}`,
+        );
+        if (!g?.ok) return t("REFUSED: " + (g?.reason || "the technician did not approve that change."));
+      }
+      const sid = await scriptId(shell).catch(() => null);
+      if (!sid) return t(`The runner script "${SCRIPT_NAMES[shell]}" is missing in TRMM - tell the technician.`);
+      if (bypassed) { try { guardBypass.used(`${p.agent_id} login info "${login.label}": ${cmd}`); } catch { /* a note must not cost the run */ } }
+      try { log?.("login_info_command", login.id, p.agent_id, shell); } catch { /* logging never blocks */ }
+      const timeout = p.timeout && p.timeout > 0 ? Math.min(Number(p.timeout), 600) : 60;
+      // The runner script decodes PI_USER / PI_PASS / PI_URL. An API key row carries its key
+      // in PI_PASS (which the runner itself scrubs) and gets a PI_KEY alias for convenience.
+      const passValue = login.pass || login.apiKey || "";
+      const runCmd = login.apiKey
+        ? (shell === "powershell" ? `$env:PI_KEY = $env:PI_PASS; ${cmd}` : `export PI_KEY="$PI_PASS"; ${cmd}`)
+        : cmd;
+      try {
+        const out = await trmm.runScript(p.agent_id, {
+          script: sid, args: [], timeout, output: "wait",
+          env_vars: [
+            `PI_CMD_HEX=${hex(runCmd)}`,
+            `PI_USER_HEX=${hex(login.user)}`,
+            `PI_PASS_HEX=${hex(passValue)}`,
+            `PI_URL_HEX=${hex(login.apiUrl || "")}`,
+          ],
+        }, { signal });
+        const raw = typeof out === "string" ? out : JSON.stringify(out);
+        const clean = scrub(raw, login, true);
+        return t(`[ran with the saved login info "${login.label}" (temporary, this chat only); credentials never shown${bypassed ? "; credential guard lifted by a Super Admin (/unguard)" : ""}]\n` +
+          (clean.length > 20000 ? clean.slice(0, 20000) + `\n...[${clean.length - 20000} more chars]` : clean));
+      } catch (e) {
+        return t("run_device_command_with_login failed: " + scrub(String(e?.message || e), login, true));
       }
     },
   };

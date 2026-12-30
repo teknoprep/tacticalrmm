@@ -26,7 +26,8 @@ import { makeCostMeter, silentStopMessage, seedDesktopFromBranch } from "./cost-
 import { makeLlmRecovery } from "./llm-recovery.js";
 import { continueIfStalled } from "./stall-continue.js";
 import { makeAuthorizer, consultOnBlocked, askAuthorizerTool, continueIfAuthorized } from "./authorizer.js";
-import { credentialCommandTool, passwordResetTool } from "./credential-command.js";
+import { credentialCommandTool, loginInfoCommandTool, passwordResetTool } from "./credential-command.js";
+import { makeLoginStore } from "./login-info.js";
 import { makeTurnWatchdog } from "./turn-watchdog.js";
 import { notebookWriteAuthorisation, totpWriteAuthorisation } from "./authorisation.js";
 import { installStreamLiveness, makeTurnLiveness, runWithLiveness } from "./stream-liveness.js";
@@ -1282,6 +1283,13 @@ async function startChat(ws, blob) {
   let readonly = switches.readonly;
   if (!mutateAllowed) readonly = true; // can never write
   const techSaid = [];
+  // Temporary login info pasted by the technician through the Login info button. Lives
+  // only in this live chat; values never enter the model context, transcript or logs.
+  const loginInfo = makeLoginStore({ log: (...a) => log(...a, agentId, "-") });
+  const withLoginInfo = (text) => {
+    const section = loginInfo.promptSection();
+    return section ? String(text || "") + section : String(text || "");
+  };
   // JUDGE MODE, GO MODE, OVERRULED REFUSALS (judge-control.js). Per live window, never
   // persisted: an admin's "/judge off" must not outlive the session for the next technician.
   const judgeCtl = makeJudgeControl({
@@ -1368,14 +1376,21 @@ async function startChat(ws, blob) {
   // AUTHORIZER ONLY ON A TOOL REFUSAL (owner, 2026-09-26): no ask_authorizer tool and no
   // end-of-turn consult - the AI was calling it when nothing was blocked (25s each), and the
   // judge already reviews every action. consultOnBlocked() below is the one trigger.
+  const credentialDeviceGate = async (summary) => {
+    if (readonly) return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
+    const ok = await requestApproval(summary);
+    const reason = judgeDenial || undefined; judgeDenial = "";
+    return { ok, reason };
+  };
   tools.push(credentialCommandTool({
     hd: toolsHd, authorizerRef, mutatingMatch: toolsMutatingMatch, secretGate: credentialGate, guardBypass,
-    deviceGate: async (summary) => {
-      if (readonly) return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
-      const ok = await requestApproval(summary);
-      const reason = judgeDenial || undefined; judgeDenial = "";
-      return { ok, reason };
-    },
+    deviceGate: credentialDeviceGate,
+  }));
+  // Login info pasted through the chat's Login info button: temporary, values hidden from
+  // the model; uses the same brokered TRMM runner script as stored logins.
+  tools.push(loginInfoCommandTool({
+    logins: loginInfo, mutatingMatch: toolsMutatingMatch, guardBypass, deviceGate: credentialDeviceGate,
+    log: (...a) => log(...a, agentId, "-"),
   }));
   // Password reset: the bridge generates the new value; only the driving technician sees it.
   tools.push(passwordResetTool({
@@ -1444,7 +1459,7 @@ async function startChat(ws, blob) {
     steer: async (text) => {
       if (!session?.isStreaming) return false;
       techSaid.push({ at: new Date().toISOString(), text: String(text || "") });
-      await inTurn(() => session.steer(text));
+      await inTurn(() => session.steer(withLoginInfo(text)));
       return true;
     },
     // Auto-clear is ON unless THIS window turned it off - and that choice is remembered
@@ -1475,6 +1490,7 @@ async function startChat(ws, blob) {
       desktopPolicySection({ operator: desktop.policy }) +
       operatorPromptSection(desktop.policy) +
       localBrowserPromptSection() +
+      loginInfo.promptSection() +
       queuePromptSection(),
   }, groupState));
   await loader.reload();
@@ -2070,6 +2086,7 @@ async function startChat(ws, blob) {
       // the server will then refuse; the UI re-checks images on every model_changed.
       attachments: attachReady(model),
       browser_panel: localBrowser.enabled(),
+      login_info: loginInfo.list(),
       operator_enabled: !!(desktop.policy && desktop.policy.enabled),
       operator_machines: (desktop.policy && desktop.policy.machines) || [],
       // AI desktop control: this chat's own computers and whether each is on; desktop_allowed =
@@ -2310,7 +2327,7 @@ async function startChat(ws, blob) {
     // (`text.startsWith(...)` inside the SDK); passing blocks threw "text.startsWith is
     // not a function" and killed the turn - which is what every photo sent from a phone
     // did, silently, until an attachment test found it.
-    const body = String(text || "");
+    const body = withLoginInfo(text);
     const imageBlocks = images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime }));
     // SUMMARIZE BEFORE THE NEXT TASK (owner, 2026-09-26), not after the last one: a ticket that
     // is done never pays for a summary. Not for a steer into a running turn.
@@ -2385,6 +2402,32 @@ async function startChat(ws, blob) {
       if (await queue.handle(msg, who)) return;
       if (await browserPanel.handle(msg)) return;
       switch (msg.type) {
+        case "login_info_add": {
+          // The driver pasted User / Pass or an API key / URL into the Login info dialog. Values go into the
+          // in-memory chat store only; the model gets a label/reference and never the values.
+          const may = mayAnswerApproval(hub.presence, sock);
+          if (!may.ok) {
+            hub.sendTo(sock || ws, { type: "login_info_state", error: may.reason });
+            break;
+          }
+          const r = loginInfo.add({
+            user: msg.user,
+            pass: msg.pass,
+            api: msg.api,
+            label: msg.label,
+            by: who?.display || who?.username || blob.username || "",
+          });
+          if (r.error) {
+            hub.sendTo(sock || ws, { type: "login_info_state", error: r.error });
+            break;
+          }
+          hub.send(JSON.stringify({ type: "login_info_state", ok: true, logins: loginInfo.list() }));
+          announce(`\u{1F512} Login info saved for this chat: ${r.row.label}. Values are hidden; Pi can use them by reference.`);
+          if (running()) {
+            try { await session.steer(loginInfo.promptSection()); } catch { /* the next prompt carries it */ }
+          }
+          break;
+        }
         case "compact_cancel":
           // The window's Cancel button on the Summarizing overlay (owner, 2026-09-30).
           if (!compactCmd.cancel(who?.display || who?.username || "the technician")) {
@@ -2426,7 +2469,7 @@ async function startChat(ws, blob) {
             // (same rule as a prompt typed while idle); clears the card instead of leaving it.
             queue.noteOperatorReply(msg.message, who);
             queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-            await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
+            await session.steer(withLoginInfo(text), att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
             break;
           }
           await runPrompt(text, att.images, "browser", who);
@@ -2452,7 +2495,7 @@ async function startChat(ws, blob) {
           // (same rule as a prompt typed while idle); clears the card instead of leaving it.
           queue.noteOperatorReply(msg.message, who);
           queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-          await inTurn(() => session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime }))));
+          await inTurn(() => session.steer(withLoginInfo(text), att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime }))));
           break;
         }
         case "abort":
@@ -2631,6 +2674,7 @@ async function startChat(ws, blob) {
     // Stop the queue engine: prompts must not keep firing with nobody to approve them.
     queue.detach();
     try { session.dispose(); } catch {}
+    loginInfo.clear();
     log("chat closed", agentId, sessionId, reason || "");
   }
 
@@ -2766,6 +2810,13 @@ async function startDecisionChat(ws, blob) {
   // report "the user asked me to" - that would hand the decision back to the model, which is
   // the whole thing being prevented.
   const techSaid = [];
+  // Temporary login info pasted by the technician through the Login info button. Lives
+  // only in this live chat; values never enter the model context, transcript or logs.
+  const loginInfo = makeLoginStore({ log: (...a) => log(...a, histKey, "-") });
+  const withLoginInfo = (text) => {
+    const section = loginInfo.promptSection();
+    return section ? String(text || "") + section : String(text || "");
+  };
   // JUDGE MODE, GO MODE, OVERRULED REFUSALS (judge-control.js) - see the device chat.
   const judgeCtl = makeJudgeControl({
     techSaid,
@@ -3071,10 +3122,16 @@ async function startDecisionChat(ws, blob) {
   // AUTHORIZER ONLY ON A TOOL REFUSAL (owner, 2026-09-26): no ask_authorizer tool and no
   // end-of-turn consult - the AI was calling it when nothing was blocked (25s each), and the
   // judge already reviews every action. consultOnBlocked() below is the one trigger.
+  const credentialDeviceGate = (summary) => gate("device", summary);
   tools.push(credentialCommandTool({
     hd, authorizerRef, mutatingMatch: toolsMutatingMatch, ticketRef: ticketRef || leadRef || "", guardBypass,
-    deviceGate: (summary) => gate("device", summary),
+    deviceGate: credentialDeviceGate,
     secretGate: (summary, opts) => gate("secret", summary, opts),
+  }));
+  tools.push(loginInfoCommandTool({
+    logins: loginInfo, mutatingMatch: toolsMutatingMatch, guardBypass,
+    ticketRef: ticketRef || leadRef || "", deviceGate: credentialDeviceGate,
+    log: (...a) => log(...a, histKey, "-"),
   }));
   consultOnBlocked(tools, authorizerRef);
   if (!hd) { ws.send(JSON.stringify({ type: "error", message: `helpdesk.js failed to load: ${hdError}` })); ws.close(); return; }
@@ -3235,6 +3292,7 @@ async function startDecisionChat(ws, blob) {
       desktopPolicySection(blob) +
       (lazyOn("desktop") ? "" : operatorPromptSection(blob.operator)) +
       localBrowserPromptSection() +
+      loginInfo.promptSection() +
       queuePromptSection()),
   }, groupState));
   await loader.reload();
@@ -3258,7 +3316,7 @@ async function startDecisionChat(ws, blob) {
       if (!session?.isStreaming) return false;
       techSaid.push({ at: new Date().toISOString(), text: String(text || "") });
       work.humanTurn();
-      await session.steer(text);
+      await session.steer(withLoginInfo(text));
       return true;
     },
     // See the device chat: on by default, off only where someone said so, remembered.
@@ -3834,6 +3892,7 @@ async function startDecisionChat(ws, blob) {
     // Same composer as the device chat, so the same caps and the same vision check.
     attachments: attachReady(model),
     browser_panel: localBrowser.enabled(),
+    login_info: loginInfo.list(),
     operator_enabled: !!(blob.operator && blob.operator.enabled),
     operator_machines: (blob.operator && blob.operator.machines) || [],
     // A cleared transcript suppresses the ticket's prior thread too - the whole point
@@ -3924,7 +3983,7 @@ async function startDecisionChat(ws, blob) {
     watchdog.resetBudget();
     liveness.reset();
     // See the device chat: images go in the options bag; prompt() itself takes a string.
-    let body = String(text || "");
+    let body = withLoginInfo(text);
     // KB RECALL PER TURN (owner, 2026-09-30) - see kb-recall.js. Sections matched to the
     // technician's words, not already shown in this chat, ride along as a "KB recall" chip.
     if (!isCrm) {
@@ -4022,6 +4081,32 @@ async function startDecisionChat(ws, blob) {
       if (await queue.handle(msg, who)) return;
       if (await browserPanel.handle(msg)) return;
       switch (msg.type) {
+        case "login_info_add": {
+          // The driver pasted User / Pass or an API key / URL into the Login info dialog. Values go into the
+          // in-memory chat store only; the model gets a label/reference and never the values.
+          const may = mayAnswerApproval(hub.presence, sock);
+          if (!may.ok) {
+            hub.sendTo(sock || ws, { type: "login_info_state", error: may.reason });
+            break;
+          }
+          const r = loginInfo.add({
+            user: msg.user,
+            pass: msg.pass,
+            api: msg.api,
+            label: msg.label,
+            by: who?.display || who?.username || blob.username || "",
+          });
+          if (r.error) {
+            hub.sendTo(sock || ws, { type: "login_info_state", error: r.error });
+            break;
+          }
+          hub.send(JSON.stringify({ type: "login_info_state", ok: true, logins: loginInfo.list() }));
+          announce(`\u{1F512} Login info saved for this chat: ${r.row.label}. Values are hidden; Pi can use them by reference.`);
+          if (running()) {
+            try { await session.steer(loginInfo.promptSection()); } catch { /* the next prompt carries it */ }
+          }
+          break;
+        }
         case "compact_cancel":
           // The window's Cancel button on the Summarizing overlay (owner, 2026-09-30).
           if (!compactCmd.cancel(who?.display || who?.username || "the technician")) {
@@ -4058,7 +4143,7 @@ async function startDecisionChat(ws, blob) {
             // (same rule as a prompt typed while idle); clears the card instead of leaving it.
             queue.noteOperatorReply(msg.message, who);
             queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-            await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
+            await session.steer(withLoginInfo(text), att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
             break;
           }
           await runPrompt(text, att.images, "browser", who);
@@ -4080,7 +4165,7 @@ async function startDecisionChat(ws, blob) {
           // (same rule as a prompt typed while idle); clears the card instead of leaving it.
           queue.noteOperatorReply(msg.message, who);
           queue.notePrompt(msg.message, "browser", { steer: true, actor: who });
-          await session.steer(text, att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
+          await session.steer(withLoginInfo(text), att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
           break;
         }
         case "abort": lastAbortAt = Date.now(); queue.noteAbort(who); await session.abort(); sendRunState(true); break;
@@ -4203,6 +4288,7 @@ async function startDecisionChat(ws, blob) {
     try { session.dispose(); } catch {}
     // Flush whatever burst was open, so a chat closed mid-thought still records its time.
     try { work.close("socket closed"); } catch {}
+    loginInfo.clear();
     log("decision chat closed", histKey, sessionId, reason || "");
   }
   attachSocketToHub(hub, ws, blob, { installMessage: false });
