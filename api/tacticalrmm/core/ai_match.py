@@ -1,14 +1,14 @@
-"""Match APPROVED AIProcedure runbooks to a ticket, deterministically.
+"""Match APPROVED AIProcedure GUIDANCE to a ticket, deterministically.
 
-Why this exists: procedures were write-only. Mining built 339 of them (37 approved) and
-nothing ever fed one back into a run, so the "compounding knowledge asset" compounded in a
-table nobody read. The consequence was visible on a live ticket: the AI re-derived a worse
-answer than the runbook we already had, because it never saw it.
+Procedures are the guidance library — reference how-to the AI may consult. They authorise
+nothing: what the AI may do on a ticket is decided only by Ticket Automation Subjects.
+This function picks up to `limit` reviewed (approved) guidance notes relevant to the ticket
+text so they can be shown as reference alongside the work being done.
 
 Deliberately keyword scoring in code, not an LLM call: matching must be cheap, repeatable
 and explainable ("it matched because of these words"), and it runs on every ticket surface.
-Only `approved` procedures are ever injected - a draft mined from one messy ticket has no
-business steering a customer reply.
+Only `approved` (reviewed) guidance is ever injected - unreviewed guidance mined from one
+messy ticket has no business steering a customer reply.
 """
 
 from __future__ import annotations

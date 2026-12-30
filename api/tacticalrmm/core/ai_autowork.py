@@ -8,10 +8,15 @@ on it more than once".
 The decision that a ticket may be worked is made HERE, in code, from data a person approved:
   1. an approved, enabled subject whose declarative match rules fire on this ticket;
   2. whose client rule admits this customer (all clients, or a named client/domain);
-  3. that has at least one procedure or KB article to work from;
-  4. and nobody is already working the same thing (core.ai_workclaims).
+  3. and nobody is already working the same thing (core.ai_workclaims).
 Only then is the bridge asked to work it, and the bridge's own surface classes decide how far
 it may go (see pibridge/src/capabilities.js: `advise` has no device tools at all).
+
+THE SUBJECT IS THE AUTHORITY (2026-12-30). Procedures are a GUIDANCE library — reference
+how-to the AI may consult — and are optional for a subject. A procedure never authorises
+anything: what the AI may do, and how far, comes only from the subject's mode, its rule
+(statements) and its reviewed actions. A subject with no procedure attached works from its
+rule, its reviewed actions and the ticket text.
 
 Nothing here closes a ticket. A confident verdict may reply to the customer; anything less
 leaves an internal note and the needs-input tag - exactly what happened before, plus the

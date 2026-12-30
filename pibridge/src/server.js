@@ -598,8 +598,8 @@ function procedureSection(blob) {
     (p.fix ? `\n   FIX: ${p.fix}` : "") +
     (p.verification ? `\n   VERIFY: ${p.verification}` : ""),
   ).join("\n");
-  return `\n\nAPPROVED PROCEDURES matched to this ticket (our own runbooks, ${procs.length} matched). ` +
-    `Follow them unless the evidence contradicts them; if you deviate, say why in the internal note:\n${body}`;
+  return `\n\nGUIDANCE matched to this ticket (our own reference notes, ${procs.length} matched). ` +
+    `They are guidance, not orders: use them unless the evidence contradicts them, and say why in the internal note if you deviate:\n${body}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -5229,7 +5229,7 @@ async function runAutowork(blob) {
           `or anything with quotes or symbols in it is REFUSED rather than passed. If the ticket does not state a value, do not guess it - report the verdict and leave it to a human.\n\n`
         : "") +
       (subj.instructions ? `OWNER'S INSTRUCTIONS FOR THIS SUBJECT (follow exactly):\n${subj.instructions}\n\n` : "") +
-      (procs ? `APPROVED PROCEDURES (follow; do not invent your own):\n${procs}\n\n` : "") +
+      (procs ? `GUIDANCE (reference notes; the rule above and the ticket evidence decide what to do - follow this unless the evidence says otherwise):\n${procs}\n\n` : "") +
       (kbs ? `CUSTOMER KB (specifics for this customer):\n${kbs}\n\n` : "") +
       `RULES:\n` +
       `- Read the ticket first (get_ticket). Base the verdict on what is IN the ticket${mode === "advise" ? "" : " and what read-only probes show"}.\n` +
