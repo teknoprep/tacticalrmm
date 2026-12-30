@@ -2420,6 +2420,13 @@ class AIKnownCondition(models.Model):
     customer_key = models.CharField(max_length=200, blank=True, default="")
     host = models.CharField(max_length=200, blank=True, default="")
 
+    # THE AUTHORITY for this condition's rule is a Ticket Automation Subject (rule_kind=
+    # "notification"). `procedure` is kept only for rows written before 2026-12-30, when a
+    # procedure could still hold a deterministic alert rule; nothing reads it for new rows.
+    subject = models.ForeignKey(
+        "core.AITicketAutomationSubject", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="conditions",
+    )
     procedure = models.ForeignKey(
         "core.AIProcedure", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="conditions",
@@ -2788,8 +2795,32 @@ class AITicketAutomationSubject(models.Model):
 
     # Same declarative shape as AIProcedure.match, evaluated by core.ai_conditions.
     match = models.JSONField(default=dict, blank=True)
-    # What the AI works from. Procedures (global how-to) and/or helpdesk KB article ids
-    # (customer specifics). At least one is required for the subject to be workable.
+
+    # WHICH STAGE THIS SUBJECT RULES (2026-12-30): a human-filed ticket, or a recurring
+    # machine NOTIFICATION (alert). A notification subject is the authority for the
+    # deterministic alert-clean rule that used to live on an AIProcedure (its condition
+    # key / disposition / repeat policy). Procedures are guidance only now - they never
+    # authorise a cancel or a ruling on their own.
+    RULE_KIND = (
+        ("ticket", "Tickets"),
+        ("notification", "Recurring notification (alert)"),
+    )
+    rule_kind = models.CharField(max_length=20, choices=RULE_KIND, default="ticket")
+    # rule_kind="notification" only: the stable identity of the recurring condition, what
+    # the notification proves, and how repeats are handled.
+    condition_key = models.CharField(max_length=120, blank=True, default="")
+    disposition = models.CharField(max_length=20, blank=True, default="", choices=(
+        ("", "None (advice only)"),
+        ("benign", "Proven harmless - may be cancelled"),
+        ("customer_action", "Real, and the customer must act"),
+        ("our_action", "Real, and we must act"),
+        ("needs_human", "Cannot be ruled automatically"),
+    ))
+    repeat_policy = models.JSONField(default=dict, blank=True)
+
+    # What the AI works from. Procedures (global how-to guidance) and/or helpdesk KB article
+    # ids (customer specifics). Both are optional reference - the rule and the reviewed
+    # actions are what authorise action; the subject itself is the authority.
     procedures = models.ManyToManyField("core.AIProcedure", blank=True, related_name="subjects")
     kb_article_ids = models.JSONField(default=list, blank=True)
     # Extra instructions for the worker, e.g. the reply template the owner approved.

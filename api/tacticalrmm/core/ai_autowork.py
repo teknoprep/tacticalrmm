@@ -59,7 +59,9 @@ def find_subject(*, subject_line: str, body: str, sender: str, client: str = "")
     from core.ai_conditions import evaluate_match
     from core.models import AITicketAutomationSubject
 
-    rows = AITicketAutomationSubject.objects.filter(status="approved", enabled=True).order_by("-tickets_worked", "id")
+    rows = AITicketAutomationSubject.objects.filter(
+        status="approved", enabled=True, rule_kind="ticket",
+    ).order_by("-tickets_worked", "id")
     for s in rows:
         if not s.is_live:
             continue

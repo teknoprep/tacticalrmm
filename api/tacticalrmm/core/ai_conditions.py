@@ -2,15 +2,15 @@
 
 WHAT THIS REPLACES. Recognising a machine notification used to mean adding a hand-written
 rule to a JS code box - one bespoke function per product, extendable only by a developer,
-growing forever, and invisible to the people who actually know the fleet. Vendor knowledge
-belongs in procedures: rows a technician can read, edit and approve, that the miner can
-propose, and that carry their own fix and verification text.
+growing forever, and invisible to the people who actually know the fleet.
 
-WHAT IT DOES. For an incoming ticket it asks: does an APPROVED, auto-enabled procedure
-declare how to recognise this? If one does, its `disposition` is the ruling - deterministic,
-no model call, same answer every time. If the procedure also carries a `condition_key`, the
-recurrence ledger decides whether this is the first time (tell the customer, once) or a
-repeat of something already tracked (suppress it against the tracker).
+THE AUTHORITY IS A TICKET AUTOMATION SUBJECT (2026-12-30). For an incoming notification it
+asks: does an APPROVED, enabled subject with rule_kind="notification" declare how to
+recognise this? If one does, its `disposition` is the ruling - deterministic, no model call,
+same answer every time. If it also carries a `condition_key`, the recurrence ledger decides
+whether this is the first time (tell the customer, once) or a repeat of something already
+tracked (suppress it against the tracker). Attached procedures are GUIDANCE: they supply
+the fix and verification text, never the authority.
 
 WHAT IT DELIBERATELY IS NOT. `match` is declarative: patterns and required phrases. Never an
 expression to evaluate. A procedure whose matching logic cannot be read by the person
@@ -148,35 +148,41 @@ def evaluate_match(spec: Dict[str, Any], *, subject: str, body: str, sender: str
     return True, ident
 
 
-def find_condition(*, subject: str, body: str, sender: str) -> Optional[Dict[str, Any]]:
-    """The first live procedure that recognises this ticket, with its identity fields.
+def find_condition(*, subject: str, body: str, sender: str, client: str = "") -> Optional[Dict[str, Any]]:
+    """The first live notification subject that recognises this alert, with its identity fields.
 
-    Ordered by occurrence_count so the best-evidenced procedure wins a tie. Only
-    `is_live_rule` rows are considered: approved, auto-enabled, and carrying both a
-    condition key and a disposition.
+    Only approved, enabled subjects with rule_kind="notification" carrying a condition key,
+    a disposition and match rules are considered (most-worked first, then id). Attached
+    procedures are guidance: the first with a fix/verification supplies the runbook text.
     """
-    from core.models import AIProcedure
+    from core.models import AITicketAutomationSubject
 
-    rows = AIProcedure.objects.filter(
-        status="approved", auto_enabled=True,
-    ).exclude(condition_key="").exclude(disposition="").order_by("-occurrence_count", "id")
+    rows = AITicketAutomationSubject.objects.filter(
+        status="approved", enabled=True, rule_kind="notification",
+    ).exclude(condition_key="").exclude(disposition="").order_by("-tickets_worked", "id")
 
-    for p in rows:
-        if not p.is_live_rule:
+    for s in rows:
+        if not s.is_live:
             continue
-        ok, ident = evaluate_match(p.match, subject=subject, body=body, sender=sender)
+        if client and not s.allows_client(client, sender):
+            continue
+        ok, ident = evaluate_match(s.match, subject=subject, body=body, sender=sender)
         if not ok:
             continue
+        guidance = list(s.procedures.exclude(status__in=("retired", "rejected")))
+        fix = next((p.fix for p in guidance if (p.fix or "").strip()), "")
+        verification = next((p.verification for p in guidance if (p.verification or "").strip()), "")
         return {
-            "procedure": p,
-            "condition_key": p.condition_key,
-            "disposition": p.disposition,
-            "evidence": p.evidence,
+            "subject": s,
+            "procedure": None,
+            "condition_key": s.condition_key,
+            "disposition": s.disposition,
+            "evidence": "notification",
             "identity": ident,
-            "repeat_policy": p.repeat_policy if isinstance(p.repeat_policy, dict) else {},
-            "fix": p.fix,
-            "verification": p.verification,
-            "title": p.title,
+            "repeat_policy": s.repeat_policy if isinstance(s.repeat_policy, dict) else {},
+            "fix": fix,
+            "verification": verification,
+            "title": s.name,
         }
     return None
 
@@ -209,7 +215,7 @@ def record_occurrence(hit: Dict[str, Any], *, ticket_ref: str, customer_key: str
         customer_key=(customer_key or "")[:200],
         host=(host or "")[:200],
         defaults={
-            "procedure": hit.get("procedure"),
+            "subject": hit.get("subject"),
             "tracker_ref": ticket_ref,
             "state": "advising",
             "last_ticket_ref": ticket_ref,
@@ -247,6 +253,8 @@ def record_occurrence(hit: Dict[str, Any], *, ticket_ref: str, customer_key: str
     row.last_ticket_ref = ticket_ref
     if not row.tracker_ref:
         row.tracker_ref = ticket_ref
+    if row.subject_id is None and hit.get("subject"):
+        row.subject = hit["subject"]
     if row.procedure_id is None and hit.get("procedure"):
         row.procedure = hit["procedure"]
 
@@ -260,12 +268,12 @@ def record_occurrence(hit: Dict[str, Any], *, ticket_ref: str, customer_key: str
     if row.state == "muted":
         if _ours:
             row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref",
-                                    "procedure", "last_seen"])
+                                    "subject", "last_seen"])
             return {"action": "open", "row": row,
                     "reason": "muted, but this condition is ours to fix"}
         row.suppressed = (row.suppressed or 0) + 1
         row.save(update_fields=["occurrences", "suppressed", "last_ticket_ref", "tracker_ref",
-                                "procedure", "last_seen"])
+                                "subject", "last_seen"])
         return {"action": "suppress", "row": row, "muted": True,
                 "muted_by": row.tracker_ref}
 
@@ -274,27 +282,27 @@ def record_occurrence(hit: Dict[str, Any], *, ticket_ref: str, customer_key: str
     if row.state == "resolved":
         row.state = "advising"
         row.tracker_ref = ticket_ref
-        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "procedure",
+        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "subject",
                                 "state", "last_seen"])
         return {"action": "track", "row": row, "reason": "recurred after being resolved"}
 
     if row.tracker_ref == ticket_ref:
-        row.save(update_fields=["occurrences", "last_ticket_ref", "procedure", "last_seen"])
+        row.save(update_fields=["occurrences", "last_ticket_ref", "subject", "last_seen"])
         return {"action": "open", "row": row, "reason": "this IS the tracker"}
 
     if _ours:
-        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "procedure",
+        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "subject",
                                 "last_seen"])
         return {"action": "open", "row": row,
                 "reason": "we have to act on this condition, so it is never auto-cancelled"}
 
     if not pol.get("suppress_repeats"):
-        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "procedure", "last_seen"])
+        row.save(update_fields=["occurrences", "last_ticket_ref", "tracker_ref", "subject", "last_seen"])
         return {"action": "open", "row": row, "reason": "procedure does not authorise suppression"}
 
     row.suppressed = (row.suppressed or 0) + 1
     row.save(update_fields=["occurrences", "suppressed", "last_ticket_ref", "tracker_ref",
-                            "procedure", "last_seen"])
+                            "subject", "last_seen"])
     return {"action": "suppress", "row": row}
 
 

@@ -2136,7 +2136,10 @@ def triage_ai_ticket(state_pk, force=False):
             _partner = _tk.get("partner_id")
             _customer_key = (_partner[1] if isinstance(_partner, list) and len(_partner) > 1
                              else str(_partner or ""))
-            hit = find_condition(subject=_subject, body=_body, sender=st.requester or "")
+            hit = find_condition(
+                subject=_subject, body=_body, sender=st.requester or "",
+                client=str(_tk.get("partner_company_name") or ""),
+            )
             if hit:
                 ident = hit.get("identity") or {}
                 dec = record_occurrence(
@@ -2179,7 +2182,7 @@ def triage_ai_ticket(state_pk, force=False):
                             f"is still on the books and still counted - it is reported in the "
                             f"open-ticket review - it just no longer creates work. Un-mute it to "
                             f"start holding tickets open again.\n\n"
-                            f"Matched by the approved procedure \"{hit['title']}\" (condition key: "
+                            f"Matched by the automation subject \"{hit['title']}\" (condition key: "
                             f"{hit['condition_key']}); no AI judgement was involved, and nothing "
                             f"that we have to fix ourselves is ever cancelled this way."
                         )
@@ -2193,8 +2196,8 @@ def triage_ai_ticket(state_pk, force=False):
                             f"customer has already been advised, so this duplicate is cancelled "
                             f"instead of being worked again.\n\n"
                             f"The condition itself is NOT closed - it stays open on {row.tracker_ref} "
-                            f"until it stops recurring or a human resolves it. Matched by the approved "
-                            f"procedure \"{hit['title']}\" (condition key: {hit['condition_key']}); "
+                            f"until it stops recurring or a human resolves it. Matched by the automation "
+                            f"subject \"{hit['title']}\" (condition key: {hit['condition_key']}); "
                             f"no AI judgement was involved in this decision."
                         )
                     try:
@@ -2224,7 +2227,7 @@ def triage_ai_ticket(state_pk, force=False):
                      "anything. Do NOT reply to them. Record what you find and leave it for us.\n") +
                     f"[known condition] {hit['title']} (key: {hit['condition_key']}, "
                     f"ruling: {hit['disposition']}, matched deterministically by an approved "
-                    f"procedure - not by you). Host: {ident.get('host') or 'not stated'}. "
+                    f"automation subject - not by you). Host: {ident.get('host') or 'not stated'}. "
                     f"This is occurrence {row.occurrences} and THIS ticket is the tracker.\n"
                     f"FIX (follow it, do not invent your own):\n{hit['fix']}\n"
                     f"VERIFY:\n{hit['verification']}"
@@ -3046,8 +3049,9 @@ def stand_down_resolved_conditions():
     now = djangotime.now()
     closed = 0
 
-    for row in AIKnownCondition.objects.filter(state__in=("advising", "advised")).select_related("procedure"):
-        pol = (row.procedure.repeat_policy if row.procedure and isinstance(row.procedure.repeat_policy, dict) else {})
+    for row in AIKnownCondition.objects.filter(state__in=("advising", "advised")).select_related("subject", "procedure"):
+        rule = row.subject or row.procedure
+        pol = (rule.repeat_policy if rule and isinstance(rule.repeat_policy, dict) else {})
         days = int(pol.get("resolve_after_days") or 0)
         if days <= 0 or not row.tracker_ref:
             continue
@@ -3056,7 +3060,7 @@ def stand_down_resolved_conditions():
             continue
         reason = (
             f"Condition appears resolved - closing this tracker automatically.\n\n"
-            f"\"{row.procedure.title if row.procedure else row.condition_key}\" on "
+            f"\"{(rule.name if row.subject else (rule.title if rule else row.condition_key)) or row.condition_key}\" on "
             f"{row.host or 'this system'} has not been reported again for {quiet_for} day(s) "
             f"(threshold: {days}). Over its life it was notified {row.occurrences} time(s), of "
             f"which {row.suppressed} duplicate notification(s) were suppressed against this "
