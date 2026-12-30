@@ -82,6 +82,20 @@ const LOADED_PI_VERSION = (() => {
 
 // What the composer may offer, for the `ready` frame of any chat surface. Whether the
 // CURRENT model can read images is per surface, so it is passed in.
+const WRITE_TIER_ORDER = { off: 0, none: 0, tmp: 1, config: 2, full: 3 };
+const WRITE_TIER_MAX_VALUES = new Set(["none", "tmp", "config", "full"]);
+const writeTierMaxFor = (blob, mutateAllowed) =>
+  WRITE_TIER_MAX_VALUES.has(blob?.write_tier_max)
+    ? blob.write_tier_max
+    : (mutateAllowed ? "full" : "none");
+function clampWriteTier(value, max) {
+  const want = String(value ?? "off").toLowerCase();
+  const maxOrder = WRITE_TIER_ORDER[max] ?? 0;
+  if (want === "off" || want === "none" || maxOrder <= 0) return "off";
+  const order = WRITE_TIER_ORDER[want] ?? 0;
+  if (order <= 0) return "off";
+  return order > maxOrder ? max : want;
+}
 const attachReady = (model) => ({
   enabled: true,
   max_files: ATTACH_LIMITS.maxFiles,
@@ -1282,6 +1296,8 @@ async function startChat(ws, blob) {
   let mutateAllowed = !!blob.mutate_allowed;
   let readonly = switches.readonly;
   if (!mutateAllowed) readonly = true; // can never write
+  let writeTierMax = writeTierMaxFor(blob, mutateAllowed);
+  let writeTier = readonly ? "off" : clampWriteTier(writeTierMax, writeTierMax);
   const techSaid = [];
   // Temporary login info pasted by the technician through the Login info button. Lives
   // only in this live chat; values never enter the model context, transcript or logs.
@@ -1623,13 +1639,14 @@ async function startChat(ws, blob) {
   // than silently turning something on. Auto-approve is read straight off `blob`, hence both.
   hub.applyCaps = (perms = {}, granted = [], state = {}, reason = "grant") => {
     if (typeof perms.mutate_allowed === "boolean") mutateAllowed = perms.mutate_allowed;
+    if (typeof perms.write_tier_max === "string") writeTierMax = writeTierMaxFor({ write_tier_max: perms.write_tier_max }, mutateAllowed);
     if (typeof perms.autocredential_allowed === "boolean") autocredentialAllowed = perms.autocredential_allowed;
     if (typeof perms.autoapprove_allowed === "boolean") blob.autoapprove_allowed = perms.autoapprove_allowed;
     // May this person flip AI desktop control here? (The computer's state itself is the RMM's -
     // it does not change when the seat or a grant does; see hub.applyDesktop.)
     if (typeof perms.desktop_allowed === "boolean") desktopAllowed = perms.desktop_allowed;
     // A switch the (new) driver may not hold goes OFF - without recording it as their choice.
-    if (!mutateAllowed && !readonly) { readonly = true; try { hub.send(JSON.stringify({ type: "readonly_state", value: true })); } catch {} }
+    if (!mutateAllowed && !readonly) { readonly = true; writeTier = "off"; sendWriteState(); }
     if (!blob.autoapprove_allowed && autoApprove) { autoApprove = false; try { hub.send(JSON.stringify({ type: "autoapprove_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoCredential) { autoCredential = false; try { hub.send(JSON.stringify({ type: "autocredential_state", value: false })); } catch {} }
     // The switch ITSELF, flipped on the technician's behalf by an admin. `state` is what an
@@ -1645,6 +1662,7 @@ async function startChat(ws, blob) {
     hub.send(JSON.stringify({
       type: "perms",
       mutate_allowed: mutateAllowed,
+      write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
       autoapprove_allowed: !!blob.autoapprove_allowed,
       autocredential_allowed: autocredentialAllowed,
       desktop_allowed: desktopAllowed,
@@ -1940,10 +1958,34 @@ async function startChat(ws, blob) {
   // Each setter also RECORDS the choice, so the window reopens the way it was left. The
   // value stored is what the technician asked for, not what they were granted - see
   // window-memory.js rememberSwitch().
+  function sendWriteState() {
+    try {
+      hub.send(JSON.stringify({ type: "readonly_state", value: readonly }));
+      hub.send(JSON.stringify({ type: "write_tier_state", value: readonly ? "off" : writeTier, max: writeTierMax }));
+    } catch { /* socket gone */ }
+  }
+  function applyWriteTier(v) {
+    const want = String(v ?? "off").toLowerCase();
+    if (want === "off" || want === "none") {
+      readonly = true; writeTier = "off";
+    } else if (mutateAllowed) {
+      writeTier = clampWriteTier(want, writeTierMax);
+      readonly = writeTier === "off";
+    }
+    windowMemory.rememberSwitch(agentId, "write", !readonly, blob.username || "");
+    sendWriteState();
+  }
   function applyReadonly(v) {
-    if (mutateAllowed) readonly = !v;
+    if (v) {
+      if (mutateAllowed) {
+        readonly = false;
+        if (writeTier === "off") writeTier = clampWriteTier(writeTierMax, writeTierMax);
+      }
+    } else {
+      readonly = true; writeTier = "off";
+    }
     windowMemory.rememberSwitch(agentId, "write", !!v, blob.username || "");
-    try { hub.send(JSON.stringify({ type: "readonly_state", value: readonly })); } catch {}
+    sendWriteState();
   }
   function applyAutoApprove(v) {
     autoApprove = !!v && !!blob.autoapprove_allowed;
@@ -2068,6 +2110,8 @@ async function startChat(ws, blob) {
       // Echo the CURRENT state so the UI renders what is actually in force.
       auto_approve: autoApprove,
       read_only: readonly,
+      write_tier: readonly ? "off" : writeTier,
+      write_tier_max: writeTierMax,
       mutate_allowed: mutateAllowed,
       // Whether this operator's role may see the running cost meter.
       cost_visible: !!blob.cost_visible,
@@ -2533,6 +2577,10 @@ async function startChat(ws, blob) {
           applyReadonly(!msg.value);
           announce(chatCmds.describe("write"));
           break;
+        case "set_write_tier":
+          applyWriteTier(msg.value);
+          announce(`Write mode: ${!readonly ? writeTier : "off"}`);
+          break;
         case "set_label": {
           // Trimmed and capped, because this is a label rather than a note and it has to
           // fit a table column. Blank clears it and AI History falls back to the
@@ -2718,6 +2766,8 @@ async function startDecisionChat(ws, blob) {
   const switches = windowMemory.chooseSwitches(histKey, blob);
   let readonly = switches.readonly;
   if (!mutateAllowed) readonly = true;
+  let writeTierMax = writeTierMaxFor(blob, mutateAllowed);
+  let writeTier = readonly ? "off" : clampWriteTier(writeTierMax, writeTierMax);
   let autoapproveAllowed = !!blob.autoapprove_allowed;
   // Same remembered-choice rule as the device chat (see above).
   let autoApprove = switches.autoApprove;
@@ -3405,11 +3455,12 @@ async function startDecisionChat(ws, blob) {
   // than silently turning something on.
   hub.applyCaps = (perms = {}, granted = [], state = {}, reason = "grant") => {
     if (typeof perms.mutate_allowed === "boolean") mutateAllowed = perms.mutate_allowed;
+    if (typeof perms.write_tier_max === "string") writeTierMax = writeTierMaxFor({ write_tier_max: perms.write_tier_max }, mutateAllowed);
     if (typeof perms.autoapprove_allowed === "boolean") autoapproveAllowed = perms.autoapprove_allowed;
     if (typeof perms.autocredential_allowed === "boolean") autocredentialAllowed = perms.autocredential_allowed;
     if (typeof perms.autototp_allowed === "boolean") autototpAllowed = perms.autototp_allowed;
     // A switch the (new) driver may not hold goes OFF - without recording it as their choice.
-    if (!mutateAllowed && !readonly) { readonly = true; try { hub.send(JSON.stringify({ type: "readonly_state", value: true })); } catch {} }
+    if (!mutateAllowed && !readonly) { readonly = true; writeTier = "off"; sendWriteState(); }
     if (!autoapproveAllowed && autoApprove) { autoApprove = false; try { hub.send(JSON.stringify({ type: "autoapprove_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoCredential) { autoCredential = false; try { hub.send(JSON.stringify({ type: "autocredential_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoTotp) { autoTotp = false; try { hub.send(JSON.stringify({ type: "autototp_state", value: false })); } catch {} }
@@ -3425,6 +3476,7 @@ async function startDecisionChat(ws, blob) {
     hub.send(JSON.stringify({
       type: "perms",
       mutate_allowed: mutateAllowed,
+      write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
       autoapprove_allowed: autoapproveAllowed,
       autocredential_allowed: autocredentialAllowed,
       autototp_allowed: autototpAllowed,
@@ -3742,10 +3794,34 @@ async function startDecisionChat(ws, blob) {
   // See the device chat: one setter per switch, shared by the socket frames and the
   // typed commands, each one announcing so both surfaces stay in step.
   // Each setter records the choice too - see the device chat's note.
+  function sendWriteState() {
+    try {
+      hub.send(JSON.stringify({ type: "readonly_state", value: readonly }));
+      hub.send(JSON.stringify({ type: "write_tier_state", value: readonly ? "off" : writeTier, max: writeTierMax }));
+    } catch { /* socket gone */ }
+  }
+  function applyWriteTier(v) {
+    const want = String(v ?? "off").toLowerCase();
+    if (want === "off" || want === "none") {
+      readonly = true; writeTier = "off";
+    } else if (mutateAllowed) {
+      writeTier = clampWriteTier(want, writeTierMax);
+      readonly = writeTier === "off";
+    }
+    windowMemory.rememberSwitch(histKey, "write", !readonly, blob.username || "");
+    sendWriteState();
+  }
   function applyReadonly(v) {
-    if (mutateAllowed) readonly = !v;
+    if (v) {
+      if (mutateAllowed) {
+        readonly = false;
+        if (writeTier === "off") writeTier = clampWriteTier(writeTierMax, writeTierMax);
+      }
+    } else {
+      readonly = true; writeTier = "off";
+    }
     windowMemory.rememberSwitch(histKey, "write", !!v, blob.username || "");
-    try { hub.send(JSON.stringify({ type: "readonly_state", value: readonly })); } catch {}
+    sendWriteState();
   }
   function applyAutoApprove(v) {
     autoApprove = !!v && autoapproveAllowed;
@@ -3875,7 +3951,8 @@ async function startDecisionChat(ws, blob) {
     agent_group: publicReady(groupState.current),
     agent_groups: blob.agent_groups || [],
     require_approval: true, autoapprove_allowed: autoapproveAllowed, auto_approve: autoApprove,
-    read_only: readonly, mutate_allowed: mutateAllowed,
+    read_only: readonly, write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
+    mutate_allowed: mutateAllowed,
     allow_email: allowEmail,
     autocredential_allowed: autocredentialAllowed, auto_credential: autoCredential,
     autototp_allowed: autototpAllowed, auto_totp: autoTotp,
@@ -4204,6 +4281,10 @@ async function startDecisionChat(ws, blob) {
         case "set_readonly":
           applyReadonly(!msg.value);
           announce(chatCmds.describe("write"));
+          break;
+        case "set_write_tier":
+          applyWriteTier(msg.value);
+          announce(`Write mode: ${!readonly ? writeTier : "off"}`);
           break;
         case "set_allow_email":
           applyAllowEmail(msg.value);

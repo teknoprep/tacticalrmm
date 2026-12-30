@@ -425,7 +425,7 @@ export function makeHub({ key, graceMs, log, onDispose, onOwnerChange = () => {}
 /** Frames that DRIVE the session. Everything else (queue_history, takeover...) is a viewer's right. */
 export const DRIVING_FRAMES = new Set([
   "prompt", "steer", "abort", "approve", "deny", "compact", "compact_cancel",
-  "set_autoapprove", "set_readonly", "set_model", "set_group", "set_label",
+  "set_autoapprove", "set_readonly", "set_write_tier", "set_model", "set_group", "set_label",
   "set_autocredential", "set_allow_email", "set_autototp", "set_judge_mode",
   "queue_add", "queue_edit", "queue_remove", "queue_run_next", "queue_set_auto",
   "queue_set_auto_clear", "queue_pause", "queue_resume", "queue_clear_done", "queue_clear",

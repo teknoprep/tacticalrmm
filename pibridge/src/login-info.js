@@ -19,6 +19,30 @@ function apiKind(value) {
   return API_URL_RE.test(value) ? "url" : "key";
 }
 
+const TOKEN_SHAPE = /^(gh[pousr]_|github_pat_|glpat-|xox[baprs]-|sk[-_]|pat_)/i;
+
+function looksLikeKey(value) {
+  const v = String(value || "");
+  return v.length >= 12 && (TOKEN_SHAPE.test(v) || /^[A-Za-z0-9._-]{24,}$/.test(v));
+}
+
+// A pasted URL can carry its API key in userinfo (github's x-access-token:ghp_... or
+// https://ghp_...@github.com) or in a query parameter. Expose that key as $PI_KEY too so
+// the AI can send it directly (Authorization: Bearer $PI_KEY) instead of parsing $PI_URL.
+function embeddedKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const user = decodeURIComponent(u.username || "");
+    const pass = decodeURIComponent(u.password || "");
+    if (pass && (looksLikeKey(pass) || /^(x-access-token|oauth2|token|git|user)$/i.test(user))) return pass;
+    if (user && !pass && looksLikeKey(user)) return user;
+    for (const [k, v] of u.searchParams) {
+      if (SECRET_QUERY.test(k) && v.length >= 6) return v;
+    }
+  } catch { /* not a parseable URL */ }
+  return "";
+}
+
 function registerUrlSecrets(label, rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -37,6 +61,7 @@ function publicRow(row) {
     has_user: !!row.user,
     has_pass: !!row.pass,
     has_api: !!row.apiKind,
+    has_key: !!row.apiKey,
     api_kind: row.apiKind || "",
   };
 }
@@ -58,7 +83,7 @@ export function makeLoginStore({ log } = {}) {
     if (apiRaw.length > 8192) return { error: "That API key or URL is too long." };
     const kind = apiRaw ? apiKind(apiRaw) : "";
     if (password && kind === "key") return { error: "Use either User/Pass or an API key, not both." };
-    const key = kind === "key" ? apiRaw : "";
+    const key = kind === "key" ? apiRaw : (kind === "url" ? embeddedKey(apiRaw) : "");
     const url = kind === "url" ? apiRaw : "";
     const urlSecret = !!url;
     seq += 1;
@@ -118,7 +143,7 @@ export function makeLoginStore({ log } = {}) {
       if (r.user) parts.push("username hidden");
       if (r.pass) parts.push("password hidden");
       if (r.apiKind === "key") parts.push("API key hidden");
-      if (r.apiKind === "url") parts.push("API URL hidden");
+      if (r.apiKind === "url") parts.push(r.apiKey ? "API URL hidden; embedded API key hidden" : "API URL hidden");
       if (!parts.length) parts.push("no values");
       return `- "${r.label}" (id ${r.id}; ${parts.join("; ")})`;
     });
@@ -127,7 +152,8 @@ export function makeLoginStore({ log } = {}) {
       lines.join("\n") + `\n` +
       `The values are hidden from you. Use run_device_command_with_login with the login label or id; ` +
       `the command reads $PI_USER / $PI_PASS / $PI_URL (PowerShell: $env:PI_USER / $env:PI_PASS / $env:PI_URL). ` +
-      `For an API key row, $PI_PASS (and its alias $PI_KEY) holds the key; for an API URL row, $PI_URL holds the URL (it may carry its key inside it). ` +
+      `For an API key row, $PI_PASS (and its alias $PI_KEY) holds the key; for an API URL row, $PI_URL holds the URL` +
+      ` and, when the URL carries the key inside it, $PI_KEY holds that embedded key too. Use $PI_KEY directly as a Bearer/Basic token instead of parsing $PI_URL. ` +
       `Never ask for or print the values. This login exists only in this chat and is forgotten when the session ends.\n`
     );
   }

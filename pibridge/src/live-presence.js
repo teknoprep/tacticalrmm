@@ -41,9 +41,10 @@ function identOf(blob = {}) {
     username: String(blob.username || "").toLowerCase(),
     display: blob.user_display || blob.username || "someone",
     // A superuser is an admin. Roles carry the explicit permission; superusers get
-    // it implicitly, matching how can_view_ai_cost already behaves.
-    isAdmin: !!blob.is_superuser,
-    canTakeOver: !!blob.is_superuser || !!blob.can_take_over_ai_session,
+    // it implicitly, matching how can_view_ai_cost already behaves. The RMM session
+    // blob names this `is_admin`; `is_superuser` is kept for older/phone blobs.
+    isAdmin: !!(blob.is_admin || blob.is_superuser),
+    canTakeOver: !!(blob.is_admin || blob.is_superuser || blob.can_take_over_ai_session),
   };
 }
 
