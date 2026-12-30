@@ -3105,6 +3105,10 @@ class AIProcedures(APIView):
             qs = qs.filter(category__iexact=cat)
         if status_f:
             qs = qs.filter(status=status_f)
+        else:
+            # Retired guidance is kept (it can be un-retired, and old tickets point at it) but
+            # is not part of the library: the default view is the live guidance only.
+            qs = qs.exclude(status="retired")
         cats = sorted(
             c for c in AIProcedure.objects.exclude(category="").values_list("category", flat=True).distinct()
         )
@@ -3114,7 +3118,9 @@ class AIProcedures(APIView):
             "procedures": AIProcedureSerializer(qs[:1000], many=True).data,
             "categories": cats,
             "all_categories": PROCEDURE_CATEGORIES,
-            "total": AIProcedure.objects.count(),
+            # The count of what this view actually lists - not every row in the table.
+            "total": qs.count(),
+            "retired": AIProcedure.objects.filter(status="retired").count(),
         })
 
     def post(self, request):
