@@ -549,7 +549,36 @@ def resolve_member(member) -> Optional[SimpleNamespace]:
     )
 
 
-def pick_group(request) -> tuple[Optional[Any], list]:
+# STAGE DEFAULT GROUP (owner, 2026-12-30). A ticket in one of these stages opens its
+# AI Decision window on that agent group unless the technician picks something else:
+# an explicit group_id (or model_id) in the request, a resume, or the per-ticket
+# remembered choice the window sends all beat this default through pick_group below.
+# The group still has to be enabled AND permitted for the caller's role.
+STAGE_DEFAULT_GROUP_SLUGS = {"DEV": "autobots"}
+
+
+def stage_default_group(stage_name, user):
+    """The agent group a ticket's stage defaults its AI Decision window to, or None.
+
+    `stage_name` is the helpdesk stage display name (get_ticket_stages); the lookup
+    is case-insensitive. A stage with no entry, a disabled/missing group, or one the
+    caller's role may not use all return None - the normal default applies.
+    """
+    slug = STAGE_DEFAULT_GROUP_SLUGS.get((stage_name or "").strip().upper())
+    if not slug:
+        return None
+    from core.ai_access import filter_groups
+    from core.models import AIAgentGroup
+
+    group = AIAgentGroup.objects.filter(enabled=True, slug=slug).first()
+    if not group:
+        return None
+    if not filter_groups(user, [group]):
+        return None
+    return group
+
+
+def pick_group(request, default_group=None) -> tuple[Optional[Any], list]:
     """Decide which group (if any) this new session should use, WITHIN THE ROLE'S SCOPE.
 
     - Only groups the caller's role may use are offered (core/ai_access.py): an empty
@@ -584,6 +613,10 @@ def pick_group(request) -> tuple[Optional[Any], list]:
         return None, public
 
     default = next((g for g in groups if g.is_default), None)
+    if default_group is not None and default_group.id in by_id:
+        # A caller-supplied default (a stage default) replaces the starred group for
+        # this new session; an explicit choice above already returned.
+        default = by_id[default_group.id]
     return default, public
 
 
@@ -611,10 +644,10 @@ def group_provider_keys(group_blob) -> dict:
     return {n: providers[n].api_key for n in names if n in providers and providers[n].api_key}
 
 
-def apply_group(blob: dict, request, chosen):
+def apply_group(blob: dict, request, chosen, default_group=None):
     """Attach group metadata to the session blob. May replace `chosen` with the
     group's orchestrator. Returns the (possibly new) chosen model object."""
-    group, public = pick_group(request)
+    group, public = pick_group(request, default_group=default_group)
     blob["agent_groups"] = public
     blob["agent_group"] = None
     # Per-model auto-summarize thresholds, for chats not in a group (and model switches).

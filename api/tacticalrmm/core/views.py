@@ -3930,9 +3930,26 @@ class AIDecisionSession(APIView):
                 chosen = match
             # Remembered model was removed, or this role cannot use it.
             # Open on the permitted default instead of refusing the window.
-        from core.agent_groups import apply_group, group_provider_keys
+        # STAGE DEFAULT GROUP (owner, 2026-12-30): a ticket in the DEV stage opens its AI
+        # Decision window on AutoBots (slug autobots) instead of the starred default group.
+        # An explicit group_id/model_id in the request, a resumed session, or the window's
+        # per-ticket remembered choice all still win - pick_group checks those first. The
+        # group must be enabled and permitted for this user's role, or None is returned and
+        # the normal default applies.
+        from core.agent_groups import apply_group, stage_default_group, group_provider_keys
+        _stage_default = None
+        _stages_now = {}
+        if d.subject_kind != "crm":
+            try:
+                from core.ai_autowork import hd_op as _hdop_stage
+
+                _stages_now = _hdop_stage(core, "get_ticket_stages", {"refs": [d.ticket_ref]}) or {}
+            except Exception:
+                _stages_now = {}
+            _stage_name = ((_stages_now.get(d.ticket_ref) or {}).get("stage") or "")
+            _stage_default = stage_default_group(_stage_name, user)
         group_meta = {}
-        chosen = apply_group(group_meta, request, chosen)
+        chosen = apply_group(group_meta, request, chosen, default_group=_stage_default)
         if chosen is None:
             # Neither an individual model nor a group the role may use produced one.
             return notify_error(
@@ -3960,7 +3977,6 @@ class AIDecisionSession(APIView):
 
         _is_crm = d.subject_kind == "crm"
         _opp = {}
-        _stages_now = {}
         if _is_crm:
             try:
                 _opp = _hdop2(core, "get_opportunity", {"lead": d.subject_key}) or {}
@@ -3968,11 +3984,7 @@ class AIDecisionSession(APIView):
                 _opp = {}
             if _opp.get("error"):
                 return notify_error(f"Cannot read {d.subject_key}: {_opp['error']}")
-        else:
-            try:
-                _stages_now = _hdop2(core, "get_ticket_stages", {"refs": [d.ticket_ref]}) or {}
-            except Exception:
-                _stages_now = {}
+        # _stages_now was already read above for the stage default (non-CRM tickets).
         # Owner's rule: any agent checks first whether this thing is already being worked.
         _already = None
         try:

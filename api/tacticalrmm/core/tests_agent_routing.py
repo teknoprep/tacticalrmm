@@ -168,3 +168,96 @@ class TestAgentRoutingValidation(TestCase):
     def test_empty_routing_is_accepted(self):
         ok, errors = self._valid({})
         self.assertTrue(ok, errors)
+
+
+class TestDecisionStageDefault(TestCase):
+    """A ticket in the DEV stage opens its AI Decision window on AutoBots (owner,
+    2026-12-30) unless the window asks for something else. The group still has to
+    pass the role's group scope, exactly like the starred default."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+
+        self.SimpleNamespace = SimpleNamespace
+        self.it = _group("it")
+        self.it.is_default = True
+        self.it.save(update_fields=["is_default"])
+        self.auto = _group("autobots")
+        self.user = object()
+
+    def _req(self, data):
+        return self.SimpleNamespace(data=data, user=self.user)
+
+    def _allow_all(self, user, groups):
+        return list(groups)
+
+    def test_dev_returns_autobots(self):
+        from unittest import mock
+
+        from core.agent_groups import stage_default_group
+
+        with mock.patch("core.ai_access.filter_groups", side_effect=self._allow_all):
+            self.assertEqual(stage_default_group("DEV", self.user), self.auto)
+            self.assertEqual(stage_default_group(" dev ", self.user), self.auto)
+
+    def test_other_stages_have_no_default(self):
+        from core.agent_groups import stage_default_group
+
+        self.assertIsNone(stage_default_group("In Progress", self.user))
+        self.assertIsNone(stage_default_group("", self.user))
+
+    def test_a_group_the_role_cannot_use_is_not_a_default(self):
+        from unittest import mock
+
+        from core.agent_groups import stage_default_group
+
+        with mock.patch("core.ai_access.filter_groups", return_value=[]):
+            self.assertIsNone(stage_default_group("DEV", self.user))
+
+    def test_disabled_group_is_not_a_default(self):
+        from unittest import mock
+
+        from core.agent_groups import stage_default_group
+
+        self.auto.enabled = False
+        self.auto.save(update_fields=["enabled"])
+        with mock.patch("core.ai_access.filter_groups", side_effect=self._allow_all):
+            self.assertIsNone(stage_default_group("DEV", self.user))
+
+    def test_pick_group_uses_the_stage_default(self):
+        from unittest import mock
+
+        from core.agent_groups import pick_group
+
+        with mock.patch("core.ai_access.filter_groups", side_effect=self._allow_all):
+            group, _public = pick_group(self._req({}), default_group=self.auto)
+        self.assertEqual(group, self.auto)
+
+    def test_explicit_choice_beats_the_stage_default(self):
+        from unittest import mock
+
+        from core.agent_groups import pick_group
+
+        with mock.patch("core.ai_access.filter_groups", side_effect=self._allow_all):
+            group, _public = pick_group(self._req({"group_id": self.it.id}),
+                                        default_group=self.auto)
+            self.assertEqual(group, self.it)
+            group, _public = pick_group(self._req({"group_id": None}),
+                                        default_group=self.auto)
+            self.assertIsNone(group)
+
+    def test_resume_never_applies_the_stage_default(self):
+        from core.agent_groups import pick_group
+
+        group, _public = pick_group(self._req({"resume_session": True}),
+                                    default_group=self.auto)
+        self.assertIsNone(group)
+
+    def test_without_a_stage_default_the_starred_group_still_wins(self):
+        from unittest import mock
+
+        from core.agent_groups import pick_group
+
+        with mock.patch("core.ai_access.filter_groups", side_effect=self._allow_all):
+            group, _public = pick_group(self._req({}))
+        self.assertEqual(group, self.it)
