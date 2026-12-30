@@ -112,6 +112,7 @@ urlpatterns = [
     path("ai/procedures/mining-stop/", views.AIProceduresMiningStop.as_view()),
     path("ai/procedures/<int:pk>/", views.AIProcedureDetail.as_view()),
     path("ai/mobile/inbox/", views.AIMobileInbox.as_view()),
+    path("ai/mobile/open-ticket/", views.AIMobileOpenTicket.as_view()),
     path("ai/automation-subjects/", views.AITicketAutomationSubjects.as_view()),
     path("ai/automation-subjects/<int:pk>/", views.AITicketAutomationSubjectDetail.as_view()),
     # The rule language + its drafting assistant: vocabulary is read by the editor, draft is the

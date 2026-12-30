@@ -3541,7 +3541,7 @@ class AIMobileInbox(APIView):
             except Exception:
                 open_rows = None
             if open_rows is None:
-                open_rows = hd_op(core_s, "list_open_tickets", {"all_assignees": True}) or []
+                open_rows = hd_op(core_s, "list_open_tickets", {"all_assignees": True, "all_teams": True}) or []
                 if open_rows:
                     try:
                         cache.set("ai_mobile_open_tickets", open_rows, 10)
@@ -3574,6 +3574,40 @@ class AIMobileInbox(APIView):
         # CRM discovery threads are never "open tickets"; list them on their own merit.
         for d in AIDecisionRequest.objects.filter(subject_kind="crm").order_by("-updated")[:50]:
             by_ref.setdefault(d.subject_ref or d.ticket_ref, d)
+        # EVERY open ticket is listed, including ones with no AI thread yet (DEV tickets
+        # assigned to a technician, tickets in a non-default team, or a team of none):
+        # the inbox is the phone's work queue, so it cannot depend on the poller having
+        # created AIDecisionRequest first. Tapping one mints its thread (AIMobileOpenTicket).
+        from datetime import datetime as _dt
+        from datetime import timezone as _dtz
+        from types import SimpleNamespace
+
+        def _row_time(v):
+            s = str(v or "").strip().replace(" ", "T")
+            try:
+                t = _dt.fromisoformat(s)
+            except ValueError:
+                return None
+            return t.replace(tzinfo=_dtz.utc) if t.tzinfo is None else t
+
+        for row in (open_rows or []):
+            ref = row.get("ref")
+            if not ref or ref in by_ref:
+                continue
+            partner = str(row.get("partner") or "")
+            by_ref[ref] = SimpleNamespace(
+                ticket_ref=ref, token=None, status="open",
+                updated=_row_time(row.get("write_date")) or _row_time(row.get("created"))
+                or _dt.now(_dtz.utc),
+                question="",
+                context={
+                    "subject": row.get("subject") or "",
+                    "client": partner.split(",")[0].strip(),
+                    "summary": (row.get("body") or "").strip()[:240],
+                    "requester": row.get("requester_email") or "",
+                },
+                subject_kind="ticket", subject_ref=ref, subject_key=ref,
+            )
         dec_rows = sorted(by_ref.values(), key=lambda x: x.updated, reverse=True)
 
         # Last person to work each ticket's chat, from the bridge's history index.
@@ -3690,7 +3724,7 @@ class AIMobileInbox(APIView):
                 "ticket_status": st.status if st else "", "classification": st.classification if st else "",
                 "live": bool(lv), "driver": driver,
                 "streaming": bool(lv and lv[0].get("streaming")),
-                "url": f"/ai-decision/{d.token}",
+                "url": f"/ai-decision/{d.token}" if d.token else "",
             })
 
         # Device chats on permitted agents.
@@ -3739,6 +3773,59 @@ class AIMobileInbox(APIView):
                          "me": {"username": request.user.username, "odoo_user_id": my_odoo_id,
                                 "display": f"{me.first_name} {me.last_name}".strip() or me.username,
                                 "can_take_over": bool(request.user.is_superuser or (request.user.role and getattr(request.user.role, "can_take_over_ai_session", False)))}})
+
+
+class AIMobileOpenTicket(APIView):
+    """Open (or mint) the durable AI Decision thread for an OPEN helpdesk ticket.
+
+    The mobile inbox lists every open ticket, but a ticket the automation never touched
+    has no AIDecisionRequest yet (so no token to open /ai-decision/<token>). This reuses
+    the newest thread for the ticket if one exists, or creates it, following the same
+    one-durable-thread-per-ticket rule as the poller and the Odoo hand-off."""
+
+    permission_classes = [IsAuthenticated, PiPerms]
+
+    def post(self, request):
+        from django.conf import settings as dj_settings
+        from django.utils.crypto import get_random_string
+
+        from core.ai_autowork import hd_op
+        from core.models import AIDecisionRequest
+        from core.utils import get_core_settings
+
+        ref = str(request.data.get("ticket_ref") or "").strip()
+        if not ref:
+            return Response({"error": "ticket_ref is required"}, status=400)
+
+        existing = AIDecisionRequest.objects.filter(ticket_ref=ref).order_by("-updated").first()
+        if not existing:
+            # Still OPEN, according to the helpdesk itself - never trust a client-supplied ref.
+            try:
+                rows = hd_op(get_core_settings(), "list_open_tickets",
+                             {"all_assignees": True, "all_teams": True}) or []
+            except Exception:
+                rows = []
+            row = next((r for r in rows if r.get("ref") == ref), None)
+            if row is None:
+                return Response({"error": f"{ref} is not an open ticket"}, status=404)
+            partner = str(row.get("partner") or "")
+            existing = AIDecisionRequest.objects.create(
+                token=get_random_string(32), ticket_ref=ref, question="",
+                context={
+                    "subject": row.get("subject") or "",
+                    "client": partner.split(",")[0].strip(),
+                    "summary": (row.get("body") or "").strip()[:240],
+                    "requester": row.get("requester_email") or "",
+                },
+                messages=[], status="open",
+            )
+
+        base = (
+            dj_settings.CORS_ORIGIN_WHITELIST[0]
+            if getattr(dj_settings, "CORS_ORIGIN_WHITELIST", None) else ""
+        )
+        return Response({"ticket_ref": ref, "token": existing.token,
+                         "url": f"{base}/ai-decision/{existing.token}" if base else ""})
 
 
 class AIProceduresMineNow(APIView):
