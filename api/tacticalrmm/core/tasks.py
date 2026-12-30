@@ -2285,6 +2285,48 @@ def triage_ai_ticket(state_pk, force=False):
             _vf = f"[{vres.get('verifier')}] verdict={act} on {vres.get('host') or '?'} - {reason}"
             verified_fact = (condition_note + "\n\n" + _vf)[:6000] if condition_note else _vf[:4000]
 
+    # ---- A LIVE TICKET SUBJECT CLAIMS THIS TICKET BEFORE THE GENERIC TRIAGE --------
+    # THE SUBJECT IS THE AUTHORITY (owner, 2026-12-30): its match rules are declarative
+    # data a person approved, evaluated in code. So they are checked BEFORE the triage
+    # model, not after it. The old order let the triage LLM decide whether a subject got
+    # to work at all (only classification regular/unknown and status triaged/needs_input
+    # reached it) and paid for a full triage call on a ticket the subject already owns.
+    # A ticket no live subject claims falls through to ordinary triage, unchanged.
+    # Only on the first triage (not force): a forced re-triage of a ticket the automation
+    # already handled must not hand it back to the subject - that is what stand-down and
+    # the reply classifier are for.
+    if (not force and not st.is_alert
+            and not getattr(st, "automation_stood_down", False)
+            and (core.ai_helpdesk_code or "").strip()):
+        from core.ai_autowork import find_subject, hd_op, work_ticket
+
+        try:
+            _gs = hd_op(core, "get_ticket", {"ticket": st.ticket_ref}) or {}
+            _tks = _gs.get("ticket") or {}
+            _subj_line = str(_tks.get("email_subject") or st.subject or "")
+            _body_s = "\n".join(
+                [str(_tks.get("description") or "")]
+                + [str(m.get("text") or "") for m in (_gs.get("messages") or [])
+                   if (m.get("type") or "") != "Note"]
+            )
+            _client_s = str(_tks.get("partner_company_name") or "")
+            subj = find_subject(subject_line=_subj_line, body=_body_s,
+                                sender=st.requester or "", client=_client_s)
+            if subj:
+                work_ticket(st, subj=subj, body_text=_body_s, client=_client_s,
+                            decision_url=decision_url, core=core, model=model)
+                st.last_triaged = djangotime.now()
+                st.save()
+                return f"{st.ticket_ref}: subject #{subj.pk} {st.status}"
+        except Exception as e:
+            DebugLog.error(message=f"subject-first stage failed for {st.ticket_ref}: {e}")
+            try:
+                hd_op(core, "add_note", {"ticket": st.ticket_ref, "message": (
+                    "\U0001F916 Pi.dev AI \u2014 Ticket automation\nCOULD NOT RUN on this ticket "
+                    f"(internal error: {str(e)[:300]}). Nothing was sent or changed. A technician needs to pick this up.")})
+            except Exception:
+                pass
+
     # Owner's rule: check first whether the same thing is already in hand elsewhere.
     _already_worked = None
     try:
