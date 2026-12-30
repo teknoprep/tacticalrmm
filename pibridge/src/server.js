@@ -15,7 +15,7 @@ import {
 import { Type } from "typebox";
 import { CONFIG } from "./config.js";
 import { brandEmailPolicy, BRAND, verifyLogo } from "./brand.js";
-import { mutatingMatch as toolsMutatingMatch, buildTools, buildReportTools, buildTicketTriageTools, buildDecisionTools, buildProcedureMiningTools, operatorPromptSection } from "./tools.js";
+import { mutatingMatch as toolsMutatingMatch, mutationTier as toolsMutationTier, normalizeWriteTier, tierAllows, TIER_LABEL, buildTools, buildReportTools, buildTicketTriageTools, buildDecisionTools, buildProcedureMiningTools, operatorPromptSection } from "./tools.js";
 import { classOf, classSource, allowedOps, SURFACE_CLASSES, CLASSES, CAPS_MODE } from "./capabilities.js";
 import { rulePlan, autoworkDecision } from "./autowork-rule.js";
 import { loadHelpdesk } from "./helpdesk-runtime.js";
@@ -31,7 +31,7 @@ import { makeLoginStore } from "./login-info.js";
 import { makeTurnWatchdog } from "./turn-watchdog.js";
 import { notebookWriteAuthorisation, totpWriteAuthorisation } from "./authorisation.js";
 import { installStreamLiveness, makeTurnLiveness, runWithLiveness } from "./stream-liveness.js";
-import { makeCompactCommand } from "./compaction.js";
+import { makeCompactCommand, runCompaction, shouldCompact, estimateContextTokens } from "./compaction.js";
 import { compactAsk } from "./approval-text.js";
 import { makeAutoCompact } from "./auto-compact.js";
 import { makeJudge, judgeDenialText, judgeLine } from "./judge.js";
@@ -50,8 +50,19 @@ import {
   findGroupInBlob,
   summarizerMember,
   publicReady,
+  runSpecialist,
+  isAutoGroup,
+  isProjectGroup,
+  delegateSummary,
+  escalateOrchestrator,
+  switchSessionModel,
 } from "./agent-groups.js";
+import { stripThinking } from "./thinking-strip.js";
+import { makeAutoRunner, isAutoInstructionEvent, isAutoInstructionMessage, autoMessageLine } from "./auto-loop.js";
+import { makeBackupManager, rawRunner, targetOf, toolText, SWEEP_MS } from "./auto-backup.js";
 import { makeRemoteBinding } from "./remote-room.js";
+import { makeTurnSettler } from "./turn-settler.js";
+import { PERSIST_POLICY } from "./persist-policy.js";
 import * as windowMemory from "./window-memory.js";
 import { trimOversized, isContextOverflowError } from "./context-trim.js";
 import { makeChatCommands } from "./chat-commands.js";
@@ -82,20 +93,6 @@ const LOADED_PI_VERSION = (() => {
 
 // What the composer may offer, for the `ready` frame of any chat surface. Whether the
 // CURRENT model can read images is per surface, so it is passed in.
-const WRITE_TIER_ORDER = { off: 0, none: 0, tmp: 1, config: 2, full: 3 };
-const WRITE_TIER_MAX_VALUES = new Set(["none", "tmp", "config", "full"]);
-const writeTierMaxFor = (blob, mutateAllowed) =>
-  WRITE_TIER_MAX_VALUES.has(blob?.write_tier_max)
-    ? blob.write_tier_max
-    : (mutateAllowed ? "full" : "none");
-function clampWriteTier(value, max) {
-  const want = String(value ?? "off").toLowerCase();
-  const maxOrder = WRITE_TIER_ORDER[max] ?? 0;
-  if (want === "off" || want === "none" || maxOrder <= 0) return "off";
-  const order = WRITE_TIER_ORDER[want] ?? 0;
-  if (order <= 0) return "off";
-  return order > maxOrder ? max : want;
-}
 const attachReady = (model) => ({
   enabled: true,
   max_files: ATTACH_LIMITS.maxFiles,
@@ -332,9 +329,31 @@ const TECH_REPORT_POLICY =
 // human step at all, so asking would be pure waste.
 const MFA_HANDSHAKE_POLICY =
   `\n\nMFA / "verify your sign-in" - ASK FIRST, CLICK SECOND:\n` +
-  `- A TOTP code in the IT Notebook needs NOBODY: helpdesk_call list_totp to find the row, then ` +
-  `get_totp_code and type the 6 digits. Never ask the technician for something a stored code answers, ` +
-  `and never open the desktop for it.\n` +
+  `- A TOTP code in the IT Notebook needs NOBODY AND NO DESKTOP: helpdesk_call list_totp gives the row's id ` +
+  `and name; then call run_script_with_credential with totp: '<id or exact name>'. The current 6-digit code ` +
+  `is injected into the script as $PiTotp (never shown to you, never typed, never in the RMM audit log). ` +
+  `For Microsoft 365 call Connect-PiM365Mfa -Credential $PiCred -Otp $PiTotp -Organization <tenant.onmicrosoft.com> ` +
+  `-Service Exchange (or -Service Graph) inside that script - password + TOTP over HTTPS signs the script in ` +
+  `with no screen, no screenshots and no device code. Connect-PiM365Mfa handles Entra's post-MFA pages ` +
+  `itself (the "Let's keep your account secure" / "More information required" nudge, "Stay signed in", ` +
+  `consent). If Connect-PiM365Mfa returns connected=false: auth_failed or totp_rejected -> retry ONCE via ` +
+  `run_script_with_credential with the same totp param (the bridge waits for a fresh 30s code); ` +
+  `mfa_no_totp / federated_unsupported / consent_required -> report that fact, and do NOT build a ` +
+  `device-code flow (login.microsoft.com/device), drive the browser, or open the desktop in response. ` +
+  `NEVER hand-roll a device-code or login.microsoftonline.com flow in PowerShell while the vault has a ` +
+  `TOTP row - that is what the helper is for. Use get_totp_code + desktop typing ONLY for a page that ` +
+  `genuinely cannot be driven by a script (e.g. the authenticator enrolment wizard). Never ask the technician ` +
+  `for a code a stored vault row answers.\n` +
+  `- Device-code sign-in (login.microsoft.com/device / oauth2/v2.0/devicecode) is BLOCKED in this bridge: ` +
+  `it needs a browser and ends on "Approve sign-in on another device" (a phone push nobody can approve). ` +
+  `Run device commands and desktop typing that try it are refused with instructions. Do not write a ` +
+  `device-code script either.\n` +
+  `- Mailbox aliases / email addresses: Graph PATCH user.proxyAddresses is READ-ONLY. Use Exchange Online ` +
+  `from run_script_with_credential: Connect-PiM365Mfa -Service Exchange, then Set-Mailbox -Identity <upn> ` +
+  `-EmailAddresses @{Add=@('smtp:new@domain')}. Unlicensed users (0 assigned licenses) have no Exchange ` +
+  `mailbox and cannot take an alias. Graph -Scopes 'openid profile offline_access ` +
+  `https://graph.microsoft.com/User.ReadWrite.All https://graph.microsoft.com/Domain.Read.All' works for ` +
+  `user/group property edits (tenant consented), not proxyAddresses.\n` +
   `- Anything else (a phone call, an SMS, a push, "approve on your phone"): do NOT press Call me / ` +
   `Text me / Send request in the same turn you think of it. First ask in the chat with pause_queue, ` +
   `naming the account and what is about to happen - "Microsoft needs to verify <account> for <client>. ` +
@@ -351,7 +370,10 @@ const PREFER_CLI_POLICY =
   `1. run_device_command / run_script_with_credential on an RMM agent (PowerShell, curl, a service's ` +
   `own CLI or local API). If the job has a command or an API, do it here - including everything in a ` +
   `Microsoft 365 / Exchange / Teams / Entra admin portal (Connect-ExchangeOnline, Connect-MgGraph, ` +
-  `Connect-MsolService, with the customer's stored login).\n` +
+  `Connect-MsolService, with the customer's stored login). When the tenant enforces MFA and the vault has ` +
+  `a TOTP row, pass totp: '<row id or exact name>' to run_script_with_credential and call ` +
+  `Connect-PiM365Mfa -Credential $PiCred -Otp $PiTotp -Organization <tenant> -Service Exchange|Graph - ` +
+  `it signs in without the desktop.\n` +
   `2. The Operator desktop ONLY when there is no CLI/API route at all (a website-only vendor console) ` +
   `or when the technician explicitly asks for the browser. Say which case it is.\n` +
   `Never open a cloud admin portal on the desktop to do something a module can do - it is refused ` +
@@ -381,8 +403,8 @@ const TOOL_TRUTH_POLICY =
  */
 function desktopPolicySection(blob) {
   const hasDesktop = ((blob?.operator?.machines) || []).length > 0;
-  if (!hasDesktop) return "";
-  return PREFER_CLI_POLICY + MFA_HANDSHAKE_POLICY + TOOL_TRUTH_POLICY;
+  if (!hasDesktop) return PERSIST_POLICY;
+  return PREFER_CLI_POLICY + PERSIST_POLICY + MFA_HANDSHAKE_POLICY + TOOL_TRUTH_POLICY;
 }
 
 // ONE CHECK AT STARTUP: a logo URL that answers 200 with a placeholder must never reach a
@@ -390,7 +412,7 @@ function desktopPolicySection(blob) {
 verifyLogo().catch(() => {});
 
 const TOTP_POLICY =
-  `\nTOTP: helpdesk_call list_totp lists codes the signed-in user can open (no digits). get_totp_code returns the current 6-digit code for one of those, and only if THAT user is in the code's Required Group. You cannot pass someone else's email. Never put a code in a ticket, email, KB, device note, or customer reply - use it to log in, then stop. add_totp (ticket window only) creates a code when the technician told you to. BULK JOBS: list_rmm_clients gives every RMM client with site/device counts in one call (never page get_device_hardware for that); helpdesk_call o365_totp_coverage (pass rmm_clients = those names, missing_only true) says which companies have an Office 365 admin row in the IT Notebook and no TOTP code yet - labels only, no credentials. Work that list one company at a time. view_group is one of us_only, admin, helpdesk, international, public. A user who is not a TOTP administrator cannot add one.\n` +
+  `\nTOTP: helpdesk_call list_totp lists codes the signed-in user can open (no digits, with id/name). For a scripted sign-in, pass that id or exact name as totp to run_script_with_credential: the current code becomes $PiTotp inside the script (never shown to you) and Connect-PiM365Mfa uses it. get_totp_code returns the current 6-digit code to YOU for typing into a browser page only - it is gated and only works if THAT user is in the code's Required Group; you cannot pass someone else's email. Never put a code in a ticket, email, KB, device note, or customer reply - use it to log in, then stop. add_totp (ticket window only) creates a code when the technician told you to. BULK JOBS: list_rmm_clients gives every RMM client with site/device counts in one call (never page get_device_hardware for that); helpdesk_call o365_totp_coverage (pass rmm_clients = those names, missing_only true) says which companies have an Office 365 admin row in the IT Notebook and no TOTP code yet - labels only, no credentials. Work that list one company at a time. view_group is one of us_only, admin, helpdesk, international, public. A user who is not a TOTP administrator cannot add one.\n` +
   `ENROLLING A NEW AUTHENTICATOR on a customer's Office 365 admin (the TOTP job) - do the whole thing yourself, the technician only answers the phone: ` +
   `(1) Ask ONCE at the start which view_group the codes go in, if not already said. ` +
   `(2) Sign in on the Operator workstation: operator_desktop_open_url https://mysignins.microsoft.com/security-info with company='<Company>' (a NEW company closes every old InPrivate window first, so each tenant starts in a clean session), then operator_desktop_fill_secret with company + the IT Notebook row label (o365_totp_coverage admin_rows gives it; machine is optional) for username, Next, then password with submit. A phone/SMS MFA prompt: ASK THE TECHNICIAN FIRST with pause_queue ("the phone on file is about to ring - ready?") and wait for their yes; only then click the call/text option, in the NEXT turn. See MFA_HANDSHAKE_POLICY. ` +
@@ -415,7 +437,7 @@ const DEFAULT_DECISION_POLICY =
   `  - create_global_kb_article = a NEW GLOBAL/shared article not tied to any client. Use it ONLY when the technician explicitly asks to create/write/publish a GLOBAL KB article. Never choose this proactively, and never substitute the company AI article for a requested global article.\n` +
   `CAPTURE KNOWLEDGE (the KB is SHARED by every client, so write rarely and only what is PROVEN - entries are appended, and are only ever DELETED on the technician's own instruction, see CLEANING UP THE KB below): when the technician tells you something you did NOT already know, or a fix actually worked, route it: a fact about ONE machine -> save_device_note (that device's agent_id); general client/process knowledge -> upsert_ai_kb_article. NEVER store secrets/passwords in a device note or the KB - note WHERE they live, not the value (the IT Notebook is the one place a credential belongs; see CREDENTIALS below). Recording knowledge is not a device change, so it needs no Write mode - but the bridge enforces these rules on every upsert_ai_kb_article and prints a "KB write:" line for each attempt; repeat that line to the tech in one line. ` +
   `(1) VERIFY FIRST: send args {entry, topic, evidence:{kind: "readback"|"result_json"|"log"|"cdr", quote: "<a verbatim fragment, 20+ characters, of a tool result you saw in THIS chat that proves it>"}}. A plan, hypothesis, instruction or "should work" is not evidence. A change you applied but could not verify may only be saved with state:"unverified" (it is stored as "applied, UNVERIFIED"), never as a conclusion. Do not write a date - the server stamps it. ` +
-  `(2) ONE ENTRY PER OUTCOME: save the result once, as a few sentences - not each step, not a restatement, not a reversal. On your own initiative the bridge allows 1 write per turn and 3 per hour per ticket and ignores duplicates; when the technician\'s current message asks for KB work those limits lift (15/hour), so do what they asked - never answer a KB request with an explanation of a budget. A REFUSAL IS NOT AN OUTCOME: if a write is refused, read the reason and call it again IN THE SAME TURN with the cause fixed (a longer verbatim quote, one entry per finding) - never end a turn saying you will record it later, because nothing carries that intention to the next turn. To change an entry you already wrote, use kind:"amend" with target_ref (the [ref xxxxxxxx] in the KB). ` +
+  `(2) ONE ENTRY PER OUTCOME: save the result once, as a few sentences - not each step, not a restatement, not a reversal. On your own initiative the bridge allows 3 writes per turn and 12 per hour per ticket and ignores duplicates; when the technician\'s current message asks for KB work those limits lift (30/hour), so do what they asked - never answer a KB request with an explanation of a budget. A REFUSAL IS NOT AN OUTCOME: if a write is refused, read the reason and call it again IN THE SAME TURN with the cause fixed (a longer verbatim quote, one entry per finding) - never end a turn saying you will record it later, because nothing carries that intention to the next turn. To change an entry you already wrote, use kind:"amend" with target_ref (the [ref xxxxxxxx] in the KB). ` +
   `(3) CORRECTIONS BY REF: if something recorded turns out wrong, do not add a contradicting entry and never write "supersedes everything above" - use kind:"correction" with target_ref and the one line of what was wrong, or kb_retract {ticket, ref, reason} to withdraw it. ` +
   `(4) NEVER A STANDING RULE FROM ONE CLIENT: record what was seen at THIS client only. If it might apply to everyone, add scope:"candidate" (stored as "candidate for a global rule - NOT yet a standard"). A rule for all clients needs the technician's explicit instruction, quoted in the entry.\n` +
   `CLEANING UP THE KB (helpdesk_call edit_ai_kb_article) - ONLY when the technician asks you to tidy an article: delete entries a newer entry superseded, remove a statement that is now wrong, or fix a typo in place instead of appending a correction. Quote the text VERBATIM from the article you just read with get_kb_article: args {entries:[quote]} deletes the whole entry that contains the quote, {remove:[quote]} deletes just that statement, {replace:[{find,with}]} rewrites it. A quote must match EXACTLY ONCE (25+ characters for a delete; no-match and ambiguity are refusals, never guesses), one call takes a backup attachment of the entire previous article and may remove at most half of it - so a big tidy-up is several calls - and the result is read back and verified, or rolled back. Repeat the "KB edit:" line to the technician. Never delete because YOU think text looks stale: the technician must have asked, and before deleting a fact, confirm a newer entry actually supersedes it.\n` +
@@ -613,8 +635,8 @@ function procedureSection(blob) {
     (p.fix ? `\n   FIX: ${p.fix}` : "") +
     (p.verification ? `\n   VERIFY: ${p.verification}` : ""),
   ).join("\n");
-  return `\n\nGUIDANCE matched to this ticket (our own reference notes, ${procs.length} matched). ` +
-    `They are guidance, not orders: use them unless the evidence contradicts them, and say why in the internal note if you deviate:\n${body}`;
+  return `\n\nAPPROVED PROCEDURES matched to this ticket (our own runbooks, ${procs.length} matched). ` +
+    `Follow them unless the evidence contradicts them; if you deviate, say why in the internal note:\n${body}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -940,6 +962,11 @@ function uiTranscript(sessionManager, session, { showCost = false } = {}) {
     }
     if (entry?.type !== "message" || !entry.message) continue;
     const m = entry.message;
+    // AUTO MODE: the supervisor's instruction is for the model; the window shows its one status line.
+    if (isAutoInstructionMessage(m)) {
+      out.push({ role: "system", content: [{ type: "text", text: autoMessageLine(m) }] });
+      continue;
+    }
     // Trim huge tool payloads for DISPLAY only - the on-disk record is untouched and
     // the model's context is unaffected. Without this, replaying a turn like the one
     // that caused this bug would push ~1.8 MB down the socket on every reconnect.
@@ -1022,6 +1049,24 @@ function makeCredentialGate({ isOn, allowed, prompt, log, key, sessionId }) {
   };
 }
 
+// USING A LIVE TOTP CODE (owner, 2026-12-27). Its own policy, separate from Auto-credential:
+//   Auto-TOTP ON  + the role permission -> the code is used without asking (logged "Auto-TOTP").
+//   Auto-TOTP OFF (or no permission)    -> EVERY code asks the technician. Auto-credential and
+//                                           Auto-approve never cover a TOTP code.
+function makeTotpGate({ isOn, allowed, prompt, log, key, sessionId }) {
+  const sid = () => (typeof sessionId === "function" ? sessionId() : sessionId);
+  return async function totpGate(summary) {
+    if (isOn() && (typeof allowed === "function" ? allowed() : allowed)) {
+      log("TOTP code use auto-permitted (Auto-TOTP)", key, sid(), String(summary).slice(0, 160));
+      return { ok: true };
+    }
+    const ok = await prompt(summary);
+    if (!ok) return { ok: false, reason: "the technician did not approve using this TOTP code." };
+    log("TOTP code use permitted by tech", key, sid(), String(summary).slice(0, 160));
+    return { ok: true };
+  };
+}
+
 // Every prompt this conversation has already been given, read from its transcript.
 // Used once per conversation to repair a queue history that predates prompt recording
 // (see queue.backfillPrompts). Attachment bodies are inlined into a prompt by
@@ -1077,18 +1122,10 @@ function graceMsFor(blob) {
 async function useFallbackModel({ session, rt, groupState, role, current, hub, log, key }) {
   const fb = fallbackMember(groupState?.current, role, current);
   if (!fb) return null;
-  const model = rt.findModel(fb.provider, fb.model_id);
-  if (!model) {
-    log?.("llm_fallback_missing", key, `${fb.provider}/${fb.model_id}`, "not in this runtime");
-    return null;
-  }
-  try {
-    await session.setModel(model);
-    if (fb.thinking_level) session.setThinkingLevel?.(fb.thinking_level);
-  } catch (e) {
-    log?.("llm_fallback_error", key, String(e?.message || e).slice(0, 200));
-    return null;
-  }
+  // The same switch auto mode's escalateOrchestrator uses (agent-groups.js).
+  const model = await switchSessionModel({ session, rt, provider: fb.provider, model_id: fb.model_id,
+    thinking_level: fb.thinking_level, log, key });
+  if (!model) return null;
   try {
     hub?.send(JSON.stringify({
       type: "system_note",
@@ -1100,6 +1137,62 @@ async function useFallbackModel({ session, rt, groupState, role, current, hub, l
 }
 
 /**
+ * CODING-AUTO (auto-loop.js, docs/AUTO.md): the pieces both chat surfaces wire the same way.
+ *
+ * autoAsk - one-shot model call for the supervisor/judges: the specialist path every group role
+ * already uses (runSpecialist), billed to this conversation with surface "auto". The cost is
+ * captured so the loop can enforce its $ cap.
+ */
+function autoAsk(groupState, rt) {
+  return async ({ role, member, text, signal }) => {
+    let cost = 0;
+    const parent = groupState.spend?.parentMeter;
+    const spend = groupState.spend ? {
+      ...groupState.spend,
+      parentMeter: { absorb: (m, r) => { cost += Number(m?.usage?.cost?.total || 0); try { parent?.absorb?.(m, r); } catch { /* chip only */ } } },
+    } : null;
+    // signal: the turn's Stop / "/auto stop" (auto-loop.js) aborts the supervisor or judge mid-call.
+    const out = await runSpecialist({ group: groupState.current, member, task: text, signal, rt, spend, surface: "auto", roleLabel: role });
+    return { text: out, cost };
+  };
+}
+
+/** The newest persisted auto state of this conversation (appendCustomEntry("auto")). */
+function lastAutoEntry(sessionManager, type = "auto") {
+  let data = null;
+  try {
+    for (const e of sessionManager?.getBranch?.() || []) if (e?.type === "custom" && e.customType === type) data = e.data;
+  } catch { /* none */ }
+  return data;
+}
+
+/**
+ * Phase-boundary compaction for auto mode: runCompaction (compaction.js) on the summarizer model
+ * (the same hooks /compact uses), WITHOUT the /compact wrapper's queue advance - the loop is
+ * still inside its turn and prompts again straight after.
+ */
+function autoCompactor({ session, rt, groupState, log, key, sessionId, costMeter, blob, setBusy }) {
+  return async (instructions) => {
+    const before = Number(costMeter?.contextTokens || 0) || estimateContextTokens(session);
+    if (!shouldCompact({ contextTokens: before }).worth) return { ok: false, skipped: true };
+    const hooks = compactSummarizerHooks(session, rt, groupState, log, key, () => blob.allowed_models || [], () => blob.default_summarizer || null);
+    setBusy(true);
+    try {
+      await hooks.prepareSummarizer({ tokens: before });
+      const r = await runCompaction(session, { reason: "auto mode: phase done", instructions, log, key, sessionId });
+      if (r.ok && r.tokensAfter) costMeter?.noteCompaction?.(r.tokensAfter);
+      // The kept messages still carry thinking blocks signed for the conversation as it was BEFORE the summary;
+      // a provider that binds them to their conversation rejects the next request (thinking-strip.js).
+      if (r.ok) stripThinking(session, { log, key, why: "after an auto-mode summary" });
+      return r;
+    } finally {
+      try { await hooks.restoreAfter(); } catch { /* keep going */ }
+      setBusy(false);
+    }
+  };
+}
+
+/**
  * "THE TURN IS REALLY FINISHED" (owner, 2026-09-27: "it dinged like it was done and kept on
  * working"). The window rang its completion sound on `agent_end`, but a run ending is not the
  * turn ending: the bridge itself continues it - recovery re-runs a blank provider answer,
@@ -1108,28 +1201,7 @@ async function useFallbackModel({ session, rt, groupState, role, current, hub, l
  * SETTLE_MS, the turn is over and the window is told so - with `waiting_for_you` when the
  * assistant stopped to ask a question, which needs the technician rather than "done".
  */
-const SETTLE_MS = 2500;
-
-function makeTurnSettler({ hub, queue, log, key, running }) {
-  let timer = null;
-  const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const schedule = () => {
-    cancel();
-    timer = setTimeout(() => {
-      timer = null;
-      try {
-        if (running()) return;                       // another run is already going
-        queue?.clearRun?.();                         // nothing is being worked on any more
-        const snap = queue?.snapshot?.() || {};
-        const waiting = !!(snap.paused || (snap.questions || []).length);
-        hub?.send(JSON.stringify({ type: "turn_settled", waiting_for_you: waiting }));
-        log?.("turn_settled", key, "-", waiting ? "waiting for the technician" : "done");
-      } catch { /* socket gone */ }
-    }, SETTLE_MS);
-    if (timer.unref) timer.unref();
-  };
-  return { schedule, cancel };
-}
+// makeTurnSettler lives in ./turn-settler.js
 
 function hubMessageHandler(hub, ws) {
   return async (raw) => {
@@ -1183,6 +1255,59 @@ function attachSocketToHub(hub, ws, blob, { installMessage = true } = {}) {
   hub.replayState(ws);
   if (installMessage) ws.on("message", hubMessageHandler(hub, ws));
   ws.on("close", () => hub.detach(ws));
+}
+
+// Write mode tier label for prompts and judge/authorizer summaries.
+function writeTierLabel(t) {
+  return t === "off" ? "OFF" : (TIER_LABEL[t] || String(t || "").toUpperCase());
+}
+
+// The system-prompt paragraph for the current device write tier. Describes what the
+// tier ALLOWS and what it forbids, so the model proposes work in the right shape
+// instead of bouncing off the gate.
+function writeModePromptNotice(mutateAllowed, writeTier) {
+  if (!mutateAllowed) {
+    return (
+      "\n\nREAD-ONLY ON THE DEVICES: you may only INSPECT the machines in this session; " +
+      "do not attempt to change them. The device write tools (run script, kill process, " +
+      "reboot) are unavailable, and run_command_on_device will refuse commands that appear " +
+      "to modify the system. Use read-only/diagnostic commands only; if a DEVICE change is " +
+      "needed, tell the operator they need an account with AI write rights."
+    );
+  }
+  if (writeTier === "off") {
+    return (
+      "\n\nThis session is in READ-ONLY mode ON THE DEVICES: inspect and gather " +
+      "information, but do not change the machines yet. When asked to resolve an issue, " +
+      "investigate read-only and propose a few concrete fix OPTIONS (with exact steps and " +
+      "pros/cons) for the operator to choose. The operator can switch Write mode on later " +
+      "to apply a fix on the device; only then should you change the machine."
+    );
+  }
+  if (writeTier === "tmp") {
+    return (
+      "\n\nWRITE MODE IS TEMP: you may only change things under temp locations " +
+      "(/tmp, /var/tmp, %TEMP%, %TMP%, C:\\\\Temp, C:\\\\Windows\\\\Temp) - scripts, " +
+      "downloads, staging, extraction. No software installs, no configuration changes, " +
+      "no persistent files outside temp. If a job needs more, tell the operator to switch " +
+      "Write mode to Config."
+    );
+  }
+  if (writeTier === "config") {
+    return (
+      "\n\nWRITE MODE IS CONFIG: you may change configuration and install or upgrade " +
+      "software, and each change still needs approval (unless Auto-approve is on). " +
+      "Capture the inverse before changing anything (file copy, registry export, config " +
+      "backup, uninstall command for an install). Do NOT modify customer data - database " +
+      "rows, user files, mailboxes, shares - and never delete anything. For a data change, " +
+      "tell the operator to switch Write mode to Full."
+    );
+  }
+  return (
+    "\n\nWRITE MODE IS FULL: you may make any change a human could undo, still with " +
+    "approval. Never delete customer data; reboot/service stop and identity/access actions " +
+    "still need explicit approval."
+  );
 }
 
 // ---- WebSocket session lifecycle -------------------------------------------
@@ -1290,14 +1415,16 @@ async function startChat(ws, blob) {
   let remote = null;
   const startedAt = Date.now();
 
-  // mutateAllowed = the operator's role can write at all. readonly = the current
-  // (toggleable) state; an "AI Resolve" session starts read-only but the operator
-  // can flip write mode on if their role allows it.
+  // mutateAllowed = the operator's role can write at all. writeTier = the current
+  // (toggleable) tier: off | tmp | config | full. writeTierMax is the role's ceiling;
+  // the session can never be set above it, whatever the socket asks for.
   let mutateAllowed = !!blob.mutate_allowed;
-  let readonly = switches.readonly;
-  if (!mutateAllowed) readonly = true; // can never write
-  let writeTierMax = writeTierMaxFor(blob, mutateAllowed);
-  let writeTier = readonly ? "off" : clampWriteTier(writeTierMax, writeTierMax);
+  let writeTierMax = normalizeWriteTier(blob.write_tier_max ?? (mutateAllowed ? "full" : "off"));
+  if (!mutateAllowed) writeTierMax = "off";
+  let writeTier = normalizeWriteTier(switches.writeTier || (switches.readonly ? "off" : writeTierMax));
+  if (!tierAllows(writeTierMax, writeTier)) writeTier = writeTierMax;
+  if (!mutateAllowed) writeTier = "off";
+  let readonly = writeTier === "off";
   const techSaid = [];
   // Temporary login info pasted by the technician through the Login info button. Lives
   // only in this live chat; values never enter the model context, transcript or logs.
@@ -1344,20 +1471,29 @@ async function startChat(ws, blob) {
   // decision, it was where the feature happened to be built first.
   let autocredentialAllowed = !!blob.autocredential_allowed;
   let autoCredential = switches.autoCredential;
+  // NOT requestApproval: that one returns true when Auto-approve is on, and Auto-approve
+  // has never covered credentials. This surface's approval helper is the reason the
+  // `secret` class was kept away from it, so the gate brings its own prompt.
+  const credentialPrompt = (ask) => new Promise((resolve) => {
+    const id = randomUUID();
+    pendingApprovals.set(id, resolve);
+    pendingApprovals.asks.set(id, ask);
+    hub.send(JSON.stringify({ type: "approval_request", id, summary: ask }));
+    remote?.onApprovalRequest(id, ask);
+  });
   const credentialGate = makeCredentialGate({
     isOn: () => autoCredential,
     allowed: () => autocredentialAllowed,
     techSaid,
-    // NOT requestApproval: that one returns true when Auto-approve is on, and Auto-approve
-    // has never covered credentials. This surface's approval helper is the reason the
-    // `secret` class was kept away from it, so the gate brings its own prompt.
-    prompt: (ask) => new Promise((resolve) => {
-      const id = randomUUID();
-      pendingApprovals.set(id, resolve);
-      pendingApprovals.asks.set(id, ask);
-      hub.send(JSON.stringify({ type: "approval_request", id, summary: ask }));
-      remote?.onApprovalRequest(id, ask);
-    }),
+    prompt: credentialPrompt,
+    log, key: agentId, sessionId: () => sessionId,
+  });
+  // AUTO-TOTP is a ticket-window switch (there is none on a device chat): every TOTP code
+  // use on this surface asks the technician. Auto-credential never covers it.
+  const totpGate = makeTotpGate({
+    isOn: () => false,
+    allowed: () => autocredentialAllowed,
+    prompt: credentialPrompt,
     log, key: agentId, sessionId: () => sessionId,
   });
 
@@ -1372,10 +1508,12 @@ async function startChat(ws, blob) {
     machines,
     gate: requestApproval,
     secretGate: credentialGate,
+    totpGate,
     denialNote: () => { const t = judgeDenial; judgeDenial = ""; return t; },
     surface: "device_chat",   // human watching; approves each mutating call
     mutateAllowed,
     isReadonly: () => readonly,
+    writeTier: () => writeTier,
     helpdeskApi: blob.helpdesk_api || null,
     helpdeskCode: blob.helpdesk_code || "",
     globalKnowledgeAuthorisation: () => globalKBAuthorisation(techSaid),
@@ -1384,6 +1522,9 @@ async function startChat(ws, blob) {
     actorEmail: blob.user_email || "",
     actorName: blob.user_display || blob.username || "",
   });
+  // CODING-AUTO SESSION BACKUPS (auto-backup.js): only in an auto group. The device run tool's own
+  // execute (approvals, read-only, Write mode) is captured BEFORE coder routing / the authorizer wrap it.
+  const backupRun = isAutoGroup(groupState.current) ? rawRunner(tools, "run_command_on_device") : null;
   routeCodeToCoder(tools, groupState);
   routeWebToResearcher(tools, groupState);
   // AUTHORIZER (authorizer.js): consulted before the AI gives up; built with the session.
@@ -1399,8 +1540,15 @@ async function startChat(ws, blob) {
     return { ok, reason };
   };
   tools.push(credentialCommandTool({
-    hd: toolsHd, authorizerRef, mutatingMatch: toolsMutatingMatch, secretGate: credentialGate, guardBypass,
-    deviceGate: credentialDeviceGate,
+    hd: toolsHd, authorizerRef, mutatingMatch: toolsMutatingMatch,
+    mutationTier: toolsMutationTier, writeTier: () => writeTier,
+    secretGate: credentialGate, guardBypass,
+    deviceGate: async (summary) => {
+      if (writeTier === "off") return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
+      const ok = await requestApproval(summary);
+      const reason = judgeDenial || undefined; judgeDenial = "";
+      return { ok, reason };
+    },
   }));
   // Login info pasted through the chat's Login info button: temporary, values hidden from
   // the model; uses the same brokered TRMM runner script as stored logins.
@@ -1412,7 +1560,9 @@ async function startChat(ws, blob) {
   tools.push(passwordResetTool({
     actor: { email: blob.user_email || "", name: blob.user_display || blob.username || "" },
     deviceGate: async (summary) => {
-      if (readonly) return { ok: false, reason: "the chat is in READ-ONLY mode - switch on Write mode to make device changes." };
+      if (!tierAllows(writeTier, "config")) {
+        return { ok: false, reason: `resetting a device password needs Write mode CONFIG (this session is ${writeTierLabel(writeTier)}).` };
+      }
       const ok = await requestApproval(summary);
       const reason = judgeDenial || undefined; judgeDenial = "";
       return { ok, reason };
@@ -1423,6 +1573,41 @@ async function startChat(ws, blob) {
     },
   }));
   consultOnBlocked(tools, authorizerRef);
+  // Session backups: the guard is the OUTERMOST wrapper, and session_backup runs its scripts through
+  // the device tool's own execute. Non-auto groups: nothing here runs, the tool list is untouched.
+  // (A group switched to coding-auto mid-window gets backups when the window is reopened.)
+  let backupMgr = null;
+  if (backupRun) {
+    backupMgr = makeBackupManager({
+      sessionId: () => sessionId,
+      ticket: () => null,
+      group: () => groupState.current,
+      persist: (l) => sessionManager.appendCustomEntry("auto-backups", l),
+      restore: () => lastAutoEntry(sessionManager, "auto-backups"),
+      resolve: (p) => {
+        const t = targetOf({ name: "run_command_on_device", args: p }, { machines: toolMachines });
+        if (!t) throw new Error("no device in this chat");
+        if (multi && !p.machine) throw new Error(`name the machine: ${toolMachines.map((m) => m.label).join(", ")}`);
+        return t;
+      },
+      runTool: async (t, script) => toolText(await backupRun(`session-backup-${randomUUID()}`, {
+        command: script, timeout: 900, ...(t.os === "windows" ? { shell: "powershell" } : {}), ...(multi ? { machine: t.machine } : {}),
+      })),
+      // Human-authorised (/auto revert, release after the grace period): straight to the agent, logged.
+      runDirect: async (t, script) => {
+        // Only a script auto-backup.js generated for this session runs here (never a model command).
+        if (!backupMgr?.isGenerated(script)) throw new Error("runDirect refused: not a script generated by auto-backup.js");
+        log("auto_backup_direct", agentId, sessionId, t.target, String(script).split("\n").find((l) => l.includes("PI_AUTO_BACKUP_SCRIPT")) || "");
+        const out = await trmm.sendCmd(t.agent_id, { shell: t.os === "windows" ? "powershell" : "/bin/bash", cmd: script, timeout: 900 });
+        return typeof out === "string" ? out : JSON.stringify(out);
+      },
+      note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text: SECRETS.redact(String(text ?? "")) })); } catch { /* window gone */ } },
+      canMutate: () => tierAllows(writeTier, "config"),
+      log: (...a) => log(...a, agentId),
+    });
+    backupMgr.guard(tools, { machines: toolMachines });
+    tools.push(backupMgr.tool({ multi, labels: toolMachines.map((m) => m.label) }));
+  }
 
   // WHAT READ-ONLY MEANS: it is a DEVICE control. It scopes what you may change on the
   // machines in this session - nothing else. Ticket work (reply to the customer, internal
@@ -1434,24 +1619,7 @@ async function startChat(ws, blob) {
     " Ticket work is NOT affected by read-only: you may still read the ticket, reply to " +
     "the customer, add internal notes, create tickets and update the KB. Those are ticket " +
     "actions, not device changes - each one still asks the operator to approve it.";
-  let roNotice = "";
-  if (!mutateAllowed) {
-    roNotice =
-      "\n\nREAD-ONLY ON THE DEVICES: you may only INSPECT the machines in this session; " +
-      "do not attempt to change them. The device write tools (run script, kill process, " +
-      "reboot) are unavailable, and run_command_on_device will refuse commands that appear " +
-      "to modify the system. Use read-only/diagnostic commands only; if a DEVICE change is " +
-      "needed, tell the operator they need an account with AI write (mutate) rights." +
-      ticketNotice;
-  } else if (readonly) {
-    roNotice =
-      "\n\nThis session STARTS in READ-ONLY mode ON THE DEVICES: inspect and gather " +
-      "information, but do not change the machines yet. When asked to resolve an issue, " +
-      "investigate read-only and propose a few concrete fix OPTIONS (with exact steps and " +
-      "pros/cons) for the operator to choose. The operator can enable write mode later to " +
-      "apply a fix on the device; only then should you change the machine." +
-      ticketNotice;
-  }
+  const roNotice = writeModePromptNotice(mutateAllowed, writeTier) + ticketNotice;
 
   // PROMPT QUEUE (see queue.js). Built before the session so its pause_queue tool is in
   // the tool belt; attached to the session id right after createAgentSession(). The
@@ -1461,6 +1629,8 @@ async function startChat(ws, blob) {
   // summarizes - it must not RUN until the summary is done). See the compactCmd wrapper below.
   let compactBusy = false;
   const queue = makePromptQueue({
+    singleQuestion: () => isAutoGroup(groupState.current),
+    noQuestions: () => isProjectGroup(groupState.current),
     scopeKey: agentId,
     send: (frame) => { try { hub.send(JSON.stringify(frame)); } catch { /* socket gone */ } },
     log,
@@ -1639,22 +1809,24 @@ async function startChat(ws, blob) {
   // than silently turning something on. Auto-approve is read straight off `blob`, hence both.
   hub.applyCaps = (perms = {}, granted = [], state = {}, reason = "grant") => {
     if (typeof perms.mutate_allowed === "boolean") mutateAllowed = perms.mutate_allowed;
-    if (typeof perms.write_tier_max === "string") writeTierMax = writeTierMaxFor({ write_tier_max: perms.write_tier_max }, mutateAllowed);
+    if (typeof perms.write_tier_max === "string") writeTierMax = normalizeWriteTier(perms.write_tier_max);
+    if (!mutateAllowed) writeTierMax = "off";
     if (typeof perms.autocredential_allowed === "boolean") autocredentialAllowed = perms.autocredential_allowed;
     if (typeof perms.autoapprove_allowed === "boolean") blob.autoapprove_allowed = perms.autoapprove_allowed;
     // May this person flip AI desktop control here? (The computer's state itself is the RMM's -
     // it does not change when the seat or a grant does; see hub.applyDesktop.)
     if (typeof perms.desktop_allowed === "boolean") desktopAllowed = perms.desktop_allowed;
-    // A switch the (new) driver may not hold goes OFF - without recording it as their choice.
-    if (!mutateAllowed && !readonly) { readonly = true; writeTier = "off"; sendWriteState(); }
+    // A switch the (new) driver may not hold is clamped - without recording it as their choice.
+    if (!tierAllows(writeTierMax, writeTier)) setWriteTier(writeTierMax, false);
+    if (!mutateAllowed && writeTier !== "off") setWriteTier("off", false);
     if (!blob.autoapprove_allowed && autoApprove) { autoApprove = false; try { hub.send(JSON.stringify({ type: "autoapprove_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoCredential) { autoCredential = false; try { hub.send(JSON.stringify({ type: "autocredential_state", value: false })); } catch {} }
     // The switch ITSELF, flipped on the technician's behalf by an admin. `state` is what an
     // administrator asked for when they granted the capability ("enable it for them"), and it is
     // applied exactly as the driver's own toggle would be - so every window agrees.
-    // `applyReadonly(true)` means WRITE MODE ON (the setter's name is historical), and each one
-    // records the technician's choice exactly as their own toggle would.
-    if (typeof state.write === "boolean" && mutateAllowed) applyReadonly(state.write);
+    // `state.write_tier` (or the legacy boolean `state.write`) is clamped to the role ceiling.
+    if (typeof state.write_tier === "string" && mutateAllowed) applyWriteTier(state.write_tier);
+    else if (typeof state.write === "boolean" && mutateAllowed) applyReadonly(state.write);
     if (typeof state.autoapprove === "boolean" && blob.autoapprove_allowed) applyAutoApprove(state.autoapprove);
     if (typeof state.autocredential === "boolean" && autocredentialAllowed) applyAutoCredential(state.autocredential);
     if (granted.length) log?.("caps_granted", hub.key, "-", granted.join(", "),
@@ -1662,7 +1834,8 @@ async function startChat(ws, blob) {
     hub.send(JSON.stringify({
       type: "perms",
       mutate_allowed: mutateAllowed,
-      write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
+      write_tier_max: writeTierMax,
+      write_tier: writeTier,
       autoapprove_allowed: !!blob.autoapprove_allowed,
       autocredential_allowed: autocredentialAllowed,
       desktop_allowed: desktopAllowed,
@@ -1676,6 +1849,7 @@ async function startChat(ws, blob) {
     const q = p.perms || {};
     hub.applyCaps({
       mutate_allowed: !!q.mutate_allowed,
+      write_tier_max: q.write_tier_max,
       autoapprove_allowed: !!q.autoapprove_allowed,
       autocredential_allowed: !!q.autocredential_allowed,
       desktop_allowed: !!q.desktop_allowed,
@@ -1811,6 +1985,11 @@ async function startChat(ws, blob) {
     client: facts?.client || "", site: facts?.site || "",
     parentMeter: costMeter,
   };
+  // Live view of delegated specialists (agent-groups.js emits worker events from the
+  // delegate tool; every viewer sees each parallel job's progress, steps and result).
+  groupState.onWorker = (ev) => {
+    try { hub.send(JSON.stringify({ type: "worker_event", ...ev })); } catch { /* socket gone */ }
+  };
   // Desktop work already in this chat counts too (see seedDesktopFromTranscript).
   seedDesktop(sessionManager?.getBranch?.() || [], costMeter, log, agentId);
   // Silent recovery from provider faults the harness does not recognise (see
@@ -1831,8 +2010,15 @@ async function startChat(ws, blob) {
   // Assigned once compactCmd exists (below). Declared here so the subscriber and the
   // ready frame can reach it without a temporal-dead-zone error.
   let autoCompact = null;
+  // CODING-AUTO loop (auto-loop.js) and the running loop's abort controller (fired by Stop).
+  // Declared here for the same reason: nothing may touch them before their `let`.
+  let autoRunner = null;
+  let autoAbort = null;
   const unsubscribe = session.subscribe((event) => {
     lastActivity = Date.now();
+    // AUTO MODE runs its whole loop inside ONE turn, so the watchdog's "one streaming turn" ceiling used to span the
+    // run and killed whatever call was in flight at minute 20 (TICKET/65375, 17:48). Each model call gets its own clock.
+    if (event.type === "message_start" && event.message?.role === "assistant" && autoRunner?.running) liveness.restartClock?.();
     // per-session observability so a "stuck" chat can be diagnosed from the log
     if (event.type === "tool_execution_start") {
       toolsInFlight++;
@@ -1936,13 +2122,16 @@ async function startChat(ws, blob) {
         try { hub.send(JSON.stringify({ type: "error", message: silent })); } catch {}
       }
     }
-    remote?.onAgentEvent(event);
-    try {
-      const frame = JSON.stringify({ type: "agent_event", event });
-      hub.send(frame);
-      hub.noteTurnEvent(frame, event);
-      lastClientFrameAt = Date.now();
-    } catch {}
+    // AUTO MODE: a supervisor instruction is never displayed (the loop shows its status line as a note).
+    if (!isAutoInstructionEvent(event)) {
+      remote?.onAgentEvent(event);
+      try {
+        const frame = JSON.stringify({ type: "agent_event", event });
+        hub.send(frame);
+        hub.noteTurnEvent(frame, event);
+        lastClientFrameAt = Date.now();
+      } catch {}
+    }
     if (event.type === "agent_end" && blob.persist_history) {
       const last = session.messages
         .filter((m) => m.role === "assistant")
@@ -1958,34 +2147,26 @@ async function startChat(ws, blob) {
   // Each setter also RECORDS the choice, so the window reopens the way it was left. The
   // value stored is what the technician asked for, not what they were granted - see
   // window-memory.js rememberSwitch().
-  function sendWriteState() {
-    try {
-      hub.send(JSON.stringify({ type: "readonly_state", value: readonly }));
-      hub.send(JSON.stringify({ type: "write_tier_state", value: readonly ? "off" : writeTier, max: writeTierMax }));
-    } catch { /* socket gone */ }
+  // Set the tier (optionally without recording it as the technician's choice - a permission
+  // drop is not a choice). Clamps to the role ceiling and announces both the new frame and
+  // the legacy readonly_state for older windows.
+  function setWriteTier(tier, remember = true) {
+    let t = normalizeWriteTier(tier, "off");
+    if (!mutateAllowed) t = "off";
+    if (!tierAllows(writeTierMax, t)) t = writeTierMax;
+    writeTier = t;
+    readonly = t === "off";
+    if (remember) windowMemory.rememberWriteTier(agentId, t, blob.username || "");
+    try { hub.send(JSON.stringify({ type: "write_tier_state", value: writeTier, max: writeTierMax })); } catch {}
+    try { hub.send(JSON.stringify({ type: "readonly_state", value: readonly })); } catch {}
   }
-  function applyWriteTier(v) {
-    const want = String(v ?? "off").toLowerCase();
-    if (want === "off" || want === "none") {
-      readonly = true; writeTier = "off";
-    } else if (mutateAllowed) {
-      writeTier = clampWriteTier(want, writeTierMax);
-      readonly = writeTier === "off";
-    }
-    windowMemory.rememberSwitch(agentId, "write", !readonly, blob.username || "");
-    sendWriteState();
+  function applyWriteTier(tier) {
+    setWriteTier(tier, true);
+    log("write mode", agentId, sessionId, `${writeTierLabel(writeTier)} by ${blob.username || "?"}`);
   }
+  // Legacy boolean setter: true = read-only (off), false = write (up to the role ceiling).
   function applyReadonly(v) {
-    if (v) {
-      if (mutateAllowed) {
-        readonly = false;
-        if (writeTier === "off") writeTier = clampWriteTier(writeTierMax, writeTierMax);
-      }
-    } else {
-      readonly = true; writeTier = "off";
-    }
-    windowMemory.rememberSwitch(agentId, "write", !!v, blob.username || "");
-    sendWriteState();
+    applyWriteTier(v ? "off" : writeTierMax);
   }
   function applyAutoApprove(v) {
     autoApprove = !!v && !!blob.autoapprove_allowed;
@@ -2016,9 +2197,9 @@ async function startChat(ws, blob) {
         label: "Write mode",
         get allowed() { return mutateAllowed; },
         denied: "Your role is read-only on devices.",
-        get: () => !readonly,
-        set: (v) => applyReadonly(v),
-        on: "Pi may apply changes; each action still asks for approval unless Auto-approve is on.",
+        get: () => writeTier !== "off",
+        set: (v) => applyWriteTier(v ? writeTierMax : "off"),
+        on: `Pi may apply changes up to Write mode ${writeTierLabel(writeTierMax)}; each action still asks for approval unless Auto-approve is on.`,
         off: "Pi can look but not touch.",
       },
       approve: {
@@ -2057,6 +2238,15 @@ async function startChat(ws, blob) {
         denied: "Only a Super Admin holding this window can lift the credential guard.",
         run: (arg, who) => guardBypass.command(arg, hub?.presence?.owner?.display || who || blob.username || ""),
         state: () => (guardBypass.active() ? "lifted" : "on"),
+      },
+      auto: {
+        get allowed() { return isAutoGroup(groupState.current); },
+        // Not this chat's group: /auto is not a command here at all (hidden from /help, and the
+        // text goes to the model as it always did).
+        scope: "group",
+        denied: "Auto mode needs an agent group with a Diety (coding-auto).",
+        run: (arg) => (autoRunner ? autoRunner.command(arg) : "Auto mode is not ready yet."),
+        state: () => (isAutoGroup(groupState.current) ? (autoRunner?.state?.status || "ready") : ""),
       },
     },
     label: { get: () => sessionLabel, set: (v) => applyLabel(v) },
@@ -2110,9 +2300,9 @@ async function startChat(ws, blob) {
       // Echo the CURRENT state so the UI renders what is actually in force.
       auto_approve: autoApprove,
       read_only: readonly,
-      write_tier: readonly ? "off" : writeTier,
-      write_tier_max: writeTierMax,
       mutate_allowed: mutateAllowed,
+      write_tier: writeTier,
+      write_tier_max: writeTierMax,
       // Whether this operator's role may see the running cost meter.
       cost_visible: !!blob.cost_visible,
       // Auto-credential: same permission and same switch as the ticket chat.
@@ -2247,10 +2437,54 @@ async function startChat(ws, blob) {
     sessionId: () => sessionId,
     defaultTokens: () => summarizeDefault(groupState, blob, session),
   });
+  autoRunner = makeAutoRunner({
+    surface: "pi-chat",
+    ownerEmail: () => String(blob.user_email || ""),
+    ticket: () => null,
+    group: () => groupState.current,
+    session: () => session,
+    techSaid,
+    ask: autoAsk(groupState, rt),
+    // stopped / prompt are per turn: passed to afterTurn() by runPrompt.
+    stopped: () => false, prompt: async () => {},
+    pendingHuman: () => (queue.state().items || []).some((i) => i.status === "pending" && i.next),
+    resetBudget: () => watchdog.resetBudget(),
+    compact: autoCompactor({ session, rt, groupState, log, key: agentId, sessionId, costMeter, blob, setBusy: (v) => { compactBusy = v; } }),
+    escalate: async (level) => {
+      const r = await escalateOrchestrator(session, groupState.current, level, { rt, hub, log, key: agentId });
+      if (r && !r.unchanged) stripThinking(session, { log, key: agentId, why: "orchestrator seat changed" });
+      return r;
+    },
+    repair: async () => stripThinking(session, { log, key: agentId, why: "provider rejected a turn" }),
+    helpers: () => delegateSummary(groupState),
+    persist: (st) => sessionManager.appendCustomEntry("auto", st),
+    restore: () => lastAutoEntry(sessionManager),
+    // Auto mode's progress notes (the waiting-for-you report, the finish summary): shown in
+    // the window collapsed to their first line, and PERSISTED as a custom entry so a refresh
+    // or a second device still sees the report instead of losing it.
+    note: (text) => {
+      const t = SECRETS.redact(String(text ?? ""));
+      try { hub.send(JSON.stringify({ type: "system_note", text: t, collapsible: true })); } catch { /* window gone */ }
+      try { sessionManager.appendCustomEntry("auto_note", { text: t, collapsible: true }); } catch { /* history only */ }
+    },
+    email: (m) => trmm.sendEmail({ ...m, subject: SECRETS.redact(String(m.subject ?? "")), body: SECRETS.redact(String(m.body ?? "")), job_ref: `auto:${sessionId}`, actor_email: blob.user_email || undefined, actor_name: blob.user_display || blob.username || undefined }),
+    logTime: null,   // no ticket on the device chat
+    backups: backupMgr,
+    kick: (text) => !!queue.addTyped(text, null),
+    contextPct: () => { const w = Number((session.model || model)?.contextWindow || 0); const t = Number(costMeter?.contextTokens || 0); return w && t ? Math.round((t / w) * 100) : null; },
+    // Mid-phase compaction at the window's summarize threshold (the group's, unless overridden).
+    compactPct: () => { const w = Number((session.model || model)?.contextWindow || 0); const t = Number(autoCompact?.tokens || 0); return w && t ? Math.min(95, Math.round((t / w) * 100)) : null; },
+    // The $ cap counts everything this conversation spends: orchestrator, specialists, supervisor, judges.
+    sessionCost: () => Number(costMeter.snapshot().session_cost || 0),
+    // /auto cost "helpers": delegated specialists (the auto supervisor/judges are counted by the loop).
+    helperCost: () => (costMeter.snapshot().by_role || []).filter((r) => !/^(diety|supervisor|judge(-\d+)?)$/.test(String(r.role || ""))).reduce((a, r) => a + Number(r.cost || 0), 0),
+    redact: (t) => SECRETS.redact(String(t ?? "")),
+    log: (...a) => log(...a, agentId, sessionId),
+  });
   judge = makeJudge({
     groupState, techSaid, session: () => session,
     subject: () => (multi ? toolMachines.map((m) => m.label).join(" + ") : `device ${facts.hostname}`),
-    switches: () => `Write mode ${readonly ? "OFF" : "ON"}, Auto-approve ${autoApprove ? "ON" : "OFF"}`,
+    switches: () => `Write mode ${writeTierLabel(writeTier)}, Auto-approve ${autoApprove ? "ON" : "OFF"}`,
     admin: () => (blob.is_admin ? String(blob.username || "admin") : null),
     log, key: agentId, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
@@ -2261,7 +2495,7 @@ async function startChat(ws, blob) {
   authorizer = makeAuthorizer({
     groupState, techSaid, session: () => session, hd: toolsHd, ticketRef: "",
     subject: () => (multi ? toolMachines.map((m) => m.label).join(" + ") : `device ${facts.hostname}`),
-    switches: () => `Write mode ${readonly ? "OFF" : "ON"}, Auto-approve ${autoApprove ? "ON" : "OFF"}`,
+    switches: () => `Write mode ${writeTierLabel(writeTier)}, Auto-approve ${autoApprove ? "ON" : "OFF"}`,
     admin: () => (blob.is_admin ? String(blob.username || "admin") : null),
     log, key: agentId, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
@@ -2298,6 +2532,16 @@ async function startChat(ws, blob) {
   // One line of plain text that both surfaces must see. A switch flipped from a phone
   // has to appear in the browser transcript too: two people driving one machine on
   // different assumptions about Write mode is the failure this prevents.
+  // "/auto stop" (and status/approve/deny) typed WHILE the loop is working is answered at once by
+  // the window, not steered into the model's turn like other text. Idle: runPrompt handles it.
+  function autoCommandWhileBusy(text) {
+    // Not an auto group: "/auto ..." is ordinary text for the model, as before auto mode existed.
+    if (!running() || !isAutoGroup(groupState.current)) return false;
+    const typed = chatCmds.parse(text);
+    if (!typed || typed.cmd.name !== "auto") return false;
+    announce(chatCmds.run(typed, "browser").reply);
+    return true;
+  }
   function announce(text) {
     if (!text) return;
     // One frame. `mirrorBrowserFramesToPhone` puts the same line on the phone, so the
@@ -2319,7 +2563,6 @@ async function startChat(ws, blob) {
 
   async function runPrompt(text, images = [], origin = "browser", actor = null) {
     settler.cancel();                       // new work: the turn is not finished any more
-    queue?.noteRun?.(text, origin);          // so the window can show what is being worked on
     // WHOSE PROMPT THIS IS. Passed down from the socket that sent it (see actorOn), so a
     // shared window's history names the person who typed each line rather than whoever
     // opened the conversation.
@@ -2344,6 +2587,10 @@ async function startChat(ws, blob) {
       await compactCmd.run(text);
       return;
     }
+    // Working-on starts HERE, not at the top of runPrompt: a / command or /compact above
+    // returns without running a turn, so noting it early left the window's "Working on ..."
+    // line stuck on "/compact" until the bridge restarted (no agent_end ever cleared it).
+    queue?.noteRun?.(text, origin);          // so the window can show what is being worked on
     // A real prompt from a human while the queue is waiting on them IS the answer.
     if (origin !== "queue") queue.noteOperatorReply(text, who);
     // EVERY prompt that reaches the model goes in the conversation's history - typed,
@@ -2394,14 +2641,29 @@ async function startChat(ws, blob) {
         while (recovery.pending && !stopped()) {
           if (!(await recovery.run(session))) break;
         }
+        // CODING-AUTO: in an auto group the supervisor loop decides what happens after a stop,
+        // INSTEAD of the announce-and-stop push (never both). auto-loop.js.
+        const followUp = async (t) => {
+          await session.prompt(SECRETS.redact(t));
+          while (recovery.pending && !stopped()) { if (!(await recovery.run(session))) break; }
+        };
+        let autoRan = false;
+        const ac = new AbortController();
+        autoAbort = ac;
+        try {
+          autoRan = !stopped() && await autoRunner.afterTurn({ userText: SECRETS.redact(body), stopped, prompt: followUp, signal: ac.signal });
+        } catch (e) {
+          autoRan = true;
+          log("auto_error", agentId, sessionId, String(e?.message || e).slice(0, 300));
+          hub.send(JSON.stringify({ type: "error", message: `Auto mode stopped on an error: ${String(e?.message || e).slice(0, 300)}` }));
+        } finally {
+          if (autoAbort === ac) autoAbort = null;
+        }
         // "Stand by for the result" with no tool call: push it on (stall-continue.js).
-        await continueIfStalled({
+        if (!autoRan) await continueIfStalled({
           session, log, key: agentId, sessionId: () => sessionId, stopped,
           notify: (t) => hub.send(JSON.stringify({ type: "system_note", text: t })),
-          prompt: async (t) => {
-            await session.prompt(SECRETS.redact(t));
-            while (recovery.pending && !stopped()) { if (!(await recovery.run(session))) break; }
-          },
+          prompt: followUp,
         });
         // A STEER THAT ARRIVED TOO LATE TO BE READ. The SDK polls for steering after every
         // step, including the final answer - but one that lands after the last poll and
@@ -2425,6 +2687,10 @@ async function startChat(ws, blob) {
       turnDepth = Math.max(0, turnDepth - 1);
       sendRunState(true);
       reportRunCost();
+      // The settle timer that agent_end armed gave up if this turn was still counted as running
+      // (coding-auto runs its whole loop inside one turn), so arm it again now the count is down.
+      // Without this the window's "Working on ..." line never clears after an auto run.
+      settler.schedule();
     }
   }
 
@@ -2486,6 +2752,7 @@ async function startChat(ws, blob) {
           });
           break;
         case "prompt": {
+          if (autoCommandWhileBusy(String(msg.message || ""))) break;
           // Screenshots and log files dropped on the composer. Images ride the same path
           // a phone photo already uses; text files are inlined into the prompt.
           //
@@ -2523,6 +2790,7 @@ async function startChat(ws, blob) {
           break;
         }
         case "steer": {
+          if (autoCommandWhileBusy(String(msg.message || ""))) break;
           const att = await takeAttachments(msg);
           const text = composePrompt(msg.message, att.text);
           if (!text && !att.images.length) break;
@@ -2544,6 +2812,7 @@ async function startChat(ws, blob) {
         }
         case "abort":
           lastAbortAt = Date.now();
+          try { autoAbort?.abort(); } catch { /* already */ }
           queue.noteAbort(who);
           await session.abort();
           sendRunState(true);
@@ -2572,14 +2841,16 @@ async function startChat(ws, blob) {
         case "set_auto_summarize_tokens":
           autoCompact?.setTokens(msg.value, who?.user || blob.username || "");
           break;
-        case "set_readonly":
-          // operator toggles read-only <-> write; only honored if the role can write
-          applyReadonly(!msg.value);
+        case "set_write_tier":
+          // operator picks a write tier; the setter clamps it to the role's ceiling, so a
+          // socket asking for "full" on a Config role gets Config (never an escalation).
+          applyWriteTier(msg.value);
           announce(chatCmds.describe("write"));
           break;
-        case "set_write_tier":
-          applyWriteTier(msg.value);
-          announce(`Write mode: ${!readonly ? writeTier : "off"}`);
+        case "set_readonly":
+          // legacy boolean toggle; only honored if the role can write
+          applyReadonly(!msg.value);
+          announce(chatCmds.describe("write"));
           break;
         case "set_label": {
           // Trimmed and capped, because this is a label rather than a note and it has to
@@ -2760,14 +3031,16 @@ async function startDecisionChat(ws, blob) {
       prior.map((m) => `${m.role === "assistant" ? "PI" : "TECH"}: ${String(m.content || "").slice(0, 1200)}`).join("\n") + "\n"
     : "";
 
-  // Controls (mirror the device chat): Write mode, Auto-approve, Allow customer email.
+  // Controls (mirror the device chat): Write mode tier, Auto-approve, Allow customer email.
   let mutateAllowed = blob.mutate_allowed !== false;
+  let writeTierMax = normalizeWriteTier(blob.write_tier_max ?? (mutateAllowed ? "full" : "off"));
+  if (!mutateAllowed) writeTierMax = "off";
   // Same as the device chat: the state this TICKET window was left in, permission-checked.
   const switches = windowMemory.chooseSwitches(histKey, blob);
-  let readonly = switches.readonly;
-  if (!mutateAllowed) readonly = true;
-  let writeTierMax = writeTierMaxFor(blob, mutateAllowed);
-  let writeTier = readonly ? "off" : clampWriteTier(writeTierMax, writeTierMax);
+  let writeTier = normalizeWriteTier(switches.writeTier || (switches.readonly ? "off" : writeTierMax));
+  if (!tierAllows(writeTierMax, writeTier)) writeTier = writeTierMax;
+  if (!mutateAllowed) writeTier = "off";
+  let readonly = writeTier === "off";
   let autoapproveAllowed = !!blob.autoapprove_allowed;
   // Same remembered-choice rule as the device chat (see above).
   let autoApprove = switches.autoApprove;
@@ -2941,6 +3214,15 @@ async function startDecisionChat(ws, blob) {
     prompt: (ask) => requestApproval(ask),
     log, key: histKey, sessionId: () => sessionId,
   });
+  // AUTO-TOTP (owner, 2026-12-27): using a live code is its own decision - Auto-credential
+  // never covers it. Auto-TOTP ON + the role permission uses the code without asking;
+  // every other case asks the technician for THAT code.
+  const totpGate = makeTotpGate({
+    isOn: () => autoTotp,
+    allowed: () => autocredentialAllowed,
+    prompt: (ask) => requestApproval(ask),
+    log, key: histKey, sessionId: () => sessionId,
+  });
 
   // The judge (judge.js). null until the session exists; no judge in the group = no-op.
   let judge = null;
@@ -2977,11 +3259,9 @@ async function startDecisionChat(ws, blob) {
       return { ok: await requestApproval(summary + judgeLine(v)) };
     }
     // CREDENTIALS. One policy for both chat surfaces - see makeCredentialGate() above.
+    // A TOTP code is NOT a stored login: its own policy (Auto-TOTP), never Auto-credential.
     if (kind === "secret") {
-      if (opts.totp && autoTotp && autocredentialAllowed) {
-        log("totp code read auto-permitted (Auto-TOTP)", histKey, sessionId, String(summary).slice(0, 160));
-        return { ok: true, privileged: false };
-      }
+      if (opts.totp) return totpGate(summary);
       return credentialGate(summary, opts);
     }
     // RECORDING a credential / IT Notebook row. Two routes in, no toggle past.
@@ -3146,7 +3426,8 @@ async function startDecisionChat(ws, blob) {
     helpdeskCode: blob.helpdesk_code || "",
     ticketRef,
     leadRef,
-    gate: (kind, summary) => gate(kind, summary),
+    writeTier: () => writeTier,
+    gate: (kind, summary, opts) => gate(kind, summary, opts),
     // A human is driving this surface by definition, so their ticket work is credited to
     // them rather than to the bot that typed it.
     creditActor: blob.username || "",
@@ -3157,6 +3438,7 @@ async function startDecisionChat(ws, blob) {
     // classes at all, so those operations are not even advertised to the model.
     surface: isCrm ? "discovery" : "decision_chat",
     globalKnowledgeAuthorisation: () => globalKBAuthorisation(techSaid),
+    totpGate,
     operatorPolicy: blob.operator || null,
     operatorActor: blob.username || "",
     actorEmail: blob.user_email || "",
@@ -3165,6 +3447,8 @@ async function startDecisionChat(ws, blob) {
     salesCode: blob.sales_code || "",
     salesApi: blob.sales_api || blob.helpdesk_api || null,
   });
+  // CODING-AUTO SESSION BACKUPS: see the device chat. Captured before any wrapper.
+  const backupRun = isAutoGroup(groupState.current) ? rawRunner(tools, "run_device_command") : null;
   routeCodeToCoder(tools, groupState);
   routeWebToResearcher(tools, groupState);
   let authorizer = null;
@@ -3174,8 +3458,10 @@ async function startDecisionChat(ws, blob) {
   // judge already reviews every action. consultOnBlocked() below is the one trigger.
   const credentialDeviceGate = (summary) => gate("device", summary);
   tools.push(credentialCommandTool({
-    hd, authorizerRef, mutatingMatch: toolsMutatingMatch, ticketRef: ticketRef || leadRef || "", guardBypass,
-    deviceGate: credentialDeviceGate,
+    hd, authorizerRef, mutatingMatch: toolsMutatingMatch,
+    mutationTier: toolsMutationTier, writeTier: () => writeTier,
+    ticketRef: ticketRef || leadRef || "", guardBypass,
+    deviceGate: (summary) => gate("device", summary),
     secretGate: (summary, opts) => gate("secret", summary, opts),
   }));
   tools.push(loginInfoCommandTool({
@@ -3184,6 +3470,40 @@ async function startDecisionChat(ws, blob) {
     log: (...a) => log(...a, histKey, "-"),
   }));
   consultOnBlocked(tools, authorizerRef);
+  let backupMgr = null;
+  if (backupRun && hd) {
+    backupMgr = makeBackupManager({
+      sessionId: () => sessionId,
+      ticket: () => (isCrm ? null : ticketRef || null),
+      group: () => groupState.current,
+      persist: (l) => sessionManager.appendCustomEntry("auto-backups", l),
+      restore: () => lastAutoEntry(sessionManager, "auto-backups"),
+      resolve: (p) => {
+        const id = String(p.agent_id || "").trim();
+        const os = String(p.os || "").trim().toLowerCase();
+        if (!id) throw new Error("agent_id is required (find_devices gives it)");
+        if (os !== "linux" && os !== "windows") throw new Error("os is required: linux or windows");
+        const host = String(p.hostname || "").trim();
+        return { target: `trmm:${host || id}`, agent_id: id, host, os, machine: "" };
+      },
+      runTool: async (t, script) => toolText(await backupRun(`session-backup-${randomUUID()}`, {
+        agent_id: t.agent_id, shell: t.os === "windows" ? "powershell" : "bash", command: script, timeout: 900,
+      })),
+      runDirect: async (t, script) => {
+        if (!backupMgr?.isGenerated(script)) throw new Error("runDirect refused: not a script generated by auto-backup.js");
+        log("auto_backup_direct", histKey, sessionId, t.target, String(script).split("\n").find((l) => l.includes("PI_AUTO_BACKUP_SCRIPT")) || "");
+        const out = await trmm.sendCmd(t.agent_id, { shell: t.os === "windows" ? "powershell" : "bash", cmd: script, timeout: 900 });
+        return typeof out === "string" ? out : JSON.stringify(out);
+      },
+      note: (text) => { try { hub.send(JSON.stringify({ type: "system_note", text: SECRETS.redact(String(text ?? "")) })); } catch { /* window gone */ } },
+      // Internal note on the ticket (never a customer reply), so another person can find and restore them.
+      ticketNote: hd.operations?.add_note && !isCrm ? (message) => hd.operations.add_note({ ticket: ticketRef, message: SECRETS.redact(message) }) : null,
+      canMutate: () => tierAllows(writeTier, "config"),
+      log: (...a) => log(...a, histKey),
+    });
+    backupMgr.guard(tools, { ticketChat: true });
+    tools.push(backupMgr.tool({ ticketChat: true }));
+  }
   if (!hd) { ws.send(JSON.stringify({ type: "error", message: `helpdesk.js failed to load: ${hdError}` })); ws.close(); return; }
 
   // LAZY CAPABILITIES (context trim, owner 2026-09-27 - see lazy-capabilities.js and
@@ -3197,9 +3517,10 @@ async function startDecisionChat(ws, blob) {
     capabilities: {
       desktop: {
         summary: `LAST RESORT - drive the Operator workstation${operatorHosts.length ? ` (${operatorHosts.join(", ")})` : ""} ` +
-          `with an InPrivate browser: an MFA sign-in, or a website-only vendor console with NO cli/API route. ` +
-          `Never for Microsoft 365 admin work (use run_script_with_credential + Connect-ExchangeOnline / Connect-MgGraph ` +
-          `on an RMM agent instead - the bridge refuses the portal hosts).`,
+          `with an InPrivate browser: a sign-in whose account has NO TOTP row in the vault, or a website-only ` +
+          `vendor console with NO cli/API route. Never for Microsoft 365 admin work (use run_script_with_credential ` +
+          `+ Connect-PiM365 / Connect-PiM365Mfa - pass totp: '<vault row>' so password + TOTP sign in inside PowerShell ` +
+          `with no desktop - the bridge refuses the portal hosts).`,
         tools: byName((n) => n.startsWith("operator_")),
         instructions: () => operatorPromptSection(blob.operator),
       },
@@ -3292,6 +3613,8 @@ async function startDecisionChat(ws, blob) {
       procedureSection(blob) +
       // Desktop instructions arrive with load_capability("desktop") when that capability exists.
       (lazyOn("desktop") ? "" : operatorPromptSection(blob.operator)) +
+      localBrowserPromptSection() +
+      writeModePromptNotice(mutateAllowed, writeTier) +
       queuePromptSection()
     );
   }
@@ -3313,8 +3636,9 @@ async function startDecisionChat(ws, blob) {
       `- Client: ${ctx.client || "(unknown)"}\n- Affected device: ${ctx.affected_device || "(unknown)"}\n` +
       `- Classification: ${ctx.classification || ""}\n- Summary: ${ctx.summary || ""}\n` +
       (blob.question ? `- Your original question for the tech: ${blob.question}\n` : "") +
-      `\nControls the tech sets in this window: Write mode (DEVICE changes only), Auto-approve (skip prompts), Allow customer email. When not auto-approved, disruptive device commands pop an approval to the tech; non-disruptive diagnostics run freely.\n` +
+      `\nControls the tech sets in this window: Write mode tier (OFF / TEMP / CONFIG / FULL - DEVICE changes only), Auto-approve (skip prompts), Allow customer email. When not auto-approved, disruptive device commands pop an approval to the tech; non-disruptive diagnostics run freely.\n` +
       `TICKET actions are NOT limited by Write mode - replying, noting, and closing/cancelling this ticket are available in read-only too. Customer replies and closing ALWAYS ask the tech to confirm (Auto-approve never skips those two). So if the tech tells you to close the ticket when you are done, do it: call the close operation and confirm at the prompt - do not tell them to switch modes first.\n` +
+      writeModePromptNotice(mutateAllowed, writeTier) +
       priorText + `\n` +
             (String(blob.decision_prompt || "").trim() || DEFAULT_DECISION_POLICY) +
       TECH_REPORT_POLICY +
@@ -3352,6 +3676,8 @@ async function startDecisionChat(ws, blob) {
   // summarizes - it must not RUN until the summary is done). See the compactCmd wrapper below.
   let compactBusy = false;
   const queue = makePromptQueue({
+    singleQuestion: () => isAutoGroup(groupState.current),
+    noQuestions: () => isProjectGroup(groupState.current),
     scopeKey: histKey,
     send: (frame) => { try { hub.send(JSON.stringify(frame)); } catch { /* socket gone */ } },
     log,
@@ -3455,18 +3781,21 @@ async function startDecisionChat(ws, blob) {
   // than silently turning something on.
   hub.applyCaps = (perms = {}, granted = [], state = {}, reason = "grant") => {
     if (typeof perms.mutate_allowed === "boolean") mutateAllowed = perms.mutate_allowed;
-    if (typeof perms.write_tier_max === "string") writeTierMax = writeTierMaxFor({ write_tier_max: perms.write_tier_max }, mutateAllowed);
+    if (typeof perms.write_tier_max === "string") writeTierMax = normalizeWriteTier(perms.write_tier_max);
+    if (!mutateAllowed) writeTierMax = "off";
     if (typeof perms.autoapprove_allowed === "boolean") autoapproveAllowed = perms.autoapprove_allowed;
     if (typeof perms.autocredential_allowed === "boolean") autocredentialAllowed = perms.autocredential_allowed;
     if (typeof perms.autototp_allowed === "boolean") autototpAllowed = perms.autototp_allowed;
-    // A switch the (new) driver may not hold goes OFF - without recording it as their choice.
-    if (!mutateAllowed && !readonly) { readonly = true; writeTier = "off"; sendWriteState(); }
+    // A switch the (new) driver may not hold is clamped - without recording it as their choice.
+    if (!tierAllows(writeTierMax, writeTier)) setWriteTier(writeTierMax, false);
+    if (!mutateAllowed && writeTier !== "off") setWriteTier("off", false);
     if (!autoapproveAllowed && autoApprove) { autoApprove = false; try { hub.send(JSON.stringify({ type: "autoapprove_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoCredential) { autoCredential = false; try { hub.send(JSON.stringify({ type: "autocredential_state", value: false })); } catch {} }
     if (!autocredentialAllowed && autoTotp) { autoTotp = false; try { hub.send(JSON.stringify({ type: "autototp_state", value: false })); } catch {} }
     // Flip the switch itself, on the technician's behalf (see the device chat). This is what
     // makes "enable it for them" work without the admin taking the seat.
-    if (typeof state.write === "boolean" && mutateAllowed) applyReadonly(state.write);
+    if (typeof state.write_tier === "string" && mutateAllowed) applyWriteTier(state.write_tier);
+    else if (typeof state.write === "boolean" && mutateAllowed) applyReadonly(state.write);
     if (typeof state.autoapprove === "boolean" && autoapproveAllowed) applyAutoApprove(state.autoapprove);
     if (typeof state.autocredential === "boolean" && autocredentialAllowed) applyAutoCredential(state.autocredential);
     if (typeof state.autototp === "boolean" && autototpAllowed) applyAutoTotp(state.autototp);
@@ -3476,7 +3805,8 @@ async function startDecisionChat(ws, blob) {
     hub.send(JSON.stringify({
       type: "perms",
       mutate_allowed: mutateAllowed,
-      write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
+      write_tier_max: writeTierMax,
+      write_tier: writeTier,
       autoapprove_allowed: autoapproveAllowed,
       autocredential_allowed: autocredentialAllowed,
       autototp_allowed: autototpAllowed,
@@ -3491,6 +3821,7 @@ async function startDecisionChat(ws, blob) {
     const q = p.perms || {};
     hub.applyCaps({
       mutate_allowed: q.mutate_allowed !== false,
+      write_tier_max: q.write_tier_max,
       autoapprove_allowed: !!q.autoapprove_allowed,
       autocredential_allowed: !!q.autocredential_allowed,
       autototp_allowed: q.autototp_allowed !== undefined ? !!q.autototp_allowed : !!q.autocredential_allowed,
@@ -3518,6 +3849,18 @@ async function startDecisionChat(ws, blob) {
       }
     } catch { /* stage is decoration; never break the chat over it */ }
   };
+  // SESSION BACKUPS, TICKET-CLOSE SWEEP: every 30 min while this chat is live, a closed/done ticket
+  // deletes this session's backups - ONLY when get_ticket_stages sends is_close/fold true. A stage
+  // that only LOOKS closed by its name is reported ("run /auto release"), never purged (isClosedStage).
+  // TODO(auto-backup): ledgers of sessions that are no longer live are not swept - that needs a
+  // bridge-wide sweep over session files with a helpdesk handle outside a chat.
+  const backupSweep = backupMgr && !isCrm && ticketRef && hd.operations.get_ticket_stages
+    ? setInterval(() => {
+      backupMgr.sweep(async (ref) => { const r = await hd.operations.get_ticket_stages({ refs: [ref] }); return r ? r[ref] || null : null; })
+        .catch((e) => log("auto_backup_sweep_error", histKey, sessionId, String(e?.message || e).slice(0, 200)));
+    }, SWEEP_MS)
+    : null;
+  backupSweep?.unref?.();
   queue.attach(sessionId, latestId);
   queue.backfillPrompts(transcriptPrompts(sessionManager));
   // Same technician-set label as the device chat (see the note there).
@@ -3589,6 +3932,10 @@ async function startDecisionChat(ws, blob) {
     ticketRef,
     parentMeter: costMeter,
   };
+  // Same live specialist-view feed as the device chat.
+  groupState.onWorker = (ev) => {
+    try { hub.send(JSON.stringify({ type: "worker_event", ...ev })); } catch { /* socket gone */ }
+  };
   // Desktop work already in this ticket chat counts too (see seedDesktopFromTranscript) - the
   // counter is rebuilt with the session, so without this a resumed chat reports $0.00 of desktop.
   seedDesktop(sessionManager?.getBranch?.() || [], costMeter, log, histKey);
@@ -3605,8 +3952,16 @@ async function startDecisionChat(ws, blob) {
     onUnrecovered: (why) => hub.send(JSON.stringify({ type: "error", message: apiErrorMessage(why) })),
   });
   let autoCompact = null;
+  // CODING-AUTO loop (auto-loop.js). Declared HERE, before anything assigns or reads it (a later
+  // `let` is a temporal-dead-zone ReferenceError for every group). autoAbort: the running loop's
+  // abort controller, fired by Stop.
+  let autoRunner = null;
+  let autoAbort = null;
   const unsubscribe = session.subscribe((event) => {
     lastActivity = Date.now();
+    // AUTO MODE runs its whole loop inside ONE turn, so the watchdog's "one streaming turn" ceiling used to span the
+    // run and killed whatever call was in flight at minute 20 (TICKET/65375, 17:48). Each model call gets its own clock.
+    if (event.type === "message_start" && event.message?.role === "assistant" && autoRunner?.running) liveness.restartClock?.();
     if (event.type === "tool_execution_start") {
       toolsInFlight++;
       work.toolCall();
@@ -3708,12 +4063,15 @@ async function startDecisionChat(ws, blob) {
         try { hub.send(JSON.stringify({ type: "error", message: silent })); } catch {}
       }
     }
-    remote?.onAgentEvent(event);
-    try {
-      const frame = JSON.stringify({ type: "agent_event", event });
-      hub.send(frame);
-      hub.noteTurnEvent(frame, event);
-    } catch {}
+    // AUTO MODE: a supervisor instruction is never displayed - see the device chat.
+    if (!isAutoInstructionEvent(event)) {
+      remote?.onAgentEvent(event);
+      try {
+        const frame = JSON.stringify({ type: "agent_event", event });
+        hub.send(frame);
+        hub.noteTurnEvent(frame, event);
+      } catch {}
+    }
   });
 
   watchdog = makeTurnWatchdog({
@@ -3771,10 +4129,110 @@ async function startDecisionChat(ws, blob) {
     sessionId: () => sessionId,
     defaultTokens: () => summarizeDefault(groupState, blob, session),
   });
+  // The ORIGINAL REQUEST of a ticket chat: the ticket (subject, description, latest customer
+  // message - whichever the RMM sent; today it sends triage's summary) + the tech's first message.
+  // PROJECT MODE: THE TICKET ITSELF IS THE BRIEF. Until v1.9 the "original request" was whatever the RMM sent with
+  // the window - triage's one-paragraph summary - so the contract for TICKET/65375 was built from 60 words while the
+  // technician's full specification sat on the ticket ("I gave it enough details"). Read once per chat, on demand.
+  let ticketBrief = null;
+  async function loadTicketBrief() {
+    if (ticketBrief !== null || isCrm || !ticketRef || !hd?.operations?.get_ticket) return ticketBrief || "";
+    ticketBrief = "";
+    try {
+      const g = await hd.operations.get_ticket({ ticket: ticketRef });
+      const t = g?.ticket || {};
+      const plain = (x) => String(x || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+        .replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+      // People's messages only: the bridge's own notes (triage, "session started", this chat's link) are not the brief.
+      const said = (g?.messages || []).map((m) => ({ who: String(m?.author || "").trim(), text: plain(m?.text) }))
+        .filter((m) => m.text.length > 40 && !/Pi\.dev AI|AI assistant \u2014 session started|Helpdesk Ticket created/i.test(m.text) && !/BlueCloud-API/i.test(m.who))
+        .slice(-6).map((m) => `- ${m.who || "someone"}: ${m.text.slice(0, 1500)}`);
+      ticketBrief = SECRETS.redact([
+        t.email_subject ? `Subject: ${plain(t.email_subject).slice(0, 300)}` : "",
+        t.partner_company_name ? `Customer: ${plain(t.partner_company_name).slice(0, 200)}` : "",
+        t.description ? `TICKET TEXT (the specification, in the requester's own words):\n${plain(t.description).slice(0, 8000)}` : "",
+        said.length ? `MESSAGES ON THE TICKET:\n${said.join("\n")}` : "",
+      ].filter(Boolean).join("\n"));
+      log("auto_ticket_brief", histKey, sessionId, `${ticketBrief.length} chars`);
+    } catch (e) {
+      log("auto_ticket_brief_error", histKey, sessionId, String(e?.message || e).slice(0, 200));
+    }
+    return ticketBrief;
+  }
+  function autoTicketRequest(techText) {
+    if (isCrm) {
+      const o = ctx.opportunity || {};
+      return `OPPORTUNITY ${leadRef}: ${o.name || ""}\n${o.description ? `Brief: ${String(o.description).slice(0, 4000)}\n` : ""}TECHNICIAN: ${techText}`;
+    }
+    const latest = ctx.latest_customer_message || ctx.last_customer_message || "";
+    if (ticketBrief && isProjectGroup(groupState.current)) {
+      return [`TICKET ${ticketRef}`, ticketBrief, ctx.subject || ctx.summary ? `Triage summary: ${String(ctx.subject || ctx.summary).slice(0, 1500)}` : "",
+        latest ? `Latest customer message: ${String(latest).slice(0, 3000)}` : "", `TECHNICIAN: ${techText}`].filter(Boolean).join("\n");
+    }
+    return [
+      `TICKET ${ticketRef}: ${ctx.subject || ctx.summary || ""}`,
+      ctx.description ? `Description: ${String(ctx.description).slice(0, 4000)}` : "",
+      latest ? `Latest customer message: ${String(latest).slice(0, 3000)}` : "",
+      `TECHNICIAN: ${techText}`,
+    ].filter(Boolean).join("\n");
+  }
+  function autoTicketContext() {
+    return isCrm ? { client: ctx.client || "" } : {
+      client: ctx.client || "", affected_device: ctx.affected_device || "", classification: ctx.classification || "",
+      triage_question: String(blob.question || "").slice(0, 1500),
+    };
+  }
+  autoRunner = makeAutoRunner({
+    surface: "ai-decision",
+    ownerEmail: () => String(blob.user_email || ""),
+    // Customer replies stay behind the ticket chat's own reply gate; auto mode never claims permission.
+    ticket: () => (isCrm ? null : { name: ticketRef, may_reply: false }),
+    group: () => groupState.current,
+    session: () => session,
+    techSaid,
+    ask: autoAsk(groupState, rt),
+    stopped: () => false, prompt: async () => {},
+    pendingHuman: () => (queue.state().items || []).some((i) => i.status === "pending" && i.next),
+    resetBudget: () => watchdog.resetBudget(),
+    compact: autoCompactor({ session, rt, groupState, log, key: histKey, sessionId, costMeter, blob, setBusy: (v) => { compactBusy = v; } }),
+    escalate: async (level) => {
+      const r = await escalateOrchestrator(session, groupState.current, level, { rt, hub, log, key: histKey });
+      if (r && !r.unchanged) stripThinking(session, { log, key: histKey, why: "orchestrator seat changed" });
+      return r;
+    },
+    repair: async () => stripThinking(session, { log, key: histKey, why: "provider rejected a turn" }),
+    helpers: () => delegateSummary(groupState),
+    persist: (st) => sessionManager.appendCustomEntry("auto", st),
+    restore: () => lastAutoEntry(sessionManager),
+    // Auto mode's progress notes (the waiting-for-you report, the finish summary): shown in
+    // the window collapsed to their first line, and PERSISTED as a custom entry so a refresh
+    // or a second device still sees the report instead of losing it.
+    note: (text) => {
+      const t = SECRETS.redact(String(text ?? ""));
+      try { hub.send(JSON.stringify({ type: "system_note", text: t, collapsible: true })); } catch { /* window gone */ }
+      try { sessionManager.appendCustomEntry("auto_note", { text: t, collapsible: true }); } catch { /* history only */ }
+    },
+    email: (m) => trmm.sendEmail({ ...m, subject: SECRETS.redact(String(m.subject ?? "")), body: SECRETS.redact(String(m.body ?? "")), job_ref: `auto:${subjectRef || sessionId}`, actor_email: blob.user_email || undefined, actor_name: blob.user_display || blob.username || undefined }),
+    // TODO(auto): a real ticket timesheet line (account.analytic.line) has no bridge path yet.
+    // The live work recorder is the only existing time record here: keep its burst open over
+    // the loop's work, and say so.
+    logTime: async () => { work.activity(); return "Time: recorded in the AI work ledger for this ticket (no timesheet line is written by auto mode yet)."; },
+    backups: backupMgr,
+    kick: (text) => !!queue.addTyped(text, null),
+    contextPct: () => { const w = Number((session.model || model)?.contextWindow || 0); const t = Number(costMeter?.contextTokens || 0); return w && t ? Math.round((t / w) * 100) : null; },
+    // Mid-phase compaction at the window's summarize threshold (the group's, unless overridden).
+    compactPct: () => { const w = Number((session.model || model)?.contextWindow || 0); const t = Number(autoCompact?.tokens || 0); return w && t ? Math.min(95, Math.round((t / w) * 100)) : null; },
+    // The $ cap counts everything this conversation spends: orchestrator, specialists, supervisor, judges.
+    sessionCost: () => Number(costMeter.snapshot().session_cost || 0),
+    // /auto cost "helpers": delegated specialists (the auto supervisor/judges are counted by the loop).
+    helperCost: () => (costMeter.snapshot().by_role || []).filter((r) => !/^(diety|supervisor|judge(-\d+)?)$/.test(String(r.role || ""))).reduce((a, r) => a + Number(r.cost || 0), 0),
+    redact: (t) => SECRETS.redact(String(t ?? "")),
+    log: (...a) => log(...a, histKey, sessionId),
+  });
   judge = makeJudge({
     groupState, techSaid, session: () => session,
     subject: () => `ticket ${ticketRef || leadRef || histKey}`,
-    switches: () => `Write mode ${readonly ? "OFF" : "ON"}, Auto-approve ${autoApprove ? "ON" : "OFF"}, Customer email ${allowEmail ? "ON" : "OFF"}`,
+    switches: () => `Write mode ${writeTierLabel(writeTier)}, Auto-approve ${autoApprove ? "ON" : "OFF"}, Customer email ${allowEmail ? "ON" : "OFF"}`,
     admin: () => (blob.is_admin ? String(blob.username || "admin") : null),
     log, key: histKey, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
@@ -3785,7 +4243,7 @@ async function startDecisionChat(ws, blob) {
   authorizer = makeAuthorizer({
     groupState, techSaid, session: () => session, hd, ticketRef: ticketRef || "",
     subject: () => `ticket ${ticketRef || leadRef || histKey}`,
-    switches: () => `Write mode ${readonly ? "OFF" : "ON"}, Auto-approve ${autoApprove ? "ON" : "OFF"}, Customer email ${allowEmail ? "ON" : "OFF"}`,
+    switches: () => `Write mode ${writeTierLabel(writeTier)}, Auto-approve ${autoApprove ? "ON" : "OFF"}, Customer email ${allowEmail ? "ON" : "OFF"}`,
     admin: () => (blob.is_admin ? String(blob.username || "admin") : null),
     log, key: histKey, sessionId: () => sessionId,
     send: (frame) => hub.send(JSON.stringify(frame)),
@@ -3794,34 +4252,22 @@ async function startDecisionChat(ws, blob) {
   // See the device chat: one setter per switch, shared by the socket frames and the
   // typed commands, each one announcing so both surfaces stay in step.
   // Each setter records the choice too - see the device chat's note.
-  function sendWriteState() {
-    try {
-      hub.send(JSON.stringify({ type: "readonly_state", value: readonly }));
-      hub.send(JSON.stringify({ type: "write_tier_state", value: readonly ? "off" : writeTier, max: writeTierMax }));
-    } catch { /* socket gone */ }
+  function setWriteTier(tier, remember = true) {
+    let t = normalizeWriteTier(tier, "off");
+    if (!mutateAllowed) t = "off";
+    if (!tierAllows(writeTierMax, t)) t = writeTierMax;
+    writeTier = t;
+    readonly = t === "off";
+    if (remember) windowMemory.rememberWriteTier(histKey, t, blob.username || "");
+    try { hub.send(JSON.stringify({ type: "write_tier_state", value: writeTier, max: writeTierMax })); } catch {}
+    try { hub.send(JSON.stringify({ type: "readonly_state", value: readonly })); } catch {}
   }
-  function applyWriteTier(v) {
-    const want = String(v ?? "off").toLowerCase();
-    if (want === "off" || want === "none") {
-      readonly = true; writeTier = "off";
-    } else if (mutateAllowed) {
-      writeTier = clampWriteTier(want, writeTierMax);
-      readonly = writeTier === "off";
-    }
-    windowMemory.rememberSwitch(histKey, "write", !readonly, blob.username || "");
-    sendWriteState();
+  function applyWriteTier(tier) {
+    setWriteTier(tier, true);
+    log("write mode", histKey, sessionId, `${writeTierLabel(writeTier)} by ${blob.username || "?"}`);
   }
   function applyReadonly(v) {
-    if (v) {
-      if (mutateAllowed) {
-        readonly = false;
-        if (writeTier === "off") writeTier = clampWriteTier(writeTierMax, writeTierMax);
-      }
-    } else {
-      readonly = true; writeTier = "off";
-    }
-    windowMemory.rememberSwitch(histKey, "write", !!v, blob.username || "");
-    sendWriteState();
+    applyWriteTier(v ? "off" : writeTierMax);
   }
   function applyAutoApprove(v) {
     autoApprove = !!v && autoapproveAllowed;
@@ -3861,9 +4307,9 @@ async function startDecisionChat(ws, blob) {
         label: "Write mode",
         get allowed() { return mutateAllowed; },
         denied: "Your role is read-only on devices.",
-        get: () => !readonly,
-        set: (v) => applyReadonly(v),
-        on: "Pi may apply changes; each action still asks for approval unless Auto-approve is on.",
+        get: () => writeTier !== "off",
+        set: (v) => applyWriteTier(v ? writeTierMax : "off"),
+        on: `Pi may apply changes up to Write mode ${writeTierLabel(writeTierMax)}; each action still asks for approval unless Auto-approve is on.`,
         off: "Pi can look but not touch.",
       },
       approve: {
@@ -3920,6 +4366,15 @@ async function startDecisionChat(ws, blob) {
         run: (arg, who) => guardBypass.command(arg, hub?.presence?.owner?.display || who || blob.username || ""),
         state: () => (guardBypass.active() ? "lifted" : "on"),
       },
+      auto: {
+        get allowed() { return isAutoGroup(groupState.current); },
+        // Not this chat's group: /auto is not a command here at all (hidden from /help, and the
+        // text goes to the model as it always did).
+        scope: "group",
+        denied: "Auto mode needs an agent group with a Diety (coding-auto).",
+        run: (arg) => (autoRunner ? autoRunner.command(arg) : "Auto mode is not ready yet."),
+        state: () => (isAutoGroup(groupState.current) ? (autoRunner?.state?.status || "ready") : ""),
+      },
     },
     label: { get: () => sessionLabel, set: (v) => applyLabel(v) },
     info: () => ({
@@ -3951,8 +4406,8 @@ async function startDecisionChat(ws, blob) {
     agent_group: publicReady(groupState.current),
     agent_groups: blob.agent_groups || [],
     require_approval: true, autoapprove_allowed: autoapproveAllowed, auto_approve: autoApprove,
-    read_only: readonly, write_tier: readonly ? "off" : writeTier, write_tier_max: writeTierMax,
-    mutate_allowed: mutateAllowed,
+    read_only: readonly, mutate_allowed: mutateAllowed,
+    write_tier: writeTier, write_tier_max: writeTierMax,
     allow_email: allowEmail,
     autocredential_allowed: autocredentialAllowed, auto_credential: autoCredential,
     autototp_allowed: autototpAllowed, auto_totp: autoTotp,
@@ -4011,6 +4466,16 @@ async function startDecisionChat(ws, blob) {
   // surface it also means a message sent from a phone claims the ticket for that
   // technician exactly as typing it at the desk would.
   // See the device chat: one line both surfaces must see.
+  // "/auto stop" (and status/approve/deny) typed WHILE the loop is working is answered at once by
+  // the window, not steered into the model's turn like other text. Idle: runPrompt handles it.
+  function autoCommandWhileBusy(text) {
+    // Not an auto group: "/auto ..." is ordinary text for the model, as before auto mode existed.
+    if (!running() || !isAutoGroup(groupState.current)) return false;
+    const typed = chatCmds.parse(text);
+    if (!typed || typed.cmd.name !== "auto") return false;
+    announce(chatCmds.run(typed, "browser").reply);
+    return true;
+  }
   function announce(text) {
     if (!text) return;
     // One frame. `mirrorBrowserFramesToPhone` puts the same line on the phone, so the
@@ -4030,7 +4495,6 @@ async function startDecisionChat(ws, blob) {
 
   async function runPrompt(text, images = [], origin = "browser", actor = null) {
     settler.cancel();                       // new work: the turn is not finished any more
-    queue?.noteRun?.(text, origin);
     // See the device chat: whose prompt this is, for the history.
     const who = actor || actorOn(hub, null, blob);
     if (origin !== "phone") remote?.beginBrowserTurn(text);
@@ -4045,6 +4509,9 @@ async function startDecisionChat(ws, blob) {
       await compactCmd.run(text);
       return;
     }
+    // Working-on starts HERE, not at the top of runPrompt: see the device chat - a command
+    // or /compact returns above without running a turn and would never leave "Working on ...".
+    queue?.noteRun?.(text, origin);
     if (origin !== "queue") queue.noteOperatorReply(text, who);
     // Same as the device chat: the history records every prompt the model was given, and
     // who gave it.
@@ -4063,7 +4530,10 @@ async function startDecisionChat(ws, blob) {
     let body = withLoginInfo(text);
     // KB RECALL PER TURN (owner, 2026-09-30) - see kb-recall.js. Sections matched to the
     // technician's words, not already shown in this chat, ride along as a "KB recall" chip.
-    if (!isCrm) {
+    // PROJECT MODE: not on a reply typed during a run - the recall matched a few words of an answer ("Bluecloud owns
+    // it") against the whole KB and attached unrelated articles to it (TICKET/65375). The agent searches when it needs to.
+    const midProject = isProjectGroup(groupState.current) && !!autoRunner?.state && autoRunner.state.status !== "done";
+    if (!isCrm && !midProject) {
       const kb = await kbRecall(hd, { query: text, ticket: ticketRef, seen: kbSeen });
       if (kb.text) {
         body += "\n\n" + kbRecallBlock(kb.text, kb.count);
@@ -4088,14 +4558,30 @@ async function startDecisionChat(ws, blob) {
         while (recovery.pending && !stopped()) {
           if (!(await recovery.run(session))) break;
         }
+        // CODING-AUTO instead of the announce-and-stop push - see the device chat.
+        const followUp = async (t) => {
+          await session.prompt(SECRETS.redact(t));
+          while (recovery.pending && !stopped()) { if (!(await recovery.run(session))) break; }
+        };
+        let autoRan = false;
+        const ac = new AbortController();
+        autoAbort = ac;
+        try {
+          if (!stopped() && isProjectGroup(groupState.current) && !autoRunner.running) await loadTicketBrief();
+          autoRan = !stopped() && await autoRunner.afterTurn({ userText: SECRETS.redact(String(text || "")), stopped, prompt: followUp, signal: ac.signal,
+            request: (t) => autoTicketRequest(t), context: autoTicketContext() });
+        } catch (e) {
+          autoRan = true;
+          log("auto_error", histKey, sessionId, String(e?.message || e).slice(0, 300));
+          hub.send(JSON.stringify({ type: "error", message: `Auto mode stopped on an error: ${String(e?.message || e).slice(0, 300)}` }));
+        } finally {
+          if (autoAbort === ac) autoAbort = null;
+        }
         // "Stand by for the result" with no tool call: push it on (stall-continue.js).
-        await continueIfStalled({
+        if (!autoRan) await continueIfStalled({
           session, log, key: histKey, sessionId: () => sessionId, stopped,
           notify: (t) => hub.send(JSON.stringify({ type: "system_note", text: t })),
-          prompt: async (t) => {
-            await session.prompt(SECRETS.redact(t));
-            while (recovery.pending && !stopped()) { if (!(await recovery.run(session))) break; }
-          },
+          prompt: followUp,
         });
         // A STEER THAT ARRIVED TOO LATE TO BE READ. The SDK polls for steering after every
         // step, including the final answer - but one that lands after the last poll and
@@ -4118,6 +4604,10 @@ async function startDecisionChat(ws, blob) {
       turnDepth = Math.max(0, turnDepth - 1);
       sendRunState(true);
       reportRunCost();
+      // The settle timer that agent_end armed gave up if this turn was still counted as running
+      // (coding-auto runs its whole loop inside one turn), so arm it again now the count is down.
+      // Without this the window's "Working on ..." line never clears after an auto run.
+      settler.schedule();
     }
   }
 
@@ -4198,6 +4688,7 @@ async function startDecisionChat(ws, blob) {
           });
           break;
         case "prompt": {
+          if (autoCommandWhileBusy(String(msg.message || ""))) break;
           // See the device chat: a / command is answered by the window, so attachments
           // sent with one would be silently discarded.
           if (chatCmds.parse(String(msg.message || "")) && Array.isArray(msg.attachments) && msg.attachments.length) {
@@ -4228,6 +4719,7 @@ async function startDecisionChat(ws, blob) {
           break;
         }
         case "steer": {
+          if (autoCommandWhileBusy(String(msg.message || ""))) break;
           const att = await takeAttachments(msg);
           const text = composePrompt(msg.message, att.text);
           if (!text && !att.images.length) break;
@@ -4245,7 +4737,7 @@ async function startDecisionChat(ws, blob) {
           await session.steer(withLoginInfo(text), att.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mime })));
           break;
         }
-        case "abort": lastAbortAt = Date.now(); queue.noteAbort(who); await session.abort(); sendRunState(true); break;
+        case "abort": lastAbortAt = Date.now(); try { autoAbort?.abort(); } catch { /* already */ } queue.noteAbort(who); await session.abort(); sendRunState(true); break;
         case "set_group":
           await applySetGroup({ ws: hub, session, rt, blob, groupState, msg, costMeter, log, key: histKey });
           // The threshold follows the group (unless this window set its own).
@@ -4278,13 +4770,13 @@ async function startDecisionChat(ws, blob) {
           applyAutoApprove(msg.value);
           announce(chatCmds.describe("approve"));
           break;
+        case "set_write_tier":
+          applyWriteTier(msg.value);
+          announce(chatCmds.describe("write"));
+          break;
         case "set_readonly":
           applyReadonly(!msg.value);
           announce(chatCmds.describe("write"));
-          break;
-        case "set_write_tier":
-          applyWriteTier(msg.value);
-          announce(`Write mode: ${!readonly ? writeTier : "off"}`);
           break;
         case "set_allow_email":
           applyAllowEmail(msg.value);
@@ -4369,6 +4861,7 @@ async function startDecisionChat(ws, blob) {
     try { session.dispose(); } catch {}
     // Flush whatever burst was open, so a chat closed mid-thought still records its time.
     try { work.close("socket closed"); } catch {}
+    if (backupSweep) clearInterval(backupSweep);
     loginInfo.clear();
     log("decision chat closed", histKey, sessionId, reason || "");
   }
@@ -4766,7 +5259,8 @@ function flattenSessionFile(file, cap = 9000) {
       const t = it && it.type;
       if (t === "text") {
         const tx = String(it.text || "").trim(); if (!tx) continue;
-        if (role === "user") out.push("TECH: " + tx.slice(0, 800));
+        if (role === "user" && isAutoInstructionMessage(m)) out.push("AUTO: " + autoMessageLine(m).slice(0, 200));
+        else if (role === "user") out.push("TECH: " + tx.slice(0, 800));
         else if (role === "assistant") out.push("PI: " + tx.slice(0, 800));
         else if (role === "toolResult" || role === "tool") out.push("  OUT[" + (m.toolName || "") + "]: " + tx.replace(/\s+/g, " ").slice(0, 500));
       } else if (t === "toolCall" || t === "tool_use" || t === "tool_call") {
@@ -5396,7 +5890,7 @@ async function runAutowork(blob) {
           `or anything with quotes or symbols in it is REFUSED rather than passed. If the ticket does not state a value, do not guess it - report the verdict and leave it to a human.\n\n`
         : "") +
       (subj.instructions ? `OWNER'S INSTRUCTIONS FOR THIS SUBJECT (follow exactly):\n${subj.instructions}\n\n` : "") +
-      (procs ? `GUIDANCE (reference notes; the rule above and the ticket evidence decide what to do - follow this unless the evidence says otherwise):\n${procs}\n\n` : "") +
+      (procs ? `APPROVED PROCEDURES (follow; do not invent your own):\n${procs}\n\n` : "") +
       (kbs ? `CUSTOMER KB (specifics for this customer):\n${kbs}\n\n` : "") +
       `RULES:\n` +
       `- Read the ticket first (get_ticket). Base the verdict on what is IN the ticket${mode === "advise" ? "" : " and what read-only probes show"}.\n` +

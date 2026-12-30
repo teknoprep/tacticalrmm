@@ -31,6 +31,50 @@ try {
 // (actionable fields first) and HARD-CAPS the bytes it may return.
 const MAX_TOOL_RESULT_BYTES = Number(process.env.PI_MAX_TOOL_RESULT_BYTES || 60000);
 
+// Vault TOTP -> live code for a brokered PowerShell sign-in (Connect-PiM365Mfa).
+// Two things matter beyond "return the digits":
+//   1. Entra's TOTP is single-use inside its 30s window (replay protection) and a code
+//      about to roll over expires mid-flow. So wait for the next window when the code has
+//      < 12s left, and never hand out the same code twice for the same lookup inside one
+//      window.
+//   2. The wait happens HERE, before the password is posted, so the sign-in itself
+//      (~3-5s) always runs inside a fresh window.
+const totpHanded = new Map(); // lookup key -> { code, windowEnd }
+export async function resolveTotpCode(hd, q) {
+  if (!hd?.operations?.get_totp_code) return { ok: false, error: "TOTP vault is not available in this session" };
+  const key = JSON.stringify(q || {});
+  const sleep = (ms) => new Promise((res) => setTimeout(res, Math.max(0, ms)));
+  try {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const r = await hd.operations.get_totp_code(q || {});
+      if (!r || !r.code) return { ok: false, error: String(r?.error || "No TOTP code matched that row.") };
+      const code = String(r.code).trim();
+      const left = Number(r.seconds_remaining);
+      const period = Number(r.period) > 0 ? Number(r.period) : 30;
+      const now = Date.now();
+      const windowEnd = now + (Number.isFinite(left) ? left * 1000 : period * 1000);
+      const prev = totpHanded.get(key);
+      const reused = !!(prev && prev.code === code && now < prev.windowEnd);
+      const tooClose = Number.isFinite(left) && left < 12;
+      if ((reused || tooClose) && attempt < 3) {
+        // Wait out the window that holds this code, then ask the vault for the next one.
+        const waitMs = reused ? Math.max(prev.windowEnd - now, 0) + 1200 : left * 1000 + 1200;
+        await sleep(Math.min(waitMs, (period + 2) * 1000));
+        continue;
+      }
+      totpHanded.set(key, { code, windowEnd });
+      if (totpHanded.size > 200) {
+        const cutoff = now - 60000;
+        for (const [k, v] of totpHanded) if (v.windowEnd < cutoff) totpHanded.delete(k);
+      }
+      return { ok: true, code, seconds_remaining: Number.isFinite(left) ? left : undefined };
+    }
+    return { ok: false, error: "Could not get a fresh TOTP code (it kept rolling over)." };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
 function totpAsk(op, args, actorEmail) {
   const a = args || {};
   const who = actorEmail || "the signed-in user";
@@ -603,6 +647,197 @@ export function mutatingMatch(command, isWindows) {
   return null;
 }
 
+// ===== WRITE MODE TIERS =====================================================
+// Write mode is a ceiling on what a device change may do:
+//   off    - read-only (anything that looks like a mutation is refused)
+//   tmp    - scripts + staging under temp locations only (no installs, no config)
+//   config - persistent configuration changes AND installing new software; no
+//            customer data; every change still needs its inverse/approval
+//   full   - anything a human can undo; deletes remain forbidden everywhere and
+//            reboot/service-stop still need explicit approval.
+// The classifier below is best-effort over shell/PowerShell text, exactly like
+// mutatingMatch: it is a guardrail for a cooperative model plus a human approver, not
+// a sandbox. Unknown or unparseable mutations FAIL CLOSED to `full`.
+export const WRITE_TIERS = ["off", "tmp", "config", "full"];
+const TIER_RANK = { off: 0, none: 0, tmp: 1, config: 2, full: 3 };
+export const TIER_LABEL = { off: "READ-ONLY", tmp: "TEMP", config: "CONFIG", full: "FULL" };
+
+export function normalizeWriteTier(v, fallback = "off") {
+  const s = String(v ?? "").trim().toLowerCase();
+  if (s === "" || s === "none" || s === "off" || s === "false" || s === "0") return "off";
+  if (s === "tmp" || s === "temp") return "tmp";
+  if (s === "config") return "config";
+  if (s === "full") return "full";
+  return fallback;
+}
+
+export function tierAllows(current, required) {
+  return (TIER_RANK[normalizeWriteTier(current)] ?? 0) >= (TIER_RANK[normalizeWriteTier(required, "full")] ?? 99);
+}
+
+export function higherWriteTier(a, b) {
+  return (TIER_RANK[normalizeWriteTier(a)] ?? 0) >= (TIER_RANK[normalizeWriteTier(b)] ?? 0)
+    ? normalizeWriteTier(a) : normalizeWriteTier(b);
+}
+
+// Paths a temp-tier write may touch. Deliberately enumerable: "other temp locations"
+// is where a bypass would hide. %TEMP%/$env:TEMP resolve per-user, C:\Temp and
+// C:\Windows\Temp are the machine-wide ones.
+const TEMP_PATH_RE = /^(?:"|')?(?:\/tmp(?:\/|$|\s)|\/var\/tmp(?:\/|$|\s)|\/dev\/null\b|%TEMP%|%TMP%|\$env:TEMP\b|\$env:TMP\b|\$\{env:TEMP\}|\$\{env:TMP\}|\$TMPDIR\b|[A-Za-z]:\\Temp(?:\\|$|\s)|[A-Za-z]:\\Windows\\Temp(?:\\|$|\s)|[A-Za-z]:\\Users\\[^\\\s]+\\AppData\\Local\\Temp(?:\\|$|\s))/i;
+function isTempPath(p) {
+  const s = String(p || "").trim().replace(/^["']|["']$/g, "");
+  if (!s) return false;
+  return TEMP_PATH_RE.test(s);
+}
+
+// Path-like tokens in one statement, URLs and command switches removed. Used only to
+// decide whether a write's targets are all inside temp; a false negative moves the
+// decision up to config/full, never down.
+function pathTokens(stmt, win) {
+  const s = String(stmt || "")
+    .replace(/\b(?:https?|ftp|sftp|scp|ldaps?):\/\/[^\s"'`]+/gi, " ");
+  const out = [];
+  const push = (v) => { const t = String(v || "").replace(/^["']|["']$/g, ""); if (t) out.push(t); };
+  if (win) {
+    for (const m of s.matchAll(/(?:[A-Za-z]:\\|\\\\)[^\s"'`;|&,)]*/g)) push(m[0]);
+    for (const m of s.matchAll(/%[A-Za-z_][A-Za-z0-9_]*%[^\s"'`;|&,)]*/g)) push(m[0]);
+    for (const m of s.matchAll(/\$env:[A-Za-z_][A-Za-z0-9_]*(?:\\[^\s"'`;|&,)]*)?/gi)) push(m[0]);
+  } else {
+    for (const m of s.matchAll(/(?<![\w.:-])\/(?![\w-]*=)[^\s"'`;|&,)]+/g)) {
+      const t = m[0];
+      if (/^\/[A-Za-z]$/.test(t)) continue;             // short flag, not a path
+      if (/^\/\//.test(t)) continue;                     // comment
+      push(t);
+    }
+    for (const m of s.matchAll(/\$\{?TMPDIR\}?[^\s"'`;|&,)]*/g)) push(m[0]);
+  }
+  return out;
+}
+
+const WRITE_OP_RE = /\b(tee|cp|copy|Copy-Item|robocopy|xcopy|mv|Move-Item|Set-Content|Add-Content|Out-File|New-Item|mkdir|md|ln|Export-\w+|Invoke-WebRequest|Invoke-RestMethod|Start-BitsTransfer|curl|wget|tar|unzip|Expand-Archive|Compress-Archive|touch|truncate|dd)\b|>{1,2}\s*[^\s|&]/i;
+// Something that actually WRITES to a file (downloads only when an output flag is given;
+// plain curl/wget/tar reads are diagnostics, not changes).
+const FILE_WRITE_RE = /\b(tee|cp|copy|Copy-Item|robocopy|xcopy|mv|Move-Item|Set-Content|Add-Content|Out-File|New-Item|mkdir|ln|Export-\w+|Expand-Archive|Compress-Archive|touch)\b|\b(curl)\b[^\n;|&]*\s(?:-o|--output|-O|--remote-name)\b|\bwget\b[^\n;|&]*\s(?:-O|--output-document)\b|\b(Invoke-WebRequest|Invoke-RestMethod)\b[^\n;|&]*\s-Ou(?:tFile)?\b|\b(Start-BitsTransfer|tar|unzip|7z)\b[^\n;|&]*\s(?:-x|-e|-d|Destination)\b|>{1,2}\s*[^\s|&]/i;
+const DELETE_OP_RE = /\b(rm|rmdir|Remove-Item|del|erase|rd|unlink|shred)\b|(?:^|[;&|\s])ri\b/i;
+
+// FULL: data/destructive/permission/identity effects. A temp-only delete is the one
+// exception (cleanup inside temp is what the staging tier is for).
+const FULL_ONLY_RE = [
+  DB_WRITE,
+  /\b(reboot|shutdown|halt|poweroff|telinit|init\s+[0-6])\b/i,
+  /\b(kill|pkill|killall)\b|\bStop-Process\b|\bStop-Service\b|\bRestart-(Service|Computer)\b|\bStop-Computer\b/i,
+  /\bsystemctl\s+(stop|restart|kill)\b|\bservice\s+\S+\s+(stop|restart)\b|\binvoke-rc\.d\s+\S+\s+stop\b/i,
+  /\b(useradd|userdel|usermod|groupadd|groupdel|passwd|chpasswd|adduser|deluser)\b|\bnet\s+user\b/i,
+  /\b(mount|umount|swapon|swapoff)\b/i,
+  /\b(mkfs\.?\w*|fdisk|parted|wipefs|mkswap|dd\s+if=|shred)\b/i,
+  /\b(chmod|chown|chattr|setfacl|takeown|icacls|cacls|attrib)\b/i,
+  /\bFormat-Volume\b|\bformat\s+[A-Za-z]:|\bdiskpart\b|\bbcdedit\b|\bfsutil\b/i,
+  /\b(Remove|Clear|Uninstall|Restart)-\w+/i,
+  /\b(apt|apt-get|aptitude|dpkg|yum|dnf|rpm|zypper|apk|snap|flatpak|pip|pip3|npm|yarn|gem|cargo|brew)\b[^\n;|&]*\b(remove|purge|erase|autoremove|uninstall|delete|del)\b/i,
+  /\b(winget|choco)\s+(uninstall|remove)\b/i,
+  /\bsc(\.exe)?\s+(delete|stop)\b|\bnet(\.exe)?\s+stop\b|\bschtasks\b[^\n;|&]*\/(delete|change)\b/i,
+  /\b(qm|pct|pvesm|pveceph|ha-manager|pvecm)\s+(destroy|delete|remove|stop|migrate|rollback)/,
+  /\bdocker\s+(rm|rmi|stop|kill|system\s+prune)\b/i,
+  /\b(mv|Move-Item|Rename-Item|ren|rename)\b/i,
+  /\b(curl|wget)\b[^\n;|&]*\|\s*(?:sh|bash|zsh)\b/i,
+];
+// CONFIG: persistent configuration + installing/upgrading software.
+const CONFIG_RE = [
+  /\b(apt|apt-get|aptitude|dpkg|yum|dnf|rpm|zypper|apk|snap|flatpak|pip|pip3|npm|yarn|gem|cargo|brew)\b[^\n;|&]*\b(install|add|upgrade|dist-upgrade|update)\b/i,
+  /\bmsiexec\b/i, /\b(winget|choco)\s+(install|upgrade|update)\b|\bAdd-AppxPackage\b/i,
+  /\b(Install|Update|Register|Unregister)-\w+/i,
+  /\b(Set|New|Add|Enable|Disable)-\w+/i,
+  /\breg(\.exe)?\s+(add|import)\b/i,
+  /\bsc(\.exe)?\s+(create|config|failure)\b|\bnet(\.exe)?\s+start\b/i,
+  /\bsystemctl\s+(start|reload|enable|disable|mask|unmask)\b|\bservice\s+\S+\s+(start|reload)\b/i,
+  /\bschtasks\b[^\n;|&]*\/(create|change)\b/i,
+  /\b(crontab|iptables|ip6tables|nft|ufw|firewall-cmd)\b|\b(New|Set)-NetFirewallRule\b/i,
+  /\b(sed|perl)\b[^|]*\s-\w*i\b/i,
+  FILE_WRITE_RE,
+];
+
+function stripStatements(cmd) {
+  // Split a script into statements so "write to temp; install package" is classified
+  // by its highest tier instead of one part hiding the other.
+  return String(cmd || "")
+    .split(/\r?\n|;|&&|\|\|/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function classifySegment(stmt, win) {
+  // A pure text reader's arguments are DATA, never commands (same rule as
+  // mutatingMatch): `grep -i "reboot" x.log` is a read. A redirect or shell escape
+  // disqualifies it.
+  if (!win && READ_ONLY_OUTER.test(stmt) && !READ_ONLY_ESCAPE.test(stmt)) return null;
+  if (win && /^\s*(Get|Select|Format|Where|Measure|Compare|Test|Find)-[A-Za-z]/i.test(stmt)
+      && !/Out-File|Set-Content|Add-Content|\|\s*(?:Set|Remove|New|Start|Stop|Restart|Clear)-\w+|[^0-9]>{1,2}\s*/i.test(stmt)) return null;
+  // 1. Full-only effects first. A temp-only delete is allowed in TEMP; everything
+  // else destructive/identity/data is FULL.
+  const tokens = pathTokens(stmt, win);
+  const allTemp = tokens.length > 0 && tokens.every(isTempPath);
+  const del = DELETE_OP_RE.test(stmt);
+  if (del && allTemp && !/chmod|chown|chattr|setfacl|icacls|cacls|attrib/i.test(stmt)) {
+    return { tier: "tmp", match: "delete in temp" };
+  }
+  if (!del) {
+    for (const re of FULL_ONLY_RE) {
+      const m = stmt.match(re);
+      if (m) return { tier: "full", match: m[0].trim().slice(0, 80) };
+    }
+  }
+  // 2. TEMP-only writes: some write/delete verb or redirect, and every path token is
+  // inside temp. A write with no detectable path is NOT temp (fail closed upward).
+  if ((WRITE_OP_RE.test(stmt) || /(?:^|[^0-9])>{1,2}\s*/.test(stmt)) && allTemp) {
+    return { tier: "tmp", match: "writes under a temp location" };
+  }
+  // 3. Config / install.
+  for (const re of CONFIG_RE) {
+    const m = stmt.match(re);
+    if (m) return { tier: "config", match: m[0].trim().slice(0, 80) };
+  }
+  // 4. Any other mutation the existing classifier knows is unproven -> FULL.
+  const hit = mutatingMatch(stmt, win);
+  if (hit) return { tier: "full", match: hit };
+  return null;
+}
+
+/**
+ * Required write tier for a command: null for a read, else {tier, match}.
+ * Run on the whole script: every statement must pass, so the result is the highest
+ * tier any statement needs.
+ */
+export function mutationTier(command, isWindows) {
+  const parts = stripStatements(command);
+  if (!parts.length) return null;
+  let worst = null;
+  for (const part of parts) {
+    const got = classifySegment(part, isWindows);
+    if (!got) continue;
+    if (!worst || (TIER_RANK[got.tier] ?? 0) > (TIER_RANK[worst.tier] ?? 0)) worst = got;
+  }
+  return worst;
+}
+
+/** Human/model-readable refusal when a command needs a higher tier than the session has. */
+export function tierBlockedMessage(required, current, mutateAllowed) {
+  const need = TIER_LABEL[normalizeWriteTier(required)] || String(required).toUpperCase();
+  const cur = TIER_LABEL[normalizeWriteTier(current)] || String(current).toUpperCase();
+  const matched = required?.match ? ` (matched "${required.match}")` : "";
+  const why =
+    (required?.tier || required) === "tmp"
+      ? "it appears to write OUTSIDE a temp location"
+      : (required?.tier || required) === "config"
+        ? "it appears to make a persistent configuration change or install software"
+        : "it appears to change data, change access, or the classifier cannot prove it is safe";
+  const next =
+    !mutateAllowed ? "An operator with write rights must make changes."
+      : (required?.tier === "tmp") ? "Write only under temp locations (/tmp, /var/tmp, %TEMP%, %TMP%, C:\\Temp, C:\\Windows\\Temp), or ask the technician to switch Write mode to Config."
+      : (required?.tier === "config") ? "Ask the technician to switch Write mode to Config so configuration changes and software installs are allowed."
+      : "Ask the technician to switch Write mode to Full for this change.";
+  return `BLOCKED: this command needs Write mode ${need}${matched} - ${why}. This session is at ${cur}. ${next}`;
+}
+
 // PRIVILEGED (identity/access) command patterns - creating/removing users, group/
 // permission changes, licenses, mailbox delegates, password/MFA resets. These require
 // an APPROVED support contact's authorization (never auto-run for an unauthorized
@@ -1003,6 +1238,10 @@ export function buildTools({
   // Whether this session is allowed to write at all (role/super). When false the
   // write-only tools are removed entirely (hard read-only).
   mutateAllowed = true,
+  // Live write-mode tier: () => "off" | "tmp" | "config" | "full". A ceiling on what
+  // a device change may do; see mutationTier. Absent, falls back to off/full from
+  // isReadonly()/mutateAllowed so older call sites keep working.
+  writeTier = null,
   // Live read-only state. Even when mutateAllowed, the operator can start (and
   // toggle) read-only; write tools + destructive run_command refuse while true.
   // Back-compat: callers may pass `readonly` (fixed) instead.
@@ -1028,6 +1267,10 @@ export function buildTools({
   // Absent, a `secret` operation is refused outright rather than falling back to `gate` -
   // a missing credential policy must not silently downgrade to the device one.
   secretGate = null,
+  // The TOTP policy (server.js makeTotpGate): using a live code asks the technician unless
+  // Auto-TOTP is on. Kept SEPARATE from secretGate on purpose - Auto-credential never
+  // covers a TOTP code (owner, 2026-12-27).
+  totpGate = null,
   // Why the last approval was refused, when it was not a person (the judge). Read once.
   denialNote = null,
   // Product code verifies the technician's OWN chat text before global/shared KB
@@ -1050,6 +1293,15 @@ export function buildTools({
   }
   if (isReadonly === undefined) isReadonly = () => !mutateAllowed;
   const hardReadonly = !mutateAllowed;
+  const currentWriteTier = () =>
+    typeof writeTier === "function"
+      ? normalizeWriteTier(writeTier())
+      : isReadonly()
+        ? "off"
+        : mutateAllowed ? "full" : "off";
+  // A device action that needs a higher tier than this session has is refused with an
+  // explanation of what tier it needs and what to do next - never silently allowed.
+  const tierBlocked = (required) => text(tierBlockedMessage(required, currentWriteTier(), mutateAllowed));
   const machines = (machinesIn && machinesIn.length
     ? machinesIn
     : [{ agentId, hostname: "", plat, role: "" }]
@@ -1091,15 +1343,7 @@ export function buildTools({
       "The operator DENIED this action. Do not retry it; ask what to do instead.");
   // Read-only is a DEVICE control only: it never blocks ticket work (reply, note,
   // create, KB) - those have their own approval + customer-email controls.
-  const roDenied = () =>
-    text(
-      "This session is currently READ-ONLY on the devices, so this DEVICE action is not " +
-        "allowed right now. " +
-        (mutateAllowed
-          ? "Tell the operator they can toggle write mode on to change the machine."
-          : "An operator with write (mutate) rights must change the machine.") +
-        " Ticket actions (reply, note, create, KB) are unaffected and still available.",
-    );
+  const roDenied = () => tierBlocked({ tier: "tmp" });
 
   // Resolve the `machine` param to a machine entry, or throw a model-friendly error.
   function target(p) {
@@ -1252,20 +1496,14 @@ export function buildTools({
           `device-code or MFA prompt, ask the technician rather than automating the keyboard.`,
         );
       }
-      if (isReadonly()) {
-        const hit = mutatingMatch(p.command, win);
-        if (hit) {
-          return text(
-            `BLOCKED: this session is currently READ-ONLY, but the command appears to modify the system ` +
-              `(matched "${hit}"). Only read-only/diagnostic commands are permitted right now. ` +
-              `${mutateAllowed ? "The operator can enable write mode to apply changes." : "An operator with write (mutate) rights must make changes."}`,
-          );
-        }
-      }
+      // Every statement in the command is classified against the session's write tier.
+      // Read-only diagnostics pass; a change needs at least the tier it requires.
+      const mut = mutationTier(p.command, win);
+      if (mut && !tierAllows(currentWriteTier(), mut.tier)) return tierBlocked(mut);
       // Two paragraphs on purpose: the first line is the asking line (what, on which machine,
       // which shell) and stays whole when a long script is compacted for the approval band -
       // see approval-text.js.
-      const ok = await gateFor(m, `Run on device [${shell}]:\n\n${p.command}`);
+      const ok = await gateFor(m, `Run on device [${shell}]${mut ? ` [needs Write mode ${TIER_LABEL[mut.tier]}]` : ""}:\n\n${p.command}`);
       if (!ok) return denied();
       // On Linux, self-terminate the command with `timeout` so a hung command
       // (e.g. a stuck Proxmox `qm list`/pmxcfs) returns promptly with partial
@@ -1333,10 +1571,10 @@ export function buildTools({
       timeout: Type.Optional(Type.Number({ description: "Seconds (default 90)" })),
     }),
     execute: async (_id, p, signal) => {
-      if (isReadonly()) return roDenied();
+      if (!tierAllows(currentWriteTier(), "config")) return tierBlocked({ tier: "config" });
       const m = target(p);
       const timeout = p.timeout && p.timeout > 0 ? Math.min(p.timeout, 900) : 90;
-      const ok = await gateFor(m, `Run library script #${p.script_id} on device`);
+      const ok = await gateFor(m, `Run library script #${p.script_id} on device [needs Write mode CONFIG]`);
       if (!ok) return denied();
       const out = await trmm.runScript(
         m.agentId,
@@ -1389,9 +1627,9 @@ export function buildTools({
     description: `Kill a process on ${forThis} by PID.`,
     parameters: params({ pid: Type.Number({ description: "Process id to kill" }) }),
     execute: async (_id, p, signal) => {
-      if (isReadonly()) return roDenied();
+      if (!tierAllows(currentWriteTier(), "full")) return tierBlocked({ tier: "full" });
       const m = target(p);
-      const ok = await gateFor(m, `Kill process PID ${p.pid} on device`);
+      const ok = await gateFor(m, `Kill process PID ${p.pid} on device [needs Write mode FULL]`);
       if (!ok) return denied();
       const out = await trmm.killProcess(m.agentId, p.pid, { signal });
       return text(typeof out === "string" ? capString(out) : capJson(out, { what: "helpdesk" }));
@@ -1509,9 +1747,9 @@ export function buildTools({
     description: multi ? "Reboot the targeted machine now." : "Reboot THIS device now.",
     parameters: params({}),
     execute: async (_id, p, signal) => {
-      if (isReadonly()) return roDenied();
+      if (!tierAllows(currentWriteTier(), "full")) return tierBlocked({ tier: "full" });
       const m = target(p);
-      const ok = await gateFor(m, `REBOOT the device now`);
+      const ok = await gateFor(m, `REBOOT the device now [needs Write mode FULL]`);
       if (!ok) return denied();
       const out = await trmm.reboot(m.agentId, { signal });
       return text(typeof out === "string" ? capString(out) : capJson(out, { what: "helpdesk" }));
@@ -1725,20 +1963,23 @@ export function buildTools({
       // get_partner_credentials returns MASKED values (helpdesk-runtime.js): labels, links and
       // usernames only, so it is not a credential read and asks nobody.
       if (cap.cls === "secret" && op !== "get_partner_credentials") {
-        if (!secretGate)
-          return text(
-            "Not permitted: this surface has no credential-approval channel, so stored " +
-              "logins cannot be read here. Do not retry, and do not ask the customer for " +
-              "their password.",
-          );
         if (op === "get_totp_code") {
-          const g = await secretGate(totpAsk(op, args, actorEmail), { privileged: false });
+          // A live TOTP code has its own policy (Auto-TOTP), never Auto-credential.
+          const g = totpGate
+            ? await totpGate(totpAsk(op, args, actorEmail))
+            : { ok: false, reason: "no approval channel available - a TOTP code can only be used in a window a person opened." };
           if (!g.ok)
             return text(
               (g.reason || "Revealing that TOTP code was not permitted.") +
                 " Do not retry it and do not ask the customer for their code.",
             );
         } else {
+        if (!secretGate)
+          return text(
+            "Not permitted: this surface has no credential-approval channel, so stored " +
+              "logins cannot be read here. Do not retry, and do not ask the customer for " +
+              "their password.",
+          );
         const who = args.company_name || args.partner_id || "this company";
         const wantsPriv = !!args.include_privileged;
         // The privileged flag travels as DATA, not as a phrase in the summary: it decides
@@ -1888,6 +2129,7 @@ export function buildTools({
     }),
     execute: async (_id, p) => {
       const m = target(p);
+      if (!tierAllows(currentWriteTier(), "config")) return tierBlocked({ tier: "config" });
       try {
         const out = await trmm.scheduleAction({
           agent_id: m.agentId, ticket_ref: "", action: p.action,
@@ -1999,6 +2241,17 @@ export function buildTools({
     },
   });
 
+  // Vault TOTP -> live code, resolved server-side for a brokered PowerShell run. The code
+  // is bound as $PiTotp inside the script, so it never enters the model's context, the
+  // chat transcript or the RMM audit log (see run_script_with_credential). The code is
+  // only resolved after the TOTP policy allows THIS use (Auto-TOTP on, or the tech clicks).
+  const resolveTotp = async (q) => {
+    const g = totpGate
+      ? await totpGate(totpAsk("get_totp_code", q, actorEmail))
+      : { ok: false, reason: "no approval channel available - a TOTP code can only be used in a window a person opened." };
+    if (!g.ok) return { ok: false, denied: true, error: g.reason || "the technician did not approve using this TOTP code." };
+    return resolveTotpCode(hd, q);
+  };
   const operatorTools = operatorPlugin?.buildOperatorTools({
     Type, defineTool, text, operatorPolicy, operatorActor, surface: "pi-chat",
     // A brokered PowerShell run is a device change like any other: hand the Operator
@@ -2006,6 +2259,7 @@ export function buildTools({
     approve: async (summary) => ({ ok: await gate(summary) }),
     isReadonly,
     mutatingMatch,
+    resolveTotp,
   }) || [];
   agentFirstDesktop(operatorTools, { techTurns, text });
   mfaPhoneGate(operatorTools, { techTurns, text });
@@ -2204,7 +2458,7 @@ export function buildTicketTriageTools({ helpdeskCode, helpdeskApi } = {}) {
   catch (e) { hdError = e.message; }
   const hdcall = async (op, args) => {
     if (!hd || !hd.operations[op]) return text(`operation ${op} not available`);
-    try { const out = await hd.operations[op](args); return text(typeof out === "string" ? capString(out, 20000) : capJson(out, { maxBytes: 20000, what: "helpdesk" })); }
+    try { const out = await hd.operations[op](args); return text(typeof out === "string" ? capString(out) : capJson(out, { what: "helpdesk" })); }
     catch (e) { return text(`${op} failed: ${e?.message || e}`); }
   };
 
@@ -2370,6 +2624,11 @@ function isDestructive(cmd) {
 }
 
 export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate, surface = null,
+  // The TOTP policy (server.js makeTotpGate): every code use asks unless Auto-TOTP is on.
+  totpGate = null,
+  // Live write-mode tier: () => "off" | "tmp" | "config" | "full". Absent (unattended /
+  // older callers) = no tier ceiling; gate() still enforces read-only as before.
+  writeTier = null,
   // PRE-SALES DISCOVERY: the subject is a CRM opportunity, not a ticket. Passed instead
   // of ticketRef (which stays empty on that surface, so nothing auto-injects a ticket
   // that does not exist) and auto-injected into the CRM operations the same way.
@@ -2410,6 +2669,10 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
   isAdmin = false,
 } = {}) {
   const text = (s) => ({ content: [{ type: "text", text: s }], details: {} });
+  // The session's write-mode tier, for the device-command gate below. When no getter was
+  // passed the tier ceiling is not applied here (gate() still refuses read-only).
+  const currentWriteTier = () =>
+    typeof writeTier === "function" ? normalizeWriteTier(writeTier()) : "full";
   const capStore = makeCaptureStore();
   // KB WRITE GUARD (docs/KB-WRITE-GUARD.md). `kbRing` is the bounded record of tool results
   // observed in this chat (helpdesk results that are not KB reads/echoes, and device command
@@ -2553,10 +2816,20 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
         // The MEDIA TYPE MUST MATCH THE BYTES or the provider 400s the whole turn (see
         // sniffImageMime). The helpdesk records a screenshot's type from its name, so a
         // JPEG saved as .png arrives labelled image/png - sniff the header (the first
-        // 18 bytes are enough) and correct it before the model ever sees it.
-        const bytes = String(out.image_base64).slice(0, 24);
-        const mimeType =
-          sniffImageMime(Buffer.from(bytes, "base64")) || out.mimetype;
+        // 24 bytes are enough) and correct it before the model ever sees it.
+        const bytes = String(out.image_base64).slice(0, 32);
+        const mimeType = sniffImageMime(Buffer.from(bytes, "base64"));
+        // ONLY the four formats every provider accepts may be sent. A HEIC photo from an
+        // iPhone (IMG_3072.heic, 2026-12-24) sniffed to "" and fell back to the declared
+        // image/heic, which Anthropic 400s - and because the block stays in the tool
+        // result the whole conversation failed on every later turn. Refuse it here with
+        // a way forward instead of sending it.
+        if (!mimeType) {
+          return text(
+            `${head} - this image is ${out.mimetype || "in a format"} that the model cannot ` +
+            `read (only PNG, JPEG, GIF and WebP are accepted), so it was not shown. Ask the ` +
+            `technician to re-save it as JPEG or PNG and attach that copy to the ticket.`);
+        }
         // Remember it, so the NEXT call for the same id is answered with words instead of a
         // second copy of the bytes.
         if (!prev) {
@@ -2701,9 +2974,12 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       if (cap.cls === "secret" && p.operation !== "get_partner_credentials") {
         const A = p.args || {};
         if (p.operation === "get_totp_code") {
-          const g = gate
-            ? await gate("secret", totpAsk(p.operation, A, actorEmail), { privileged: false })
-            : { ok: false, reason: "no approval channel available - a TOTP code can only be revealed in a window a person opened." };
+          // A live TOTP code has its own policy (Auto-TOTP), never Auto-credential.
+          const g = totpGate
+            ? await totpGate(totpAsk(p.operation, A, actorEmail))
+            : gate
+              ? await gate("secret", totpAsk(p.operation, A, actorEmail), { privileged: false, totp: true })
+              : { ok: false, reason: "no approval channel available - a TOTP code can only be revealed in a window a person opened." };
           if (!g.ok)
             return text(
               (g.reason || "Revealing that TOTP code was not permitted.") +
@@ -2829,7 +3105,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
               `"${String(replyAuth.text).replace(/\s+/g, " ").trim()}"]` });
           } catch (e) { /* provenance note is not worth failing the operation over */ }
         }
-        return text(typeof out === "string" ? capString(out, 20000) : capJson(out, { maxBytes: 20000, what: "helpdesk" }));
+        return text(typeof out === "string" ? capString(out) : capJson(out, { what: "helpdesk" }));
       }
       catch (e) { return text(`${p.operation} failed: ${e?.message || e}`); }
     },
@@ -2886,6 +3162,23 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
   ].join("|"));
   const touchesCredentialData = (cmd) =>
     CREDENTIAL_STORE_RE.test(String(cmd || "")) && CREDENTIAL_DATA_ACCESS_RE.test(String(cmd || ""));
+  // Interpreter names a model may put in `shell`, folded to what TRMM takes (bash | powershell | cmd).
+  const SHELL_ALIASES = new Map([
+    ["bash", "bash"], ["/bin/bash", "bash"], ["sh", "bash"], ["/bin/sh", "bash"],
+    ["powershell", "powershell"], ["pwsh", "powershell"], ["powershell.exe", "powershell"],
+    ["cmd", "cmd"], ["cmd.exe", "cmd"],
+  ]);
+  // The target device's OS, cached for 10 minutes, so an omitted `shell` (and the mutation
+  // heuristics that depend on it) use the right interpreter instead of guessing powershell.
+  const platCache = new Map();
+  const devicePlat = async (agentId) => {
+    const hit = platCache.get(agentId);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.plat;
+    let plat = "";
+    try { plat = String((await trmm.getAgent(agentId))?.plat || "").toLowerCase(); } catch { /* unknown -> powershell */ }
+    if (plat) platCache.set(agentId, { plat, at: Date.now() });
+    return plat;
+  };
   const run_device_command = defineTool({
     name: "run_device_command",
     label: "Run device command",
@@ -2898,8 +3191,23 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       "diagnose read-only first.",
     parameters: Type.Object({
       agent_id: Type.String({ description: "Target device agent_id (from find_devices)" }),
-      shell: Type.String({ description: "powershell | cmd | bash" }),
-      command: Type.String({ description: "The command to run" }),
+      // Optional in the JSON schema ONLY so a call that puts the command in `shell` still
+      // reaches execute and is normalised there (see the top of execute). `command` is
+      // what runs; a call with neither gets a plain instruction answer, not a schema error.
+      command: Type.Optional(
+        Type.String({
+          description:
+            "The command or script to run (REQUIRED in practice) - the command TEXT; multi-line scripts " +
+            "and heredocs are fine. NOT the interpreter name: 'shell' holds that, and it is optional.",
+        }),
+      ),
+      shell: Type.Optional(
+        Type.String({
+          description:
+            "Interpreter name ONLY: powershell | cmd | bash. Never the command text. " +
+            "Leave it out to use the device's own default (powershell on Windows, bash on Linux).",
+        }),
+      ),
       timeout: Type.Optional(Type.Number({ description: "Seconds (default 45)" })),
       capture_as: Type.Optional(
         Type.String({
@@ -2914,12 +3222,50 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       ),
     }),
     execute: async (_id, p, signal) => {
+      // Microsoft 365 device-code sign-in is a dead end on this fleet: it needs a browser AND
+      // ends on "Approve sign-in on another device" (a phone push nobody can approve), while
+      // password+TOTP via run_script_with_credential + Connect-PiM365Mfa works with no desktop.
+      // TICKET/65793 (2026-12-25/26): the model kept relaunching its device-code script.
+      // MODEL QUIRK (DeepSeek-Flash, 2026-12-27: 179 calls in the last 200 sessions): it puts
+      // the command TEXT in `shell` and omits `command`, or omits `shell` entirely. TypeBox
+      // used to reject that before this ran - a red "Validation failed for tool" card and a
+      // wasted turn each time. `shell` is optional now and the pair is normalised here: an
+      // interpreter name in `shell` is honoured, anything else in `shell` is the command when
+      // `command` is missing, and a missing shell follows the device's OS.
+      let command = typeof p.command === "string" ? p.command : "";
+      let shell = SHELL_ALIASES.get(String(p.shell ?? "").trim().toLowerCase()) || "";
+      if (!shell && typeof p.shell === "string" && p.shell.trim() && !command.trim()) command = p.shell;
+      if (!command.trim()) {
+        return text(
+          "run_device_command needs 'command': the command or script to run (a multi-line string is fine). " +
+          "'shell' is only the interpreter name - powershell | cmd | bash - and can be left out.",
+        );
+      }
+      if (!shell) {
+        const plat = await devicePlat(String(p.agent_id));
+        shell = plat === "linux" || plat === "darwin" ? "bash" : "powershell";
+      }
+      const cmdText = command;
+      if (/devicecode|device_code|devicelogin|login\.microsoft(?:online)?\.com\/(?:device|devicecode)|UseDeviceAuthentication|Connect-\w+[^\n]*-Device\b|blackmans-alias[\\/]+alias\.ps1/i.test(cmdText)) {
+        return text(
+          "BLOCKED - Microsoft 365 device-code sign-in is not used here. It opens a browser and ends on " +
+          "'Approve sign-in on another device' (a phone push nobody can approve). Scripted password+TOTP " +
+          "works with NO desktop and NO browser: call run_script_with_credential with " +
+          "totp:'<vault row id or exact name>' and inside the script " +
+          "Connect-PiM365Mfa -Credential $PiCred -Otp $PiTotp -Organization <tenant.onmicrosoft.com> " +
+          "-Service Exchange (or -Service Graph, adding -Scopes only for consented scopes). " +
+          "For mailbox email addresses / aliases use Exchange: Set-Mailbox -Identity <upn> " +
+          "-EmailAddresses @{Add=@('smtp:new@domain')} - Graph user.proxyAddresses is read-only " +
+          "(Request_BadRequest). Do not try device code again, and do not open the desktop for a " +
+          "Microsoft 365 sign-in."
+        );
+      }
       // ALWAYS-ON privileged-action gate (identity/access): adding/removing users,
       // permission/group changes, licenses, mailbox delegates, password/MFA resets can
       // ONLY run when the ticket requester is an APPROVED support contact for the company
       // (Primary/Secondary Support Contact in Odoo). This is deterministic and applies
       // even in Write mode / Auto-approve - no exceptions.
-      if (privilegedMatch(p.command) && !techApproved(techTurns) && !isAdmin) {
+      if (privilegedMatch(command) && !techApproved(techTurns) && !isAdmin) {
         let authz = null;
         try { if (hd?.operations?.check_support_authorization) authz = await hd.operations.check_support_authorization({ ticket: ticketRef }); } catch { /* verify below */ }
         if (!authz || !authz.authorized) {
@@ -2942,9 +3288,9 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       // friction the model announced it would "create the TOTP entry via Odoo shell".
       // ...and the same for hand-rolled TOTP work in the ERP database: TICKET/61824 spent a
       // turn on psql/odoo-shell hunting a "TOTP-Admin group id" that add_totp never needs.
-      const rawOdoo = /\bpsql\b|odoo(?:-bin)?\s+shell|odoo\.registry|execute_kw|\/jsonrpc/i.test(String(p.command || ""));
+      const rawOdoo = /\bpsql\b|odoo(?:-bin)?\s+shell|odoo\.registry|execute_kw|\/jsonrpc/i.test(command);
       // An administrator who asked for the raw route gets it (still judged); everyone else is pointed at add_totp.
-      if (!isAdmin && rawOdoo && /totp|res[._]groups/i.test(String(p.command || ""))) {
+      if (!isAdmin && rawOdoo && /totp|res[._]groups/i.test(command)) {
         return text(
           "BLOCKED - do not do TOTP work in the ERP database by hand. helpdesk_call add_totp does it " +
           "as the signed-in technician: pass view_group as the KEY (us_only | admin | helpdesk | " +
@@ -2955,7 +3301,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
           "Authenticator app -> 'I want to use a different authenticator app' -> Next -> 'Can't scan image?').",
         );
       }
-      if (touchesCredentialData(p.command)) {
+      if (touchesCredentialData(command)) {
         return text(
           "BLOCKED - that command touches the credential store directly (IT Notebook " +
           "partner.secure.note / shared TOTP). Use the brokered tools instead, they need no raw access: " +
@@ -2972,7 +3318,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       // This is a refusal rather than an approval prompt: the problem is not that the
       // action is risky, it is that this route has none of the guards the other route was
       // built to apply, so no amount of approving makes it the right way in.
-      const browserHit = browserLaunchMatch(p.command);
+      const browserHit = browserLaunchMatch(command);
       if (browserHit && operatorAgentIds.has(String(p.agent_id))) {
         return text(
           `BLOCKED - that command launches a browser (matched "${browserHit}") on ${p.agent_id}, ` +
@@ -2984,7 +3330,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
           `actually got before you type anything into it.` + desktopLoadHint,
         );
       }
-      const guiHit = guiDrivingMatch(p.command);
+      const guiHit = guiDrivingMatch(command);
       if (guiHit && operatorAgentIds.has(String(p.agent_id))) {
         return text(
           `BLOCKED - that command drives the screen by hand (matched "${guiHit}"), and ${p.agent_id} ` +
@@ -2997,27 +3343,31 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
           `(they can do it in seconds) rather than automating the keyboard.` + desktopLoadHint,
         );
       }
-      // Gate ANY command that would MODIFY the device (not just "destructive" ones) -
-      // same rule as the device chat: in read-only (Write mode off) it's blocked; with
-      // Write mode on it needs approval (unless Auto-approve). Pure read-only diagnostics
-      // run freely.
-      const win = (p.shell || "powershell") !== "bash";
-      if (mutatingMatch(p.command, win)) {
+      // Gate ANY command that would MODIFY the device - same tiers as the device chat:
+      // the command must fit the session's write tier (tmp/config/full), then it needs
+      // approval (unless Auto-approve). Pure read-only diagnostics run freely.
+      const win = shell !== "bash";
+      const mut = mutationTier(command, win);
+      if (mut) {
+        const cur = currentWriteTier();
+        if (!tierAllows(cur, mut.tier)) {
+          return text(tierBlockedMessage(mut, cur, cur !== "off" || !!gate));
+        }
         const g = gate
-          ? await gate("device", `Run a command that MODIFIES ${p.agent_id} [${p.shell || "powershell"}]:\n\n${p.command}`)
+          ? await gate("device", `Run a command that MODIFIES ${p.agent_id} [${shell}] [needs Write mode ${TIER_LABEL[mut.tier]}]:\n\n${command}`)
           : { ok: false, reason: "no approval channel available." };
         if (!g.ok) return text("REFUSED: " + (g.reason || "the technician did not approve that change."));
       }
       try {
         const out = await trmm.sendCmd(p.agent_id, {
-          shell: p.shell || "powershell", cmd: p.command,
+          shell, cmd: command,
           timeout: p.timeout && p.timeout > 0 ? p.timeout : 45,
         }, { signal });
         const raw = typeof out === "string" ? out : JSON.stringify(out);
         kbRing.push(raw);
         if (p.capture_as && String(p.capture_as).trim()) {
           const nm = String(p.capture_as).trim().slice(0, 80);
-          const rec = capStore.put(nm, raw, `${p.agent_id}: ${p.command.slice(0, 120)}`);
+          const rec = capStore.put(nm, raw, `${p.agent_id}: ${command.slice(0, 120)}`);
           if (rec.error) return text(rec.error);
           return text(captureReceipt(rec, " with attach_capture or send_email"));
         }
@@ -3113,6 +3463,10 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
       allow_mutating: Type.Optional(Type.Boolean({ description: "Allow changes on the device (default true)" })),
     }),
     execute: async (_id, p) => {
+      const cur = currentWriteTier();
+      if (!tierAllows(cur, "config")) {
+        return text(tierBlockedMessage({ tier: "config", match: "scheduled device action" }, cur, cur !== "off"));
+      }
       try {
         const out = await trmm.scheduleAction({
           agent_id: p.agent_id, ticket_ref: ticketRef || "", action: p.action,
@@ -3508,6 +3862,16 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
     },
   });
 
+  // See the device chat: the TOTP policy allows THIS use before a code is resolved.
+  const resolveTotp = async (q) => {
+    const g = totpGate
+      ? await totpGate(totpAsk("get_totp_code", q, actorEmail))
+      : gate
+        ? await gate("secret", totpAsk("get_totp_code", q, actorEmail), { privileged: false, totp: true })
+        : { ok: false, reason: "no approval channel available - a TOTP code can only be used in a window a person opened." };
+    if (!g.ok) return { ok: false, denied: true, error: g.reason || "the technician did not approve using this TOTP code." };
+    return resolveTotpCode(hd, q);
+  };
   const operatorTools = operatorPlugin?.buildOperatorTools({
     Type, defineTool, text, operatorPolicy, operatorActor, surface: "ai-decision",
     // gate("device") already enforces read-only and the approval prompt here, so the
@@ -3515,6 +3879,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
     approve: (summary) => (gate ? gate("device", summary) : { ok: false, reason: "no approval channel available." }),
     approvePasswordChange: (summary) => (gate ? gate("password_change", summary) : { ok: false, reason: "no approval channel available." }),
     mutatingMatch,
+    resolveTotp,
   }) || [];
   agentFirstDesktop(operatorTools, { techTurns, text });
   mfaPhoneGate(operatorTools, { techTurns, text });
@@ -3623,7 +3988,7 @@ export function buildDecisionTools({ helpdeskCode, helpdeskApi, ticketRef, gate,
               });
             } catch { /* the quote exists in Odoo; the copy is a convenience */ }
           }
-          return text(typeof out === "string" ? capString(out, 20000) : capJson(out, { maxBytes: 20000, what: "helpdesk" }));
+          return text(typeof out === "string" ? capString(out) : capJson(out, { what: "helpdesk" }));
         } catch (e) {
           return text(`${p.operation} failed: ${e?.message || e}`);
         }

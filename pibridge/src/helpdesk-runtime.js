@@ -30,6 +30,7 @@ import { registerNotebookSecrets } from "./secret-store.js";
 //   exports.opClasses = { create_ticket: "create", reply_to_ticket: "customer",
 //                         cancel_ticket: "close", add_note: "note", ... };  // optional but recommended
 import vm from "node:vm";
+import { isEmailAddress } from "./secret-registry.js";
 
 // PASSWORDS NEVER REACH A MODEL (owner, 2026-09-26). get_partner_credentials used to hand
 // the IT Notebook's passwords, keys and secret columns straight to the model, and from there
@@ -50,7 +51,8 @@ function maskNotebooks(result) {
     const secrets = new Set();
     for (const row of nb.rows) {
       if (!Array.isArray(row)) continue;
-      row.forEach((cell, i) => { const v = String(cell ?? "").trim(); if (!show[i] && v.length >= 6) secrets.add(v); });
+      // An email address is an identifier, not a secret (secret-registry.js isEmailAddress): it is shown, never scrubbed.
+      row.forEach((cell, i) => { const v = String(cell ?? "").trim(); if (!show[i] && v.length >= 6 && !isEmailAddress(v)) secrets.add(v); });
     }
     const bySize = [...secrets].sort((x, y) => y.length - x.length);
     const scrub = (cell) => {
@@ -59,7 +61,7 @@ function maskNotebooks(result) {
       return v;
     };
     const rows = nb.rows.map((row) => (Array.isArray(row)
-      ? row.map((cell, i) => (show[i] ? scrub(cell) : (String(cell ?? "").trim() ? "[stored]" : "")))
+      ? row.map((cell, i) => (show[i] || isEmailAddress(cell) ? scrub(cell) : (String(cell ?? "").trim() ? "[stored]" : "")))
       : row));
     return { ...nb, rows, masked_columns: nb.columns.filter((_, i) => !show[i]) };
   });

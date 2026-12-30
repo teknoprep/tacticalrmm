@@ -20,6 +20,18 @@ const TOKEN_SPLIT = /([\s"'`,;.()<>\[\]{}|&:]+)/;
 const DIGEST_MIN = 8;
 export const digestOf = (v) => createHash("sha256").update(String(v), "utf8").digest("hex");
 
+// AN EMAIL ADDRESS IS AN IDENTIFIER, NOT A SECRET (owner, 2026-12-13, TICKET/65103: "the sanitization of
+// emails is stupid"). A notebook row kept Sean's own address in a column named "Admin", so the address was
+// registered as a credential: every message that named it - the technician's own typing included - reached
+// the model as [REDACTED:...], send_email got the label instead of the address and the mail could not go out.
+// A value that is only an email address (or a list of them) is never registered, by any caller.
+// Strict shape (plain local part, dotted domain, alphabetic TLD) so a password that merely contains "@" stays a secret.
+const EMAIL_ONLY = /^\s*(?:mailto:)?[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\s*$/;
+export const isEmailAddress = (value) => {
+  const parts = String(value ?? "").split(/[,;]/).map((x) => x.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((x) => EMAIL_ONLY.test(x));
+};
+
 function variants(value) {
   const out = new Set([value]);
   const json = JSON.stringify(value).slice(1, -1);
@@ -48,6 +60,7 @@ export class SecretRegistry {
   /** Register a secret value under a label. The label is what the model sees instead. */
   add(label, value) {
     if (typeof value !== "string" || value.length < MIN_LEN) return 0;
+    if (isEmailAddress(value)) return 0;
     let n = 0;
     for (const v of variants(value)) {
       if (!this.labels.has(v)) { this.labels.set(v, label); n++; }

@@ -62,6 +62,8 @@ export function makeTurnLiveness({ now = Date.now } = {}) {
 
     /** Restart the measurement for a new turn on the same connection. */
     reset() { bytes = 0; chunks = 0; lastByteAt = 0; openStreams = 0; startedAt = now(); },
+    /** A new model call inside the same turn (auto mode): only the "how long has this been streaming" clock restarts. */
+    restartClock() { startedAt = now(); },
 
     /** Have we ever seen a byte on this turn? If not, callers must not trust liveness. */
     get observed() { return lastByteAt > 0; },

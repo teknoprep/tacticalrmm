@@ -1,3 +1,4 @@
+import { stripThinking, isThinkingBindingError } from "./thinking-strip.js";
 // Recover a turn that the provider rejected with an error string the harness does not
 // recognise as retryable.
 //
@@ -212,6 +213,7 @@ export function makeLlmRecovery({ log, key, sessionId, maxAttempts = 2, maxStall
   let stall = null;        // { silentFor } while an abort of OURS is unclaimed
   let harnessGaveUp = false;
   let fallbackTried = false;   // the backup model is tried at most once per turn
+  let thinkingTried = false;   // a rejected thinking block is stripped and re-run at most once per turn
 
   /** An abort is only ours if the watchdog said so before aborting. */
   const ownStallAbort = (message) => !!stall && isWatchdogStallAbort(message);
@@ -230,6 +232,7 @@ export function makeLlmRecovery({ log, key, sessionId, maxAttempts = 2, maxStall
       stall = null;
       harnessGaveUp = false;
       fallbackTried = false;   // a new turn may use the backup model once again
+      thinkingTried = false;
     },
 
     /**
@@ -261,6 +264,13 @@ export function makeLlmRecovery({ log, key, sessionId, maxAttempts = 2, maxStall
       if (ownStallAbort(message)) {
         if (stallAttempts >= maxStallAttempts) return false;
         armed = { message, kind: "stall" };
+        return true;
+      }
+      // A REPLAYED THINKING BLOCK THE PROVIDER REFUSES (thinking-strip.js, TICKET/65375): a 400, so nothing else
+      // here would retry it - but the cure is known and safe: drop the thinking blocks from the live state, re-run.
+      if (!thinkingTried && isThinkingBindingError(message)) {
+        thinkingTried = true;
+        armed = { message, kind: "thinking" };
         return true;
       }
       // A provider that refuses outright. Retrying the SAME model is pure cost, so if this group
@@ -300,6 +310,20 @@ export function makeLlmRecovery({ log, key, sessionId, maxAttempts = 2, maxStall
         stallAttempts += 1;
       } else {
         attempts += 1;
+      }
+      if (kind === "thinking") {
+        // Drop the errored assistant message, strip every replayed thinking block, resume from the transcript.
+        attempts -= 1;   // not a blank rejection: it has its own once-per-turn budget
+        try {
+          const messages = session.agent?.state?.messages;
+          if (Array.isArray(messages) && messages.length && messages[messages.length - 1]?.role === "assistant") {
+            session.agent.state.messages = messages.slice(0, -1);
+          }
+        } catch { return false; }
+        const n = stripThinking(session, { log, key, why: "provider refused a replayed thinking block" });
+        log?.("llm_recover", key, sessionId, `thinking block refused (${why.slice(0, 80)}) - removed ${n} block(s), re-running`);
+        try { await session.agent.continue(); return true; }
+        catch (e) { log?.("llm_recover_error", key, sessionId, `continue() after thinking strip failed: ${String(e?.message || e).slice(0, 200)}`); return false; }
       }
       if (kind === "fallback") {
         // Switch to the group's backup model, then carry on with the SAME conversation.

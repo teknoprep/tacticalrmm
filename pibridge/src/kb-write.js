@@ -31,9 +31,13 @@ export const HOUR_MS = 3600 * 1000;
 // verification gate refuses anything unproven, dedupe refuses restating, the clock refuses a
 // guessed date, scope keeps one client's guess out of the global rules. What the budget stops
 // is the model narrating a long job step by step, and three distinct topics in one turn is
-// not narrating. The hourly cap is unchanged, so a run of turns still cannot flood it.
+// not narrating. The hourly cap still stops a run of turns from flooding it.
 export const PER_TURN = 3;
-export const PER_HOUR = 3;
+// THREE PER HOUR BECAME TWELVE (owner, 2026-11-27). The team writes a lot to the KB while it works, and
+// "3 KB writes per ticket per hour already used on this ticket" stopped real, verified entries on a
+// busy ticket. As with the turn cap, volume is not what protects the KB (verification, dedupe, the
+// clock and scope do); the hourly cap is only a loop guard, so it is set well above honest use.
+export const PER_HOUR = 12;
 export const UNVERIFIED_PREFIX = "(UNVERIFIED \u2014 hypothesis, do not treat as fact)";
 export const CANDIDATE_TAG = "candidate for a global rule \u2014 NOT yet a standard";
 
@@ -285,7 +289,7 @@ export function dedupe({ blocks = [], hash, topic, state, kind = "entry", now, r
 // of doing what it was told. When the technician's CURRENT message asks for KB work, the
 // per-turn cap is lifted and the hourly cap rises to a loop guard. Only the latest message
 // counts: one request earlier in a long chat must not unlock writes for the rest of it.
-export const ASKED_PER_HOUR = 15;
+export const ASKED_PER_HOUR = 30;
 const KB_NOUN = /\b(kb|knowledge ?base|kb articles?|articles?|runbooks?|documentation)\b/i;
 const KB_VERB = /\b(update|updating|edit|editing|record|recording|write|writing|document|documenting|save|saving|add|adding|log|capture|note|put|fix|rewrite|consolidate|merge|clean|cleanup|organi[sz]e)\b/i;
 const KB_DEMONSTRATIVE = /\b(that|this|it|these|those|them)\b/i;
@@ -315,7 +319,7 @@ export function checkKbInstruction({ techTurns = [] } = {}) {
   return { ok: false };
 }
 
-/** 1 write per ticket per turn, 3 per ticket per hour - unless the technician asked for the
+/** 3 writes per ticket per turn, 12 per ticket per hour - unless the technician asked for the
  *  KB work in this message (exempt "asked": no turn cap, ASKED_PER_HOUR). Corrections are
  *  exempt from the turn cap. Retractions never reach here. */
 export function budgetVerdict({ stamps = [], turnUsed = false, now, exempt = "" }) {

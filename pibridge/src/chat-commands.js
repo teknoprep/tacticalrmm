@@ -100,6 +100,16 @@ const CATALOG = [
     desc: "Judge mode (admins). advisory: a refusal becomes a card you can overrule. strict: a refusal is final. off: no judge.",
   },
   {
+    // CODING-AUTO (auto-loop.js): only allowed when the chat's group has a Diety (or supervisor) member.
+    name: "auto",
+    aliases: ["autopilot"],
+    kind: "action",
+    actionKey: "auto",
+    args: ["status", "stop", "new", "approve", "deny", "backups", "revert", "release", "keep"],
+    usage: "/auto status | cost | stop | new | approve <item> | deny <item> [reason] | backups | revert [target|id] | release | keep | polish off|on|<rounds>",
+    desc: "Auto mode (coding-auto group): show the contract or this run's cost, stop the loop, new = close this run so the next message starts a fresh one, answer a parked item, or manage the session backups (list, revert, release = delete after 2 min, keep = cancel); polish = the critic's extra rounds (coding-auto-best only).",
+  },
+  {
     // /unguard (guard-bypass.js): Super Admin only, follows the seat, never persisted.
     name: "unguard",
     aliases: ["guard-off", "bypass", "clearguard", "clear-guard"],
@@ -163,6 +173,8 @@ const onOff = (v) => (v ? "ON" : "OFF");
  *   allowed: boolean, denied?: string,
  *   run: (arg: string, who: string) => string,   // returns the reply
  *   state?: () => string,
+ *   scope?: "group",   // allowed depends on the chat's agent group, not the role: when not
+ *                      // allowed the command does not exist here (not in /help, not parsed)
  * }>} [o.actions]         commands that DO something rather than flip a switch (/go, /judge)
  * @param {{get: () => string, set: (v: string) => void}} [o.label]
  * @param {() => object} [o.info]   extra facts for /status (model, machine, ticket...)
@@ -177,9 +189,13 @@ export function makeChatCommands({ switches = {}, actions = {}, label = null, in
     return true;
   });
 
+  // A group-scoped action outside its group is not a command on this chat at all.
+  const hidden = (c) => c.kind === "action" && actions[c.actionKey]?.scope === "group" && !actions[c.actionKey].allowed;
+  const shown = () => available.filter((c) => !hidden(c));
+
   function find(word) {
     const w = String(word || "").toLowerCase();
-    return available.find((c) => c.name === w || (c.aliases || []).includes(w)) || null;
+    return shown().find((c) => c.name === w || (c.aliases || []).includes(w)) || null;
   }
 
   function niceName(c) {
@@ -234,7 +250,7 @@ export function makeChatCommands({ switches = {}, actions = {}, label = null, in
 
   function helpText() {
     const lines = ["Commands you can use here:"];
-    for (const c of available) {
+    for (const c of shown()) {
       const s = c.kind === "switch" ? switches[c.switchKey] : c.kind === "action" ? actions[c.actionKey] : null;
       const tail = s && !s.allowed ? "  (not available to your role)" : "";
       lines.push(`  ${c.usage}${tail}`);
@@ -250,7 +266,7 @@ export function makeChatCommands({ switches = {}, actions = {}, label = null, in
 
     /** Autocomplete payload for the browser. Includes what is refused, and says so. */
     spec() {
-      return available.map((c) => {
+      return shown().map((c) => {
         const s = c.kind === "switch" ? switches[c.switchKey] : c.kind === "action" ? actions[c.actionKey] : null;
         return {
           name: c.name,
@@ -279,6 +295,10 @@ export function makeChatCommands({ switches = {}, actions = {}, label = null, in
       if (cmd.kind === "action") {
         const a = actions[cmd.actionKey];
         if (!a.allowed) {
+          if (a.scope === "group") {
+            log?.(`command /${cmd.name} refused`, who, "group");
+            return { reply: `/${cmd.name} is not available in this chat's group. ` + (a.denied || "") };
+          }
           log?.(`command /${cmd.name} refused`, who, "role permission");
           return { reply: `/${cmd.name} is not available to your role. ` + (a.denied || "Ask an administrator.") };
         }

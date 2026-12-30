@@ -334,7 +334,7 @@ export function createKbGuard({
       const tk = `edit:${ticketKey(ov)}`, turn = turnId(techSaid);
       if (!dry_run) {
         // Its own counter: a cleanup is not knowledge capture, so it must not eat (or be
-        // eaten by) the 1-per-turn / 3-per-hour write budget. It gets a rate cap of its own.
+        // eaten by) the 3-per-turn / 12-per-hour write budget. It gets a rate cap of its own.
         const t = new Date(now()).getTime();
         if (budget.stamps(tk).filter((s) => t - s < HOUR_MS).length >= CLEANUPS_PER_HOUR)
           return fail(`rate cap: ${CLEANUPS_PER_HOUR} KB cleanups per hour on this article already used`);

@@ -78,7 +78,30 @@ export function rememberSwitch(scopeKey, name, value, by = "") {
 // FINISHED queue item disappears from the list) and it defaults ON, so it is recalled
 // through recallSwitch() rather than chooseSwitches(). It is in this list because
 // rememberSwitch() refuses to store a name it does not know.
-export const SWITCHES = ["write", "auto_approve", "auto_credential", "allow_email", "auto_clear", "auto_summarize"];
+export const SWITCHES = ["write", "write_tier", "auto_approve", "auto_credential", "allow_email", "auto_clear", "auto_summarize"];
+
+// Write mode is a tier (off | tmp | config | full), not a boolean. Kept local so this
+// preference module has no dependency on the tool belt.
+const TIER_RANK = { off: 0, none: 0, tmp: 1, config: 2, full: 3 };
+function normTier(v, dflt = "off") {
+  const s = String(v ?? "").trim().toLowerCase();
+  if (s === "none" || s === "off" || s === "" || s === "false" || s === "0") return "off";
+  if (s === "tmp" || s === "temp") return "tmp";
+  if (s === "config") return "config";
+  if (s === "full") return "full";
+  return dflt;
+}
+
+/** Record the chosen write tier (what the technician asked for, not what was granted). */
+export function rememberWriteTier(scopeKey, tier, by = "") {
+  if (!scopeKey) return;
+  const rec = readRecord(scopeKey);
+  const t = normTier(tier);
+  rec.switches = { ...(rec.switches || {}), write_tier: t, write: t !== "off" };
+  rec.by = by || rec.by || "";
+  rec.at = new Date().toISOString();
+  writeRecord(scopeKey, rec);
+}
 
 // Per-window NUMBERS (not on/off). Same rule as auto_clear: no permission attached, a
 // default applies until someone changes it in THIS window, and then that window keeps it.
@@ -131,12 +154,29 @@ export function chooseSwitches(scopeKey, blob = {}) {
   const denied = [];
 
   const mutateAllowed = !!blob.mutate_allowed;
-  let write = has("write") ? !!remembered.write : !!blob.allow_mutating;
-  if (has("write") && !!remembered.write !== !!blob.allow_mutating) restored.push("Write mode");
-  if (write && !mutateAllowed) {
-    write = false;
-    if (has("write")) { restored.pop(); denied.push("Write mode"); }
+  const maxTier = normTier(blob.write_tier_max ?? (mutateAllowed ? "full" : "off"));
+  // New memory carries the tier itself; older memory only knew on/off, where ON meant
+  // the full capability of the role. Either way the result is clamped to this caller's
+  // ceiling, so recall never widens access.
+  let writeTier;
+  if (Object.prototype.hasOwnProperty.call(remembered, "write_tier")) {
+    writeTier = normTier(remembered.write_tier);
+  } else if (has("write")) {
+    writeTier = remembered.write ? maxTier : "off";
+  } else {
+    writeTier = blob.allow_mutating ? maxTier : "off";
   }
+  if ((TIER_RANK[writeTier] ?? 0) > (TIER_RANK[maxTier] ?? 0)) {
+    writeTier = maxTier;
+    if (has("write_tier") || has("write")) { restored.pop(); denied.push("Write mode"); }
+  }
+  if (writeTier !== "off" && !mutateAllowed) {
+    writeTier = "off";
+    if (has("write_tier") || has("write")) { restored.pop(); denied.push("Write mode"); }
+  }
+  if (has("write") && remembered.write && writeTier === "off" && !denied.includes("Write mode")) denied.push("Write mode");
+  if ((has("write_tier") || has("write")) && writeTier !== "off" && !restored.includes("Write mode")) restored.push("Write mode");
+  const write = writeTier !== "off";
 
   const aaAllowed = !!(blob.autoapprove_allowed);
   let autoApprove = has("auto_approve") ? !!remembered.auto_approve : !!blob.auto_approve;
@@ -158,7 +198,7 @@ export function chooseSwitches(scopeKey, blob = {}) {
   const allowEmail = has("allow_email") ? !!remembered.allow_email : blob.allow_email !== false;
   if (has("allow_email") && !allowEmail) restored.push("Customer email OFF");
 
-  return { readonly: !write, autoApprove, autoCredential, allowEmail, restored, denied };
+  return { writeTier, readonly: !write, autoApprove, autoCredential, allowEmail, restored, denied };
 }
 
 /**

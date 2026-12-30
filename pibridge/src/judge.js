@@ -18,7 +18,9 @@
 //
 // THE BRIEF IS BUILT HERE, NOT BY THE ORCHESTRATOR. A model asked to describe its own
 // action to its approver can leave out the part that would get it refused.
+import { createHash } from "node:crypto";
 import { runSpecialist, fallbackMember } from "./agent-groups.js";
+import { deletesLiveNetwork } from "./auto-guards.js";
 
 /**
  * Run the judge's model, and if it FAILS (provider refused, errored, or returned no text)
@@ -29,10 +31,11 @@ import { runSpecialist, fallbackMember } from "./agent-groups.js";
  */
 export async function runJudgeModel({ groupState, member, role = "judge", ...rest }) {
   let first;
-  // `task` may be a function of the member, so a backup model gets ITS measured rules.
+  // `task` and `systemExtra` may be functions of the member, so a backup model gets ITS measured rules.
   const taskFor = (m) => (typeof rest.task === "function" ? rest.task(m) : rest.task);
+  const sysFor = (m) => (typeof rest.systemExtra === "function" ? rest.systemExtra(m) : rest.systemExtra);
   try {
-    const text = await runSpecialist({ group: groupState.current, member, ...rest, task: taskFor(member) });
+    const text = await runSpecialist({ group: groupState.current, member, ...rest, task: taskFor(member), systemExtra: sysFor(member) });
     if (String(text || "").trim()) return { text, member };
     first = new Error(`${member.display_name || member.model_id} returned no text`);
   } catch (e) {
@@ -43,7 +46,7 @@ export async function runJudgeModel({ groupState, member, role = "judge", ...res
   if (!fb) throw first;
   const stand = { ...member, provider: fb.provider, model_id: fb.model_id,
     thinking_level: fb.thinking_level || member.thinking_level, display_name: fb.model_id };
-  const text = await runSpecialist({ group: groupState.current, member: stand, ...rest, task: taskFor(stand),
+  const text = await runSpecialist({ group: groupState.current, member: stand, ...rest, task: taskFor(stand), systemExtra: sysFor(stand),
     roleLabel: `${rest.roleLabel || member.role || role} (fallback)` });
   if (!String(text || "").trim()) throw first;
   return { text, member: stand, primaryError: String(first?.message || first).slice(0, 200) };
@@ -289,6 +292,30 @@ export function makeJudge({ groupState, session, techSaid, subject, switches, lo
   // Judge mode "off" (admin-only, judge-control.js): no review, and Auto-approve is not
   // waiting on a verdict that will never come.
   const off = () => (typeof mode === "function" ? mode() : mode) === "off";
+
+  // LOOP GUARD (2026-12-18). TICKET/65270: after the chat's provider turn aborted, the pi
+  // runtime re-executed the SAME pending tool call over and over (about 600 times an hour).
+  // Each re-entry called this review, so one stuck chat cost 18,264 Sonnet judge calls and
+  // $332 in 23 hours - with no new model turn in between. Three rules, all in code:
+  //   1. the SAME action (kind + exact text) is judged ONCE; a re-proposal reuses the verdict
+  //      for REPEAT_WINDOW_MS (a repeat of an identical action is the loop's signature);
+  //   2. if that same action comes back more than LOOP_ABORT_AFTER times it is a loop: deny it
+  //      (never execute it again), abort the session, and pay for nothing more;
+  //   3. a burst of more than BURST_MAX paid reviews in BURST_WINDOW_MS on one chat stops it
+  //      too, whatever the actions are.
+  const REPEAT_WINDOW_MS = 10 * 60 * 1000;
+  const LOOP_ABORT_AFTER = 5;
+  const BURST_MAX = 60;
+  const BURST_WINDOW_MS = 5 * 60 * 1000;
+  const recent = new Map();   // hash -> { verdict, at, repeats }
+  let paidCalls = [];         // timestamps of reviews that reached the model
+  let loopStopped = false;
+  const stopForLoop = (why) => {
+    if (loopStopped) return;
+    loopStopped = true;
+    log?.("judge_loop_stop", key, sid(), why);
+    try { session?.()?.abort?.(); } catch { /* the abort is best-effort; the deny below is what stops the spend */ }
+  };
   return {
     active: () => !off() && !!judgeMember(groupState?.current),
     async review(summary, kind = "device") {
@@ -296,6 +323,34 @@ export function makeJudge({ groupState, session, techSaid, subject, switches, lo
       const member = judgeMember(groupState?.current);
       if (!member) return null;
       let model = member.display_name || member.model_id;
+      const actionKey = createHash("sha256").update(`${kind}\u0000${String(summary ?? "")}`).digest("hex");
+      const now = Date.now();
+      for (const [k, v] of recent) if (now - v.at > REPEAT_WINDOW_MS) recent.delete(k);
+      const prev = recent.get(actionKey);
+      if (prev) {
+        prev.repeats++;
+        const verdict = {
+          ...prev.verdict,
+          reason: prev.repeats >= LOOP_ABORT_AFTER
+            ? `loop guard: the identical action was proposed ${prev.repeats + 1} times in a row - the session was stopped`
+            : prev.verdict.reason,
+          ...(prev.repeats >= LOOP_ABORT_AFTER ? { verdict: "deny" } : {}),
+        };
+        if (prev.repeats === 1) {
+          log?.("judge_repeat", key, sid(), `${verdict.verdict} reused without a model call (same action re-proposed)`);
+        }
+        if (prev.repeats >= LOOP_ABORT_AFTER) {
+          stopForLoop(`the same ${kind} action was proposed ${prev.repeats + 1} times within ${Math.round(REPEAT_WINDOW_MS / 60000)} min - stopping the chat instead of paying for another review`);
+        }
+        return verdict;
+      }
+      paidCalls = paidCalls.filter((t) => now - t < BURST_WINDOW_MS);
+      if (paidCalls.length >= BURST_MAX) {
+        stopForLoop(`${paidCalls.length} judge reviews in ${Math.round(BURST_WINDOW_MS / 60000)} min on one chat - stopping it`);
+        return { verdict: "unavailable", risk: "medium", model,
+          reason: "judge burst guard: too many reviews in a short time - the session was stopped", fix: "" };
+      }
+      paidCalls.push(now);
       const brief = buildBrief({
         kind, summary, techSaid,
         subject: typeof subject === "function" ? subject() : subject,
@@ -303,7 +358,10 @@ export function makeJudge({ groupState, session, techSaid, subject, switches, lo
         session: session(),
         grants: (typeof grants === "function" ? grants() : null) || [],
         admin: typeof admin === "function" ? admin() : admin,
-        standing: (typeof standing === "function" ? standing() : standing) || "",
+        // GO MODE NEVER COVERS deleting or replacing a live tunnel, VPN or firewall rule (loop-fix 2026-12-08).
+        standing: deletesLiveNetwork(summary)
+          ? "\nNOTE: a go-mode grant may be in force, but it does NOT apply to this action: it deletes or replaces an existing live tunnel, VPN or firewall rule. Judge it as usual - deny unless the technician asked for exactly this, by name, in their own words.\n"
+          : ((typeof standing === "function" ? standing() : standing) || ""),
       });
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), JUDGE_TIMEOUT_MS);
@@ -312,7 +370,11 @@ export function makeJudge({ groupState, session, techSaid, subject, switches, lo
       try {
         const ran = await runJudgeModel({
           groupState, member,
-          task: (m) => `${rulesFor(m)}\n\n${brief}`,
+          // The rules are the SYSTEM prompt, not the first line of the task: the provider
+          // caches the system block across calls (cache read $0.10/M vs write $2.50/M on
+          // Sonnet), so a fresh temp session reads them instead of buying them every time.
+          task: () => brief,
+          systemExtra: (m) => rulesFor(m),
           signal: ac.signal, rt: groupState.rt, spend: groupState.spend,
         });
         const text = ran.text;
@@ -332,6 +394,7 @@ export function makeJudge({ groupState, session, techSaid, subject, switches, lo
         clearTimeout(timer);
       }
       out.model = model;
+      if (out.verdict !== "unavailable") recent.set(actionKey, { verdict: { ...out }, at: Date.now(), repeats: 0 });
       log?.("judge", key, sid(), `${out.verdict} ${out.risk} ${Math.round((Date.now() - started) / 1000)}s :: ${clip(summary, 160)} :: ${out.reason}`);
       if (out.verdict === "deny") {
         note(`Judge (${model}) refused: ${out.reason}${out.fix ? ` Instead: ${out.fix}` : ""}`);

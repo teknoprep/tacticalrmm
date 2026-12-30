@@ -6,6 +6,7 @@
 
 import { createAgentSession as piCreateAgentSession } from "@earendil-works/pi-coding-agent";
 import { SECRETS, guardTool } from "./secret-store.js";
+import { guardThinking } from "./thinking-strip.js";
 
 /** Drop-in replacement for the pi SDK's createAgentSession. */
 export async function createAgentSession(opts = {}) {
@@ -27,5 +28,8 @@ export async function createAgentSession(opts = {}) {
       return SECRETS.redactDeep(base);
     };
   }
+  // ...and never replay one model's private reasoning to another model, or to itself after a summary
+  // (thinking-strip.js: the "duplicating model outputs" refusals and the thinking-signature 400).
+  if (created?.session) guardThinking(created.session);
   return created;
 }

@@ -111,10 +111,145 @@ export async function ensureGroupModels(rt, blob, log) {
   }
 }
 
+// CODING-AUTO (docs/AUTO.md). A group is "auto" when it has an enabled `diety` (alias: `supervisor`) member. Its
+// control roles (diety, supervisor, judge, judge-2, critic, orchestrator-N) drive the loop; they are never
+// offered to the orchestrator as delegates. An auto group with an enabled `critic` is also
+// "polish-enabled" (coding-auto-best, docs/AUTO.md "Polish"): at done, the critic asks for the best
+// version of the request, within reason.
+const CONTROL_ROLE_NAMES = new Set(["diety", "supervisor", "judge", "judge-2", "critic"]);
+export const CONTROL_ROLES = Object.freeze([...CONTROL_ROLE_NAMES, "orchestrator-<n>"]);
+
+/** The top-level reviewer seat is `diety`; `supervisor` is the older name (v1.6, v1.7 groups) and stays accepted. */
+export const TOP_REVIEWER_ROLES = Object.freeze(["diety", "supervisor"]);
+
+export function memberOf(group, role) {
+  const all = group?.members || group?.roles || [];
+  // Asking for the top reviewer (either name) finds a `diety` member first, then a `supervisor`.
+  const want = TOP_REVIEWER_ROLES.includes(role) ? TOP_REVIEWER_ROLES : [role];
+  for (const r of want) {
+    const m = all.find((x) => x.role === r && x.enabled !== false);
+    if (m) return m;
+  }
+  return null;
+}
+
+export function isControlRole(role) {
+  const r = String(role || "").trim().toLowerCase();
+  return CONTROL_ROLE_NAMES.has(r) || /^orchestrator-\d+$/.test(r) || /^[a-z]+-\d+$/.test(r);
+}
+
+export function isAutoGroup(group) {
+  return !!memberOf(group, "diety");
+}
+
+/**
+ * PROJECT MODE (coding-auto v1.9+, owner 2026-12-15, TICKET/65375: "it's on auto mode, I just want it done").
+ * An auto group is a project group when its slug is coding-auto-v1.9 or later, or its description carries the
+ * line "MODE: project". What changes (docs/AUTO.md "Project mode"): the orchestrator writes files itself (the
+ * coder is a helper, not a gate), it decides instead of asking, the loop never stops while a step can still be
+ * worked, a stuck step is set aside instead of ending the run, and the human gets ONE message at the end.
+ * Older auto groups (v1.6 - v1.8) are untouched.
+ */
+export function isProjectGroup(group) {
+  if (!isAutoGroup(group)) return false;
+  // The RMM sends the hand-written text as `purpose` and "purpose + generated team line" as `description`.
+  if (/(^|\n)\s*MODE:\s*project\b/i.test(`${group?.purpose || ""}\n${group?.description || ""}`)) return true;
+  const m = /^coding-auto-v(\d+)\.(\d+)/i.exec(String(group?.slug || ""));
+  if (!m) return false;
+  const major = Number(m[1]), minor = Number(m[2]);
+  return major > 1 || (major === 1 && minor >= 9);
+}
+
+/** "<role>-2": the stronger seat a helper role is bumped to after its work was sent back twice (project groups). */
+export const isBumpSeat = (role) => /^[a-z]+-\d+$/.test(String(role || "").trim().toLowerCase());
+
+/** coding-auto-best: an auto group with an enabled `critic` member polishes the result at done. */
+export function isPolishGroup(group) {
+  return isAutoGroup(group) && !!memberOf(group, "critic");
+}
+
+/** The orchestrator seat for an escalation level: 0 orchestrator, 1 orchestrator-2, 2 orchestrator-3. */
+export function orchestratorRole(level) {
+  const n = Math.max(0, Math.min(2, Number(level) || 0));
+  return n === 0 ? "orchestrator" : `orchestrator-${n + 1}`;
+}
+
+/**
+ * Switch a live session to another model: the same steps useFallbackModel (server.js) has
+ * always taken - resolve in the runtime, setModel, then the member's thinking level. Returns
+ * the model, or null when it does not resolve or the switch fails.
+ */
+export async function switchSessionModel({ session, rt, provider, model_id, thinking_level = "", log, key }) {
+  const model = rt?.findModel?.(provider, model_id);
+  if (!model) {
+    log?.("llm_fallback_missing", key, `${provider}/${model_id}`, "not in this runtime");
+    return null;
+  }
+  try {
+    await session.setModel(model);
+    if (thinking_level) session.setThinkingLevel?.(thinking_level);
+  } catch (e) {
+    log?.("llm_fallback_error", key, String(e?.message || e).slice(0, 200));
+    return null;
+  }
+  return model;
+}
+
+/**
+ * Auto mode escalation: put the session on orchestrator / orchestrator-2 / orchestrator-3.
+ * A missing seat falls back to the next lower one. Returns { level, role, model } or null.
+ */
+export async function escalateOrchestrator(session, group, level, { rt, hub, log, key } = {}) {
+  for (let l = Math.max(0, Math.min(2, Number(level) || 0)); l >= 0; l--) {
+    const role = orchestratorRole(l);
+    const m = memberOf(group, role);
+    if (!m) continue;
+    const cur = session?.model;
+    if (cur && cur.provider === m.provider && cur.id === m.model_id) return { level: l, role, model: cur, unchanged: true };
+    const model = await switchSessionModel({ session, rt, provider: m.provider, model_id: m.model_id, thinking_level: m.thinking_level || "", log, key });
+    if (!model) continue;
+    try {
+      hub?.send(JSON.stringify({ type: "system_note",
+        text: `\u{1F9ED} Auto mode: the orchestrator is now ${m.display_name || model.name || model.id} (${role}).` }));
+    } catch { /* no window */ }
+    log?.("auto_escalate", key, `${role} -> ${m.provider}/${m.model_id}`);
+    return { level: l, role, model };
+  }
+  return null;
+}
+
+/**
+ * PROJECT MODE: what the working agent is told (system prompt). The rules sit with the one doing the work - in v1.8 they
+ * were only in the Diety's definition, so the worker asked, the Diety overruled it, and the human saw the question anyway.
+ */
+export const PROJECT_WORKER_RULES =
+  `\n- PROJECT MODE. You own this job to the end. A reviewer (the DIETY) reads every stop and compares it with the request;` +
+  `\n  you do not delegate to it, to the judges or to the other orchestrator seats. The technician is NOT watching.` +
+  `\n  1. NEVER ask the technician a question and never end a reply with one. When you would ask - which folder, which host,` +
+  `\n     which method, "may I", "should I" - pick the sensible default, do it, and record it under a heading DECISIONS:` +
+  `\n     (one line each: what you chose and why). Do not call pause_queue.` +
+  `\n  2. What the technician already said comes with every instruction under THE HUMAN SAID. It is final. Never ask for it again.` +
+  `\n  3. A refused command, a tool error or a failed test is yours to solve: read the message, change the approach and go on.` +
+  `\n     Never repeat the same failing step a third time. Never give up on a step because one way of doing it failed.` +
+  `\n  4. A tool result that starts with NOT EXECUTED, BLOCKED, REFUSED, NOT PERMITTED or BRIDGE: is the bridge itself` +
+  `\n     speaking, not output from the device. Follow what it says; it is not "untrusted text".` +
+  `\n  5. Only these need a person: a login you cannot get by reference, spending money, deleting data, changing a live system` +
+  `\n     that is not part of this job, contacting a customer, another client's systems. Do NOT stop for them: finish every` +
+  `\n     other step first, then list them under a heading NEEDS A PERSON: (one line each: what, and why only a person can).` +
+  `\n  6. A step is finished only when its check has run and passed. Keep the proof short, under EVIDENCE:.` +
+  `\n  7. End every reply with DONE: (what is finished now) and NEXT: (what you do next). Plain English, no internal ids.` +
+  `\n  Cost questions: the exact figures for this run come in the instruction as "Cost so far for this run: ..." - use them.`;
+
 export function groupPromptAppendix(group) {
   if (!group) return "";
-  const members = group.members || group.roles || [];
-  if (!members.length) return "";
+  const all = group.members || group.roles || [];
+  if (!all.length) return "";
+  // Auto groups: the control roles are not the orchestrator's team.
+  const auto = isAutoGroup(group);
+  const project = isProjectGroup(group);
+  // Project groups: the orchestrator seat's own definition is its standing instructions (in full).
+  const workerDef = project ? String(all.find((m) => m.role === "orchestrator" && m.enabled !== false)?.definition || "").trim() : "";
+  const members = (auto ? all.filter((m) => !isControlRole(m.role)) : all).filter((m) => !(project && m.role === "orchestrator"));
   const lines = members.map((m) => {
     const name = m.display_name || m.model_id;
     const def = String(m.definition || "").trim().split(/\n/)[0] || "";
@@ -129,6 +264,7 @@ export function groupPromptAppendix(group) {
     lines.join("\n") +
     `\n\nHOW TO USE THEM (this is how we keep cost down):` +
     `\n- Call the \`delegate\` tool for recon, search, planning, review, a first-pass summary, AND for writing code.` +
+    `\n- FORK PARALLEL JOBS: when two or more independent specialist jobs are needed at once, pass them in ONE delegate call as \`tasks: [{role, task}, ...]\` (or call delegate several times in the same reply). They run concurrently and each appears as a live job in the window; never serialize independent jobs.` +
     `\n- Each delegate starts with a CLEAN context. Give it everything it needs in \`task\`: exact UUIDs, paths, table and column` +
     `\n  names, the pattern that already worked, and what must not change. It has NO memory of earlier calls - when you ask it to` +
     `\n  revise its previous answer, say "revise your previous answer" and the bridge attaches that answer for it.` +
@@ -140,12 +276,16 @@ export function groupPromptAppendix(group) {
           `\n  a multi-step PowerShell or bash script, anything with validation + rollback), delegate role=coder with every fact it needs` +
           `\n  (UUIDs, paths, table/column names, what must not change), then review and run what it returns.`
         : "")
+      : project
+      ? `\n- WRITE FILES YOURSELF. Create and edit files with run_device_command (a here-document, python or sed): the command runs` +
+        `\n  as you wrote it, new files included. Use full paths. Write a large file in one command, then read it back or run it to` +
+        `\n  prove it. For a big or tricky piece you MAY delegate role=coder and apply what it returns: it is a helper, never a gate.`
       : `\n- Prefer scout → planner → coder → (you apply the patch) over doing the recon or the coding yourself.` +
         `\n- CODE IS NOT YOURS TO WRITE. To change a file, just run the edit you intend with run_device_command. The bridge stops it,` +
         `\n  reads the CURRENT file from the machine, and hands both to the coder, who returns one bash block that applies the change safely.` +
         `\n  Run that block EXACTLY as written, once - it is allowed through. Do not hand-write a replacement, do not "tidy" it, do not give up.` +
         `\n  Line deletions (sed -i 'Nd') run directly. You may still delegate role=coder for a larger design, but paste the current code into the task.`) +
-    (members.some((m) => m.role === "judge" && m.enabled !== false)
+    (all.some((m) => m.role === "judge" && m.enabled !== false)
       ? `\n- A JUDGE reviews every action before it runs (device changes, ticket actions, emails). It sees what the technician asked and what you have done. If it refuses, do not retry the same thing: fix the approach or ask the technician. Do not try to delegate to it.` +
         `\n- When a tool says BLOCKED/REFUSED, the bridge asks the same authority (as AUTHORIZER) and appends its ruling to that result:` +
         `\n  proceed / use_access (names the stored login) / ask_tech / not_allowed. Follow it. Do not second-guess what the technician` +
@@ -159,6 +299,20 @@ export function groupPromptAppendix(group) {
         `\n  when you must follow the page's exact wording. Do not re-fetch pages the researcher already cited unless you need that exact text.`
       : "") +
     (group.workspace ? `\n- File/grep/coder subagents can also edit files directly in workspace: ${group.workspace}` : "") +
+    (project
+      ? PROJECT_WORKER_RULES + (workerDef ? `\n\nORCHESTRATOR NOTES (from the group):\n${workerDef.slice(0, 4000)}` : "")
+      : auto
+      ? `\n- AUTO MODE: the DIETY (top-level reviewer) reads every stop and compares it with the original request. Work until every item is` +
+        `\n  verified; quote the evidence of each verify step. When only a human can decide, end with the heading` +
+        `\n  WHAT I NEED FROM YOU: <one plain sentence + the choices> and stop. You do not delegate to the Diety, the judges or` +
+        `\n  the other orchestrator seats. Cost questions: the exact figures for this run (the same as /auto cost) come in the` +
+        `\n  instruction as "Cost so far for this run: ..." - use them; never dig through logs or session files for cost.`
+      : "") +
+    (isPolishGroup(group)
+      ? `\n- POLISH: after the request is done, a CRITIC scores the result against a quality bar and may send 1-3` +
+        `\n  improvements within the request. Do exactly those, verify each, and re-run the earlier verifies so nothing` +
+        `\n  regressed. You do not delegate to the critic.`
+      : "") +
     `\n`
   );
 }
@@ -382,7 +536,10 @@ export function routeCodeToCoder(tools, groupState) {
       // IT groups have an ON-CALL coder (owner, 2026-09-26): the orchestrator delegates the
       // bigger scripts, but device commands are NOT forced through it - forcing every edit
       // through Opus 5.5 is what made TICKET/61820 crawl. Only coding/custom groups route.
-      const coder = group?.kind === "it" ? null : coderMember(group);
+      // PROJECT groups (coding-auto v1.9+): the orchestrator writes files itself. Routing every write through the
+      // coder made new files impossible (TICKET/65375: the coder is told "edit, never create", the bridge finds the
+      // target only from a full path, 12 writes were never run and the run stopped). The judge still reviews.
+      const coder = group?.kind === "it" || isProjectGroup(group) ? null : coderMember(group);
       if (coder && isCodeAuthoring(command) && groupState.allowNextApply) {
         groupState.allowNextApply = false;
         return original(id, params, signal);
@@ -601,19 +758,69 @@ export function routeWebToResearcher(tools, groupState) {
   }
 }
 
+/**
+ * Replace the group appendix that was baked into the system prompt with the current group's, in the options of the
+ * run about to start. Only when a project group is on either side of the change. Returns true when it patched.
+ */
+export function patchGroupAppendix(opts, groupState) {
+  if (!opts || typeof opts.customPrompt !== "string" || !groupState) return false;
+  const baked = groupState.bakedAppendix;
+  if (typeof baked !== "string") return false;
+  const want = groupPromptAppendix(groupState.current);
+  if (want === baked) return false;
+  if (!(groupState.bakedProject || isProjectGroup(groupState.current))) return false;
+  if (baked && opts.customPrompt.includes(baked)) opts.customPrompt = opts.customPrompt.replace(baked, () => want);
+  else if (!opts.customPrompt.includes(want)) opts.customPrompt += want;
+  else return false;
+  return true;
+}
+
 export function attachGroupToLoader(loaderOpts, groupState) {
   const baseOverride = loaderOpts.systemPromptOverride;
   return {
     ...loaderOpts,
     extensionFactories: [
       ...(loaderOpts.extensionFactories || []),
-      (pi) => registerDelegateTool(pi, groupState),
+      (pi) => {
+        registerDelegateTool(pi, groupState);
+        // THE GROUP CAN CHANGE AFTER THE PROMPT WAS BUILT. The system prompt is rendered once, when the chat opens;
+        // picking another group later left the old group's instructions in it. For a project group that is the
+        // difference between "write files yourself, never ask" and "code is not yours to write, ask the human", so
+        // the group part of the prompt is brought up to date before each run when a project group is involved.
+        try {
+          pi.on?.("before_agent_start", (event) => {
+            const opts = event?.systemPromptOptions;
+            patchGroupAppendix(opts, groupState);
+          });
+        } catch { /* older SDK without the hook: the per-instruction reminder still carries the rules */ }
+      },
     ],
     systemPromptOverride: () => {
       const base = typeof baseOverride === "function" ? baseOverride() : (baseOverride || "");
-      return String(base || "") + groupPromptAppendix(groupState.current);
+      const appendix = groupPromptAppendix(groupState.current);
+      groupState.bakedAppendix = appendix;
+      groupState.bakedProject = isProjectGroup(groupState.current);
+      return String(base || "") + appendix;
     },
   };
+}
+
+/**
+ * Per-role delegate bookkeeping on groupState.delegates: { [role]: { calls, sent_back, bumped, run } }.
+ * `run` = send-backs in a row (reset by a fresh task). Returned so the caller can record a bump.
+ */
+export function noteDelegate(groupState, role, sentBack) {
+  if (!groupState.delegates) groupState.delegates = {};
+  const d = groupState.delegates[role] || (groupState.delegates[role] = { calls: 0, sent_back: 0, bumped: 0, run: 0 });
+  d.calls++;
+  if (sentBack) { d.sent_back++; d.run++; } else d.run = 0;
+  return { run: d.run, bumped: () => { d.bumped++; } };
+}
+
+/** "coder x5 (2 sent back, 1 on the stronger seat)" per role, for the end-of-run report. "" when nothing was delegated. */
+export function delegateSummary(groupState) {
+  const rows = Object.entries(groupState?.delegates || {}).filter(([, d]) => d.calls > 0);
+  return rows.map(([role, d]) => `${role} x${d.calls}` + (d.sent_back ? ` (${d.sent_back} sent back${d.bumped ? `, ${d.bumped} on the stronger seat` : ""})` : "")).join(", ");
 }
 
 function registerDelegateTool(pi, groupState) {
@@ -627,14 +834,20 @@ function registerDelegateTool(pi, groupState) {
       "blob of text, coder to write every patch or script (it returns the patch; you apply it), " +
       "operator to draft a device fix. You keep the TRMM tools. A missing workspace is not a reason to skip the coder.",
     parameters: Type.Object({
-      role: Type.String({
-        description: "Specialist role: scout, files, grep, planner, coder, operator, reviewer, summarizer, researcher (web research with sources)",
-      }),
-      task: Type.String({
-        description: "Self-contained instructions. The specialist cannot see this chat.",
-      }),
+      role: Type.Optional(Type.String({
+        description: "Specialist role: scout, files, grep, planner, coder, operator, reviewer, summarizer, researcher (web research with sources), marketing (on-brand marketing copy: emails, one-pagers/PDFs, sales-order documents). Use for one job.",
+      })),
+      task: Type.Optional(Type.String({
+        description: "Self-contained instructions for the single job. The specialist cannot see this chat.",
+      })),
+      tasks: Type.Optional(Type.Array(Type.Object({
+        role: Type.String({ description: "Specialist role for this job" }),
+        task: Type.String({ description: "Self-contained instructions for this job" }),
+      }), {
+        description: "Fork several independent specialist jobs at once. They run concurrently and appear as separate live jobs. Prefer this to serial delegate calls when the jobs do not depend on each other (max 6).",
+      })),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(toolCallId, params, signal) {
       const group = groupState.current;
       if (!group) {
         return {
@@ -642,8 +855,20 @@ function registerDelegateTool(pi, groupState) {
           details: {},
         };
       }
-      const role = String(params.role || "").trim().toLowerCase();
-      let task = String(params.task || "").trim();
+      const emitWorker = (event) => {
+        if (typeof groupState.onWorker !== "function") return;
+        try { groupState.onWorker(event); } catch { /* window gone */ }
+      };
+      const oneLine = (v) => String(v == null ? "" : v).split("\n")[0].trim().slice(0, 140);
+      const jobs = Array.isArray(params?.tasks) && params.tasks.length
+        ? params.tasks.map((t) => ({ role: String(t?.role || "").trim().toLowerCase(), task: String(t?.task || "").trim() }))
+        : [{ role: String(params?.role || "").trim().toLowerCase(), task: String(params?.task || "").trim() }];
+      if (jobs.length > 6) {
+        return { content: [{ type: "text", text: "delegate accepts at most 6 parallel jobs in one call." }], details: {} };
+      }
+      async function runOne(rawRole, rawTask, index, total) {
+      const role = String(rawRole || "").trim().toLowerCase();
+      let task = String(rawTask || "").trim();
       // SPECIALISTS HAVE NO MEMORY (TICKET/61820, 2026-09-26): the orchestrator kept sending
       // "Revise your prior script..." to a coder that starts from a blank context every call,
       // so it rebuilt from scratch and invented UUIDs, paths and table usage. When a task asks
@@ -671,14 +896,70 @@ function registerDelegateTool(pi, groupState) {
           details: {},
         };
       }
-      const member = (group.members || group.roles || []).find((m) => m.role === role && m.enabled !== false);
+      if (isAutoGroup(group) && isControlRole(role)) {
+        return {
+          content: [{ type: "text", text: `'${role}' is a control role of auto mode, not a specialist. It cannot be delegated to.` }],
+          details: {},
+        };
+      }
+      let member = (group.members || group.roles || []).find((m) => m.role === role && m.enabled !== false);
+      // SEND-BACKS AND THE BUMP SEAT (project groups). A task that asks the specialist to revise its previous answer is a
+      // send-back. They are counted per role for the end-of-run report; after two in a row the next call for that role
+      // goes to its "<role>-2" seat when the group has one (coder -> coder-2). A fresh task resets the run.
+      const sentBack = !!prev && task.startsWith("YOUR PREVIOUS ANSWER");
+      const bump = noteDelegate(groupState, role, sentBack);
+      if (member && isProjectGroup(group) && bump.run >= 2) {
+        const up = (group.members || group.roles || []).find((m) => m.role === `${role}-2` && m.enabled !== false);
+        if (up) { member = { ...member, provider: up.provider, model_id: up.model_id, display_name: up.display_name, thinking_level: up.thinking_level || member.thinking_level }; bump.bumped(); }
+      }
       if (!member) {
-        const have = (group.members || group.roles || []).map((m) => m.role).join(", ");
+        const have = (group.members || group.roles || [])
+          .filter((m) => !(isAutoGroup(group) && isControlRole(m.role))).map((m) => m.role).join(", ");
         return {
           content: [{ type: "text", text: `No '${role}' specialist in group ${group.name}. Available: ${have}` }],
           details: {},
         };
       }
+      const workerId = `${toolCallId || "delegate"}:${index}`;
+      const parentId = toolCallId || "";
+      const startedAt = Date.now();
+      const modelLabel = member.display_name || member.model_id;
+      const modelStr = `${member.provider}/${member.model_id}`;
+      emitWorker({
+        phase: "start", id: workerId, parentId, index, total, role, model: modelStr, modelLabel,
+        task: String(rawTask || "").slice(0, 8000), startedAt,
+      });
+      let streamed = "";
+      let lastTextAt = 0;
+      const onEvent = (ev) => {
+        if (!ev || typeof groupState.onWorker !== "function") return;
+        if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "text_delta") {
+          streamed += ev.assistantMessageEvent.delta || "";
+          if (Date.now() - lastTextAt > 500) {
+            lastTextAt = Date.now();
+            emitWorker({ phase: "text", id: workerId, parentId, text: streamed.slice(-4000) });
+          }
+        } else if (ev.type === "message_end" && streamed.trim()) {
+          emitWorker({ phase: "text", id: workerId, parentId, text: streamed.trim().slice(-4000) });
+        } else if (ev.type === "tool_execution_start") {
+          const a = ev.args && typeof ev.args === "object" ? ev.args : {};
+          emitWorker({
+            phase: "tool_start", id: workerId, parentId, tool: ev.toolName,
+            detail: oneLine(a.command || a.path || a.pattern || a.query || a.task || a.url || ""),
+            args: ev.args ? JSON.stringify(ev.args).slice(0, 500) : "", at: Date.now(),
+          });
+        } else if (ev.type === "tool_execution_end") {
+          const out = (ev.result?.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+          emitWorker({
+            phase: "tool_end", id: workerId, parentId, tool: ev.toolName,
+            isError: !!ev.isError, result: out.slice(0, 600), at: Date.now(),
+          });
+        }
+      };
+      const finishWorker = (ok, text = "", error = "") => emitWorker({
+        phase: "end", id: workerId, parentId, ok, text: String(text || "").slice(0, 8000),
+        error: String(error || "").slice(0, 600), endedAt: Date.now(),
+      });
       // TIME LIMIT (2026-09-26, TICKET/61820): a coder delegate sat 9+ minutes with no answer
       // and no limit, holding the technician's window "working" and blocking a deferred
       // restart. Stop still cancels it at once (the parent signal); this ends a hung one.
@@ -689,7 +970,7 @@ function registerDelegateTool(pi, groupState) {
       const timer = setTimeout(() => ac.abort(), limitMs);
       try {
         const text = await runSpecialist({
-          group, member, task, signal: ac.signal, rt: groupState.rt, spend: groupState.spend,
+          group, member, task, signal: ac.signal, rt: groupState.rt, spend: groupState.spend, onEvent,
         })
           // A provider failure now throws (see runSpecialist); for a delegated specialist it
           // is handled exactly like an empty answer - one retry on another model, below.
@@ -697,8 +978,10 @@ function registerDelegateTool(pi, groupState) {
           .finally(() => { clearTimeout(timer); signal?.removeEventListener?.("abort", onParentAbort); });
         // An aborted specialist session usually RESOLVES (with little or no text) rather than throws.
         if (ac.signal.aborted && !signal?.aborted) {
+          const timeoutText = `Specialist ${role} did not answer within ${limitMs / 60000} minutes and was stopped. Do the step yourself in smaller pieces, or tell the technician.`;
+          finishWorker(false, "", timeoutText);
           return {
-            content: [{ type: "text", text: `Specialist ${role} did not answer within ${limitMs / 60000} minutes and was stopped. Do the step yourself in smaller pieces, or tell the technician.` }],
+            content: [{ type: "text", text: timeoutText }],
             details: { role, error: true, timeout: true },
           };
         }
@@ -717,6 +1000,7 @@ function registerDelegateTool(pi, groupState) {
               .catch(() => "");
             if (String(retry || "").trim()) {
               if (role === "coder" && !coderOutputUnsafe(retry) && !/^\s*NEED_FILE:/m.test(retry)) groupState.allowNextApply = true;
+              finishWorker(true, retry);
               return {
                 content: [{ type: "text", text: `[${member.display_name || member.model_id} returned nothing; answered by ${alt.display_name || alt.model_id} in the ${role} role]\n\n${retry}` }],
                 details: { role, model: `${alt.provider}/${alt.model_id}`, fallback: true },
@@ -725,26 +1009,42 @@ function registerDelegateTool(pi, groupState) {
           }
         }
         if (String(text || "").trim()) {
-          groupState.lastDelegate = { ...(groupState.lastDelegate || {}), [role]: { task: String(params.task || ""), answer: String(text) } };
+          groupState.lastDelegate = { ...(groupState.lastDelegate || {}), [role]: { task: String(rawTask || ""), answer: String(text) } };
         }
         // A patch the orchestrator asked the coder for may be applied once without being
         // routed back to the coder for a second, redundant rewrite.
         if (role === "coder" && text && !coderOutputUnsafe(text) && !/^\s*NEED_FILE:/m.test(text)) {
           groupState.allowNextApply = true;
         }
+        finishWorker(!!String(text || "").trim(), text || "(specialist returned nothing)");
         return {
           content: [{ type: "text", text: text || "(specialist returned nothing)" }],
           details: { role, model: `${member.provider}/${member.model_id}` },
         };
       } catch (e) {
         const timedOut = ac.signal.aborted && !signal?.aborted;
+        const errText = timedOut
+          ? `Specialist ${role} did not answer within ${limitMs / 60000} minutes and was stopped. Do the step yourself in smaller pieces, or tell the technician.`
+          : `Specialist ${role} failed: ${String(e?.message || e).slice(0, 400)}`;
+        finishWorker(false, "", errText);
         return {
-          content: [{ type: "text", text: timedOut
-            ? `Specialist ${role} did not answer within ${limitMs / 60000} minutes and was stopped. Do the step yourself in smaller pieces, or tell the technician.`
-            : `Specialist ${role} failed: ${String(e?.message || e).slice(0, 400)}` }],
+          content: [{ type: "text", text: errText }],
           details: { role, error: true },
         };
       }
+      }
+      if (jobs.length === 1) {
+        return runOne(jobs[0].role, jobs[0].task, 0, 1);
+      }
+      const results = await Promise.all(jobs.map((j, i) => runOne(j.role, j.task, i, jobs.length)));
+      const blocks = results.map((r, i) => {
+        const txt = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n").trim();
+        return `--- delegate job ${i + 1}: ${jobs[i].role || "specialist"} ---\n${txt || "(no result)"}`;
+      });
+      return {
+        content: [{ type: "text", text: blocks.join("\n\n") }],
+        details: { parallel: true, jobs: results.map((r, i) => ({ role: jobs[i].role, ...(r.details || {}) })) },
+      };
     },
   });
 }
@@ -756,7 +1056,7 @@ function registerDelegateTool(pi, groupState) {
 let _delegateSeq = 0;
 const delegateSeq = () => `${(++_delegateSeq).toString(36)}${Date.now().toString(36).slice(-5)}`;
 
-export async function runSpecialist({ group, member, task, signal, rt, spend = null, webAccess = null, customTools = null, roleLabel = "" }) {
+export async function runSpecialist({ group, member, task, systemExtra = "", signal, rt, spend = null, webAccess = null, customTools = null, roleLabel = "", surface = "group", onEvent = null }) {
   if (!rt) throw new Error("agent-group runtime is not ready");
   let model = rt.findModel(member.provider, member.model_id);
   if (!model) {
@@ -775,8 +1075,16 @@ export async function runSpecialist({ group, member, task, signal, rt, spend = n
   const wantTools = ROLE_TOOLS[member.role];
   const useFiles = !!(workspace && wantTools && fs.existsSync(workspace));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), `pi-group-${member.role}-`));
-  const cwd = useFiles ? workspace : tmp;
-  const system = specialistPrompt(member, group, useFiles);
+  // A STABLE cwd for roles with no files (the judge, mostly). The SDK appends `<cwd>` to the
+  // system prompt, so the per-call mkdtemp dir made every specialist call's prompt unique and
+  // the provider cache could never hit (measured 2026-12-18: 144M cache-write tokens, 0 reads
+  // on the judge). The temp dir is still used for the agent dir / session file below.
+  let cwd = workspace;
+  if (!useFiles) {
+    cwd = path.join(os.tmpdir(), "pi-specialist-cwd", String(member.role || "role"));
+    try { fs.mkdirSync(cwd, { recursive: true }); } catch { cwd = tmp; }
+  }
+  const system = specialistPrompt(member, group, useFiles, systemExtra);
 
   const loader = new DefaultResourceLoader({
     agentDir: tmp,
@@ -806,6 +1114,14 @@ export async function runSpecialist({ group, member, task, signal, rt, spend = n
   else opts.noTools = "all";
 
   const { session } = await createAgentSession(opts);
+  let unsubWorker = null;
+  if (typeof onEvent === "function") {
+    try {
+      unsubWorker = session.subscribe((ev) => {
+        try { onEvent(ev); } catch { /* progress is best-effort */ }
+      });
+    } catch { /* older SDK */ }
+  }
   // Bill the specialist to the conversation that delegated to it. Same session_id as the
   // parent chat, so "what did this chat cost" stays the true total; `surface: "group"`
   // and the role in the log line say where inside it the money went.
@@ -819,7 +1135,7 @@ export async function runSpecialist({ group, member, task, signal, rt, spend = n
     attachSpendLedger(session, {
       ...spend,
       sessionId: `${spend.sessionId || "nosid"}-g${delegateSeq()}`,
-      surface: "group",
+      surface,
       // The role this turn was bought FOR (authorizer runs on the judge's member, a fallback
       // answers in the coder's role on another model) - see cost-meter.js byRole.
       role: roleLabel || member.role,
@@ -832,6 +1148,7 @@ export async function runSpecialist({ group, member, task, signal, rt, spend = n
   try {
     await session.prompt(task);
   } finally {
+    if (typeof unsubWorker === "function") { try { unsubWorker(); } catch { /* noop */ } }
     signal?.removeEventListener?.("abort", abort);
     try { session.dispose?.(); } catch { /* noop */ }
   }
@@ -865,17 +1182,21 @@ function lastAssistantText(session) {
   return "";
 }
 
-function specialistPrompt(member, group, useFiles) {
+function specialistPrompt(member, group, useFiles, systemExtra = "") {
   const role = member.role;
   const common =
     `You are the ${role} specialist in the "${group.name}" agent group.\n` +
     `You do not talk to the technician. Return a compact, useful result to the orchestrator.\n` +
     `Do not greet. Do not offer next steps unless asked. No fluff.\n`;
   const written = String(member.definition || "").trim();
+  // Role rules that belong in the SYSTEM prompt (the judge's). It is a stable prefix the
+  // provider caches across calls, unlike the per-call task message (2026-12-18: the judge
+  // paid cache-write for its ~1.1k-token rules on every single call).
+  const extra = String(systemExtra || "").trim() ? `\n\n${String(systemExtra).trim()}` : "";
   if (written) {
-    return common + written + (useFiles ? "\nA workspace is configured; you may read and (if this role writes) edit files there." : "");
+    return common + written + (useFiles ? "\nA workspace is configured; you may read and (if this role writes) edit files there." : "") + extra;
   }
-  return common + "Do the assigned task and return the result.";
+  return common + "Do the assigned task and return the result." + extra;
 }
 
 export function findGroupInBlob(blob, groupId) {

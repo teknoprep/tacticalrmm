@@ -169,7 +169,8 @@ export function standingBrief({ grants = [], overrides = [] } = {}) {
       `checked first" or "risky": approve and state the risk.\n` +
       `It does NOT cover, and these are judged as usual: a target outside the scope (another host, system or customer); a ` +
       `secret leaving its place; creating or changing logins, passwords, keys, sudo, or firewall/network exposure they did ` +
-      `not name; deleting data that is not a copy or a backup made for this task.\n`;
+      `not name; deleting or replacing an existing live tunnel, VPN or firewall rule (always a human decision); ` +
+      `deleting data that is not a copy or a backup made for this task.\n`;
   }
   if (overrides.length) {
     out +=

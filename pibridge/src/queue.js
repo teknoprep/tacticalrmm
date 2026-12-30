@@ -30,6 +30,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { SECRETS, redactedJSON } from "./secret-store.js";
 import { Type } from "typebox";
 import { CONFIG } from "./config.js";
+import { oneQuestion } from "./auto-guards.js";
 
 export const QUEUE_MAX_ITEMS = Number(process.env.PI_QUEUE_MAX_ITEMS || 100);
 export const QUEUE_MAX_TEXT = Number(process.env.PI_QUEUE_MAX_TEXT || 8000);
@@ -155,7 +156,7 @@ function dropAttachments(root, scopeKey, sessionId, itemId) {
 // state written before this change (when the default was OFF and every file therefore
 // said false) does not read as forty windows having asked for it off.
 function emptyState(autoClearDefault = true) {
-  return { version: 1, auto_next: false, auto_clear_done: !!autoClearDefault, auto_clear_set: false, paused: null, items: [], questions: [], history: [], prompts_backfilled: false };
+  return { version: 1, auto_next: false, auto_clear_done: !!autoClearDefault, auto_clear_set: false, paused: null, last_interrupted_id: null, items: [], questions: [], history: [], prompts_backfilled: false };
 }
 
 function sanitize(raw, autoClearDefault = true) {
@@ -168,6 +169,11 @@ function sanitize(raw, autoClearDefault = true) {
   st.paused = raw.paused && typeof raw.paused === "object" && raw.paused.reason
     ? { reason: String(raw.paused.reason).slice(0, 1000), at: raw.paused.at || null, by: raw.paused.by || "system", who: typeof raw.paused.who === "string" ? raw.paused.who.slice(0, ACTOR_MAX) : "" }
     : null;
+  // What Resume should re-run after a Stop or provider error. Kept in the state file so a
+  // session re-attach (live_dispose after 5 min idle, bridge restart) does not lose it and
+  // leave Resume doing nothing - which is what made the tech retype the prompt and grow
+  // the queue with a duplicate card per error.
+  st.last_interrupted_id = raw.last_interrupted_id ? String(raw.last_interrupted_id) : null;
   for (const it of Array.isArray(raw.items) ? raw.items : []) {
     if (!it || typeof it !== "object" || !it.id || typeof it.text !== "string") continue;
     st.items.push({
@@ -277,7 +283,13 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
   // (text) => Promise<boolean>: put the operator's words into the turn that is running
   // right now (session.steer). true = delivered. Lets a question be answered while the
   // assistant is still working, instead of "wait for it to finish" (owner, 2026-10-25).
-  steer = null }) {
+  steer = null,
+  // () => boolean: true in an auto group - pause_queue then carries ONE question (code, not prompt).
+  singleQuestion = () => false,
+  // () => boolean: true in a PROJECT group (coding-auto v1.9+). pause_queue then posts no card and holds nothing:
+  // the working agent decides, and the loop's one end-of-run message is the only question the human gets
+  // (TICKET/65343: the model's own cards stacked next to auto mode's, and answering one approved nothing).
+  noQuestions = () => false }) {
   let sessionId = null;
   let inherited = "";        // the session id this queue was carried over from, if any
   let file = null;
@@ -397,6 +409,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
   // only ever looked for PENDING items, so there was nothing to resume. It now re-runs the
   // item Stop (or a provider error) interrupted, told to pick up where it left off.
   let lastInterruptedId = null;
+  const rememberInterrupted = (id) => { lastInterruptedId = id || null; st.last_interrupted_id = lastInterruptedId; };
   const RESUME_NOTE =
     "[Resumed by the technician after a Stop] Continue this from where you were stopped. " +
     "Do not redo steps that already completed - check what was done, then carry on:\n\n";
@@ -555,6 +568,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
         } catch { st = null; }
       }
       if (!st) st = emptyState(autoClearDefault);
+      lastInterruptedId = st.last_interrupted_id || null;
       // A session that was mid-run when its window went away must not restart on its
       // own. Any item still "running" from that life is a pending one now.
       //
@@ -704,6 +718,27 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
       // panel could not fold it back into a chip and showed it raw (TICKET/63160).
       const sp = splitPrompt(body);
       const words = sp.words.trim().slice(0, QUEUE_MAX_TEXT) || (sp.files.length ? "(see attached file)" : "");
+      // A RETRY IS NOT A NEW CARD (owner, 2026-12-24: "each error creates a new issue /
+      // queue on the right - that shouldn't be"). A provider error leaves the typed prompt
+      // as a failed item; typing the same prompt again (or re-typing one already sitting
+      // pending in the queue) used to push a second identical card, so a run of errors
+      // stacked up cards beside the chat. Reuse the card already there for this exact
+      // text, the same rule as pauseByModel's "one card per question".
+      const existing = st.items.find((i) =>
+        i.text === words && !hasSidecar(i) && (i.status === "failed" || i.status === "pending"));
+      if (existing) {
+        existing.status = "running";
+        existing.typed = true;
+        existing.origin = origin;
+        existing.note = "";
+        existing.ended_at = null;
+        existing.started_at = now();
+        if (who) { existing.by = who.display; existing.user = who.user; }
+        runningId = existing.id;
+        record("started", { text: existing.text, detail: origin === "phone" ? "typed on the phone" : "typed in the chat", item: existing, actor: who });
+        publish();
+        return existing.id;
+      }
       // The chat is driving this turn, so an item created here is already running: it must
       // not be picked up a second time by advance().
       const item = {
@@ -818,7 +853,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
       if (!st.auto_next && !runningId) return;
       const who = actorOf(actor);
       const it = st.items.find((i) => i.id === runningId);
-      if (it) lastInterruptedId = it.id;
+      if (it) rememberInterrupted(it.id);
       // The STOP belongs to whoever pressed it, which is not necessarily the person whose
       // prompt was running - that is exactly the kind of thing an admin is looking for.
       if (it) { it.status = "failed"; it.note = `stopped by ${who ? who.display : "operator"}`; record("stopped", { text: it.text, detail: `by ${who ? who.display : "operator"}`, item: it, actor: who }); }
@@ -830,7 +865,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
     noteError(why) {
       if (!st.auto_next && !runningId) return;
       const it = st.items.find((i) => i.id === runningId);
-      if (it) lastInterruptedId = it.id;
+      if (it) rememberInterrupted(it.id);
       if (it) { it.status = "failed"; it.note = String(why || "error").slice(0, 300); record("failed", { text: it.text, detail: String(why || "error"), item: it }); }
       pause(`Provider error: ${String(why || "unknown").slice(0, 300)}`, "system");
       publish();
@@ -841,7 +876,17 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
 
     /** Model asked to stop (pause_queue tool). Returns the tool's reply text. */
     pauseByModel(raw) {
-      const question = String(raw || "").trim().slice(0, 4000) || "The assistant needs a decision before continuing";
+      let question = String(raw || "").trim().slice(0, 4000) || "The assistant needs a decision before continuing";
+      let project = false;
+      try { project = !!noQuestions(); } catch { project = false; }
+      if (project) {
+        log?.("queue_question_declined", key(), `project mode: ${question.slice(0, 160)}`);
+        return "BRIDGE: NOT POSTED. This chat is in project mode: the technician is not asked mid-run. Decide it yourself - pick the " +
+          "sensible default, do it, and record it under DECISIONS: in your reply. If only a person can do it (a login you cannot get, " +
+          "spending, deleting data, a live system outside this job, a customer contact), list it under NEEDS A PERSON: and carry on " +
+          "with every other step. Do not call pause_queue again for this.";
+      }
+      try { if (singleQuestion()) question = oneQuestion(question); } catch { /* keep the full text */ }
       const it = st.items.find((i) => i.id === runningId) || null;
       // One card per question. A repeat of an open question is not a second card.
       if (!st.questions.some((q) => q.text === question && q.item_id === (it ? it.id : null))) {
@@ -1069,6 +1114,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
         case "queue_remove": {
           const i = st.items.findIndex((x) => x.id === msg.id);
           if (i < 0 || st.items[i].status === "running") break;
+          if (lastInterruptedId === st.items[i].id) rememberInterrupted(null);
           rec("removed", { text: st.items[i].text, detail: `was ${st.items[i].status}`, item: st.items[i] });
           if (hasSidecar(st.items[i])) dropAttachments(root, scopeKey, sessionId, st.items[i].id);
           st.items.splice(i, 1);
@@ -1129,7 +1175,7 @@ export function makePromptQueue({ scopeKey, send, log, runPrompt, compact, isStr
           // What Stop interrupted goes first - that is what "resume" means.
           const again = interruptedItem();
           if (again && !engineBusy && !(typeof isStreaming === "function" && isStreaming())) {
-            lastInterruptedId = null;
+            rememberInterrupted(null);
             again.status = "pending";
             again.note = "";
             rec("retried", { text: again.text, detail: "resumed after Stop" });
